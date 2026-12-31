@@ -859,6 +859,12 @@ _SQLITE_REASONS = (
 )
 
 
+@dataclass
+class _RunLedgerError(Exception):
+    position: int
+    original: Exception
+
+
 def _ledger_reason(text: str, secrets: Sequence[str]) -> str:
     if text.startswith(_LEDGER_PLAIN):
         return redact_secrets(text, secrets)
@@ -929,6 +935,15 @@ def call_with_safe_errors[T](
     """
     try:
         return run()
+    except _RunLedgerError as failure:
+        # Add the position only after replacing any stored text with a known reason.
+        original = failure.original
+        error = _safe_error(original, secrets, path_names).with_traceback(original.__traceback__)
+        prefix = redact_secrets(f"run {failure.position}: ", secrets)
+        if isinstance(error, OSError) and error.errno is not None:
+            error.strerror = prefix + (error.strerror or "os error")
+        else:
+            error.args = (prefix + str(error),)
     except (ValueError, OSError, RuntimeError, LedgerError) as exc:
         error = _safe_error(exc, secrets, path_names).with_traceback(exc.__traceback__)
     raise error  # Outside of the handler, so that the original is not its context.
@@ -1922,6 +1937,7 @@ class HarvestReport:
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
     witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
+    skipped_secret_scores: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1940,6 +1956,7 @@ class HarvestReport:
             "duplicates_skipped": self.duplicates_skipped,
             "rejected_vacuous": self.rejected_vacuous,
             "rejected_unverified": self.rejected_unverified,
+            "skipped_secret_scores": self.skipped_secret_scores,
             "skipped_corrupt": self.skipped_corrupt,
             "unverified_transcripts": self.unverified_transcripts,
         }
@@ -1956,6 +1973,7 @@ class _MutableCounters:
     duplicates_skipped: Counter[str] = field(default_factory=Counter[str])
     rejected_vacuous: Counter[str] = field(default_factory=Counter[str])
     rejected_unverified: Counter[str] = field(default_factory=Counter[str])
+    skipped_secret_scores: Counter[str] = field(default_factory=Counter[str])
     skipped_corrupt: int = 0
     unverified_transcripts: int = 0
 
@@ -1992,6 +2010,7 @@ class _MutableCounters:
             duplicates_skipped=remaining(self.duplicates_skipped),
             rejected_vacuous=remaining(self.rejected_vacuous),
             rejected_unverified=remaining(self.rejected_unverified),
+            skipped_secret_scores=remaining(self.skipped_secret_scores),
             skipped_corrupt=self.skipped_corrupt,
             unverified_transcripts=self.unverified_transcripts,
             witness_key_checks=dict(self.key_checks),
@@ -4896,6 +4915,7 @@ def _harvest_single_run(
             }
             require_publishable_score(published, effective_extras)
         except SecretScoreError:
+            counters.skipped_secret_scores[attempt_id] += 1
             counters.rejected_unverified[attempt_id] += 1
             continue
         id_only = record_id in seen_record_ids and record_id not in counters.quarantine.traced_ids
@@ -5121,11 +5141,16 @@ def _collect_runs(
     if len(run_dirs) > MAX_RUN_DIRS:
         raise ValueError(f"too many run directories ({len(run_dirs)} > {MAX_RUN_DIRS})")
     all_traces: list[HarvestedTrace] = []
-    for raw_dir in run_dirs:
+    for position, raw_dir in enumerate(run_dirs, 1):
         run_dir = _temp_path(Path(raw_dir), directory=True)
-        traces = _harvest_single_run(
-            run_dir, cfg, seen, counters, effective_extras=cfg.extra_secrets
-        )
+        try:
+            traces = _harvest_single_run(
+                run_dir, cfg, seen, counters, effective_extras=cfg.extra_secrets
+            )
+        except (LedgerError, LedgerUnavailableError, LedgerDatabaseError) as exc:
+            if len(run_dirs) == 1:
+                raise
+            raise _RunLedgerError(position, exc) from None
         all_traces.extend(traces)
     return _finish_harvest(all_traces, counters, cfg.extra_secrets)
 

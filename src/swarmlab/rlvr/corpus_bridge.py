@@ -132,6 +132,7 @@ from swarmlab.rlvr.trace_harvester import (
     KeyCheck,
     QuarantineLimitError,
     QuarantineLineage,
+    SecretScoreError,
     SplitKind,
     call_with_safe_errors,
     check_trace_row,
@@ -483,6 +484,7 @@ class BridgeReport:
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=_empty_reason_counts)
     witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
+    skipped_secret_scores: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -491,6 +493,7 @@ class BridgeReport:
             "records_read": self.records_read,
             "records_valid": self.records_valid,
             "skipped_invalid": self.skipped_invalid,
+            "skipped_secret_scores": self.skipped_secret_scores,
             "quarantined": self.quarantined,
             "quarantined_descendants": self.quarantined_descendants,
             "unknown_parents": self.unknown_parents,
@@ -1719,6 +1722,7 @@ def _build_corpus(
     records_read = 0
     total_lines = 0
     skipped_invalid = 0
+    skipped_secret_scores = 0
     duplicates_skipped = 0
 
     for input_path in input_paths:
@@ -1813,6 +1817,8 @@ def _build_corpus(
                     if cfg.strict:
                         raise ValueError(f"{input_name}:{line_no}: {exc}") from exc
                     skipped_invalid += 1
+                    if isinstance(exc, SecretScoreError):
+                        skipped_secret_scores += 1
                     continue
 
                 split_traces.append(trace)
@@ -2360,6 +2366,7 @@ def _build_corpus(
 
     # Final pre-publication verification over exact bytes of all 6 artifacts
     # (including manifest.json) before writing a single file.
+    unsafe_message = "unsafe serialized training artifact; check for short secrets"
     for payload, _ in artifacts.values():
         for line in payload.split(b"\n"):
             if not line:
@@ -2368,10 +2375,10 @@ def _build_corpus(
                 raise ValueError("training record exceeds line limit")
             row = _loads_strict_json(line.decode("utf-8"))
             if _unsafe_artifact(row, effective_extras):
-                raise ValueError("unsafe serialized training artifact")
+                raise ValueError(unsafe_message)
     parsed_manifest = _loads_strict_json(manifest_bytes.decode("utf-8"))
     if _unsafe_artifact(parsed_manifest, effective_extras):
-        raise ValueError("unsafe serialized training artifact")
+        raise ValueError(unsafe_message)
 
     for filename, (payload, _) in artifacts.items():
         _atomic_write_bytes(target_dir / filename, payload, **kept.get(filename, {}))
@@ -2384,6 +2391,7 @@ def _build_corpus(
         records_read=records_read,
         records_valid=len(parsed_traces),
         skipped_invalid=skipped_invalid,
+        skipped_secret_scores=skipped_secret_scores,
         quarantined=quarantined,
         quarantined_descendants=quarantined_descendants,
         unknown_parents=unknown_parents,

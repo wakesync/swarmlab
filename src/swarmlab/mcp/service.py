@@ -16,9 +16,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol
+from typing import ClassVar, Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 from swarmlab.contracts import (
     Attempt,
@@ -92,6 +92,10 @@ class NoDeposit:
         return None
 
 
+class _WrongReplicateCount(Exception):
+    """Reject a waiting quorum before constructing any receipt models."""
+
+
 class _WaitingQuorum(BaseModel):
     """All replicates of a timed result that waits for an earlier commitment.
 
@@ -101,8 +105,22 @@ class _WaitingQuorum(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    quorum_version: Literal[1]
+    quorum_version: int = Field(strict=True, ge=1, le=1)
     replicates: tuple[VerificationReceipt, ...]
+
+    @field_validator("replicates", mode="before")
+    @classmethod
+    def check_count(cls, value: object, info: ValidationInfo) -> object:
+        if not isinstance(value, list):
+            return value
+        items = cast(list[object], value)
+        if isinstance(info.context, int) and len(items) != info.context:
+            raise _WrongReplicateCount
+        return items
+
+
+# The writer adds the compact envelope and a comma between each pair of receipts.
+_ENVELOPE_BYTES = len(_WaitingQuorum(quorum_version=1, replicates=()).model_dump_json().encode())
 
 
 def _quorum_problem(samples: Sequence[VerificationReceipt]) -> str | None:
@@ -723,7 +741,12 @@ class BountyService:
                 if bounty is None:
                     continue
                 attempt = self._stored_attempt(sub)
-                samples = self._waiting_samples(raw, bounty)
+                try:
+                    samples = self._waiting_samples(raw, bounty)
+                except _WrongReplicateCount:
+                    reason = "unreadable stored result: wrong number of replicates; submit it again"
+                    self._finalize(sub, "pending", Verdict.ERROR, None, reason)
+                    continue
                 if attempt is None or not samples:
                     # Left pending, it would hold back all later results for the bounty.
                     reason = "unreadable stored result"
@@ -734,9 +757,6 @@ class BountyService:
                 refusal = next((found for found in refusals if found is not None), None)
                 if refusal is None and bounty.timed:
                     reason = _quorum_problem(samples)
-                    if len(samples) != bounty.min_replicates:
-                        # Older servers parked only the median, so nothing shows the others.
-                        reason = "wrong number of replicates in the waiting result; submit it again"
                     refusal = None if reason is None else (Verdict.ERROR, None, reason)
                 if refusal is not None:
                     self._finalize(sub, "pending", *refusal)
@@ -759,9 +779,17 @@ class BountyService:
     def _waiting_samples(raw: str, bounty: BountySpec) -> tuple[VerificationReceipt, ...]:
         """The receipts of a waiting result, or none if it is unreadable."""
         if bounty.timed:
+            count = bounty.min_replicates
+            limit = MAX_QUORUM_BYTES + _ENVELOPE_BYTES + count - 1
+            if len(raw) > limit or len(raw.encode()) > limit:
+                return ()
             with contextlib.suppress(ValidationError):
-                return _WaitingQuorum.model_validate_json(raw).replicates
-        # A timed result in this form is from an older server. Its count refuses it.
+                return _WaitingQuorum.model_validate_json(raw, context=count).replicates
+            # Older servers parked only the median. Never treat it as a full quorum.
+            with contextlib.suppress(ValidationError):
+                VerificationReceipt.model_validate_json(raw)
+                raise _WrongReplicateCount
+            return ()
         with contextlib.suppress(ValidationError):
             return (VerificationReceipt.model_validate_json(raw),)
         return ()

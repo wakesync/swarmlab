@@ -224,6 +224,7 @@ def test_unproven_level_counts_as_limited(tmp_path: Path, level: EvidenceLevel) 
 def test_broken_or_moved_proof_is_refused(tmp_path: Path, level: EvidenceLevel, edit: Edit) -> None:
     traces, report = harvest(ledger(tmp_path, level, proof, proof, edit))
     assert not traces and report.rejected_unverified == 1
+    assert report.skipped_secret_scores == 0
 
 
 @pytest.mark.parametrize("level", [LIMITED, *HIGH])
@@ -275,6 +276,7 @@ def test_bridge_refuses_receipts_that_contradict_the_row(tmp_path: Path) -> None
     for index, change in enumerate(broken):
         summary, _, sft = corpus(tmp_path / str(index), {**row, **change})
         assert summary["skipped_invalid"] == 1 and not sft, change
+        assert summary["skipped_secret_scores"] == 0
     with pytest.raises(ValueError, match="witness_receipts"):
         corpus(tmp_path / "strict", {**row, "replicates": 4}, strict=True)
     with pytest.raises(ValueError, match="contradict patch_diff"):
@@ -1572,6 +1574,7 @@ def test_a_secret_score_skips_the_fresh_row(tmp_path: Path, field: str, from_fil
         assert row["evidence_level"] == 4 and secret in out.read_text()
     found = harvest_to_jsonl([run], out, config(secret), report_json=report)
     assert out.read_bytes() == b"" and found.rejected_unverified == 1
+    assert json.loads(report.read_text())["skipped_secret_scores"] == 1
     assert secret not in report.read_text()
 
 
@@ -1625,6 +1628,7 @@ def test_the_bridge_exports_no_secret_score(tmp_path: Path, field: str, old: boo
     for clean in CLEAN:
         summary, text = outputs("clean", extra_secrets=(clean,))
         assert summary["sft_train_count"] == summary["rlvr_tasks_count"] == 1
+        assert summary["skipped_secret_scores"] == 0
         assert (secret in text) is (
             field not in STEP_FIELDS
         )  # Only the text of the steps is exported.
@@ -1632,6 +1636,7 @@ def test_the_bridge_exports_no_secret_score(tmp_path: Path, field: str, old: boo
     for index, options in enumerate(configured):
         summary, text = outputs(f"secret{index}", **options)
         assert (summary["skipped_invalid"], summary["records_valid"]) == (1, 0)
+        assert summary["skipped_secret_scores"] == 1
         assert summary["sft_train_count"] == summary["rlvr_tasks_count"] == 0
         assert secret not in text and secret not in json.dumps(summary)
         with pytest.raises(ValueError, match="secret") as caught:
@@ -1662,7 +1667,7 @@ def test_a_short_secret_skips_every_score_that_contains_it(tmp_path: Path) -> No
             assert summary["skipped_invalid"] == 1
         except ValueError as exc:
             # The manifest itself contains such a short text, so the bridge writes nothing.
-            assert str(exc) == "unsafe serialized training artifact"
+            assert str(exc) == "unsafe serialized training artifact; check for short secrets"
             assert not list(target.iterdir())
     # A turn number and an exit code are no scores. Only the receipts contain a 7 as well.
     (trace,), _ = harvest(run, extra_secrets=("7",))
@@ -2067,6 +2072,8 @@ def test_a_symlink_loop_as_bridge_input_is_refused(
 ) -> None:
     secret, file, out = "918273645", tmp_path / "secrets", tmp_path / "out"
     file.write_text(secret + "\n")
+    # Since Python 3.13 resolve(strict=False) leaves the loop in the path. The bridge
+    # must still report it via stat (ELOOP), before removing any previous outputs.
     loop = tmp_path / f"loop-{secret}"
     loop.symlink_to(loop)
     good = tmp_path / "rows.jsonl"
@@ -2505,6 +2512,19 @@ def test_a_damaged_ledger_database_prints_no_secret(tmp_path: Path, case: str) -
         assert type(caught.value) is kind and SECRET not in chain(caught.value)
         assert caught.value.__cause__ is caught.value.__context__ is None
     assert not out.exists()
+
+
+def test_a_damaged_run_is_numbered_without_its_name(tmp_path: Path) -> None:
+    runs = [ledger_db_run(tmp_path / name) for name in ("first", "second")]
+    bad = ledger_db_run(tmp_path / SECRET, (BATCH, (SECRET, "{")))
+    config = HarvestConfig(extra_secrets=(SECRET,))
+    with pytest.raises(LedgerIntegrityError, match="run 3: corrupt batch of problem") as caught:
+        harvest_runs([*runs, bad], config)
+    assert SECRET not in chain(caught.value)
+    (bad / "ledger" / ledger_db.DB_NAME).write_bytes(b"not a database")
+    with pytest.raises(ledger_db.LedgerDatabaseError, match="run 2: invalid ledger database") as db:
+        harvest_to_jsonl([runs[0], bad], tmp_path / "out", config)
+    assert SECRET not in chain(db.value)
 
 
 def test_a_corrupt_and_a_busy_ledger_stay_distinct(
