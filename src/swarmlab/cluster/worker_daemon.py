@@ -679,6 +679,12 @@ class _Slot:
     lock: threading.Lock = field(default_factory=threading.Lock)
     gpu: GpuLease | None = None
     touched: float = field(default_factory=time.monotonic)
+    # Private memory and vmstate files a thawed jail keeps on the ramdisk until teardown.
+    private_mib: int = 0
+
+    @property
+    def disk_mib(self) -> int:
+        return self.work_mib + self.private_mib
 
 
 class ResidentOnlyAdapter:
@@ -2008,13 +2014,23 @@ class ClusterWorkerDaemon:
             self._admitted_sessions -= 1
             self.capacity.release()
 
+    def _thaw_private_mib(self, vm: FirecrackerInteractiveSession) -> int:
+        """Ramdisk for the memory image plus the 8 MiB vmstate ceiling of one thawed jail."""
+        adapter = self.hibernation.adapter if self.hibernation else None
+        real = self._runtime is not None or isinstance(adapter, FirecrackerHibernationAdapter)
+        return vm.mem_mib + 8 if real else 0
+
     def reserve_thaw(self, sid: str, template: FirecrackerInteractiveSession) -> None:
+        private = self._thaw_private_mib(template)
+        req_disk = template.work_mib + private
+        # Until the jail has its own files, the restored image is also held in worker memory.
+        image_mem = req_disk if private else 0
         try:
             self._acquire(verify=False)
             try:
                 held = self._reserve_resources(
-                    template.mem_mib,
-                    template.work_mib + (template.mem_mib + 8 if self._runtime else 0),
+                    template.mem_mib + image_mem,
+                    req_disk,
                     include_snapshot_cache=False,
                     check_admission_watermark=False,
                 )
@@ -2031,7 +2047,12 @@ class ClusterWorkerDaemon:
             req_mem, req_disk = self._thaws.pop(sid)
             self._reserved_mem_mib -= req_mem
             self._reserved_ramdisk_mib -= req_disk
-            self.sessions[sid] = _Slot(vm, mem_mib=vm.mem_mib, work_mib=vm.work_mib)
+            self.sessions[sid] = _Slot(
+                vm,
+                mem_mib=vm.mem_mib,
+                work_mib=vm.work_mib,
+                private_mib=self._thaw_private_mib(vm),
+            )
 
     def cancel_thaw(self, sid: str) -> None:
         with self.lock:
@@ -2077,6 +2098,8 @@ class ClusterWorkerDaemon:
         """Project mount usage from all reservations plus ``incoming_mib`` not yet reserved.
 
         ``_reserved_ramdisk_mib`` already includes captures, so they are not added again.
+        A thawed jail's private files are fully written before its reservation becomes a
+        slot, so measured usage already includes them.
         """
         mount = self._checkpoint_root
         if mount is None:
@@ -2191,7 +2214,8 @@ class ClusterWorkerDaemon:
                 max(0, (s.mem_mib + self.mem_overhead_mib) - s.vm.resident_mem_mib())
                 for s in self.sessions.values()
             )
-            active_work = sum(s.work_mib for s in self.sessions.values())
+            active_disk = sum(s.disk_mib for s in self.sessions.values())
+            # Private thaw files are fully written, so only work disks can still grow.
             active_work_growth = sum(
                 max(0, s.work_mib - s.vm.work_disk_allocated_mib()) for s in self.sessions.values()
             )
@@ -2206,7 +2230,7 @@ class ClusterWorkerDaemon:
 
             tmpfs_total_mem = (
                 (
-                    active_work
+                    active_disk
                     + snap_usage
                     + checkpoint_usage
                     + self._reserved_ramdisk_mib
@@ -2242,7 +2266,7 @@ class ClusterWorkerDaemon:
             ):
                 raise _HTTPError(429, "insufficient ramdisk space")
             if (
-                active_work
+                active_disk
                 + snap_usage
                 + checkpoint_usage
                 + self._reserved_ramdisk_mib

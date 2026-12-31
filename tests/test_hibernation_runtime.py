@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -25,7 +26,11 @@ from swarmlab.cluster import worker_daemon as wd
 from swarmlab.cluster.registry import parse_hibernation_v1
 from swarmlab.core import hibernation as core
 from swarmlab.core.witness_pool import Pool
-from swarmlab.sandbox.checkpoint import LocalCheckpointEngine
+from swarmlab.sandbox.checkpoint import (
+    GenerationHandle,
+    LocalCheckpointEngine,
+    RestoredCheckpoint,
+)
 from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
 from swarmlab.sandbox.hibernation_adapter import FirecrackerHibernationAdapter, Manifest
 from test_s5_engine import image
@@ -765,6 +770,218 @@ def test_ledger_unavailable_retains_stats(tmp_path: Path, monkeypatch: pytest.Mo
             assert ctl.checkpoint_accounting().bytes_used == capacity
     finally:
         daemon.close()
+
+
+def thaw_vm() -> Mock:
+    return Mock(
+        mem_mib=128,
+        work_mib=32,
+        snapshot_memory=True,
+        thin_work=False,
+        pinned_cpu=None,
+        has_gateway=False,
+        teardown_clean=True,
+        resident_mem_mib=Mock(return_value=128),
+        work_disk_allocated_mib=Mock(return_value=32),
+    )
+
+
+def buffers(restored: RestoredCheckpoint) -> int:
+    held = restored.image
+    return len(held.memory) + len(held.vmstate) + len(held.work)
+
+
+@pytest.mark.usefixtures("private_mount")
+def test_thaw_keeps_only_the_lease(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = replace(CONFIG, sweep_interval_s=60, wake_wait_s=10.0)
+    d = worker(replace(runtime(tmp_path), base_config=base), max_sessions=1)
+    try:
+        d.start()
+        ctl = d.hibernation
+        assert ctl and isinstance(ctl.engine, LocalCheckpointEngine)
+        engine = ctl.engine
+        fake_boot(d, monkeypatch).return_value = thaw_vm()
+        clock = [wd.monotonic_ms()]
+        monkeypatch.setattr(ctl, "_now", lambda: clock[0])
+        restored: list[RestoredCheckpoint] = []
+        restore = engine.restore
+
+        def record(handle: GenerationHandle, *, tenant: str, attempt: str) -> RestoredCheckpoint:
+            restored.append(restore(handle, tenant=tenant, attempt=attempt))
+            return restored[-1]
+
+        def load(_vm: object, loaded: wd.Image) -> None:
+            assert loaded.memory and loaded.vmstate and loaded.work
+
+        def ready(_vm: object) -> wd.GuestReadiness:
+            assert not buffers(restored[-1])  # Gone before the guest can run.
+            return wd.GuestReadiness(True, True, True)
+
+        def seal(_vm: object, epoch: int) -> wd.Image:
+            return image(epoch)
+
+        def new_jail(_template: object) -> Mock:
+            return thaw_vm()
+
+        monkeypatch.setattr(engine, "restore", record)
+        monkeypatch.setattr(ctl.adapter, "idle_barrier", Mock(return_value=True))
+        monkeypatch.setattr(ctl.adapter, "pause", Mock())
+        monkeypatch.setattr(ctl.adapter, "seal", seal)
+        monkeypatch.setattr(ctl.adapter, "new_jail", new_jail)
+        monkeypatch.setattr(ctl.adapter, "load_paused", load)
+        monkeypatch.setattr(ctl.adapter, "resume_ready", ready)
+        sid = str(d._create(wd._Create(mem_mib=128, work_mib=32))["session_id"])
+
+        def sleep(turn: int) -> None:
+            clock[0] += 10
+            rec = ctl.state.get_attempt(sid)
+            assert rec
+            ctl.think(
+                sid,
+                tenant=d._tenant,
+                phase=core.ThinkPhase.START,
+                turn_seq=turn,
+                lease_epoch=rec.lease_epoch,
+                request_id=f"sleep-{turn}",
+                expected_wait_ms=60000,
+            )
+            rec = ctl.state.get_attempt(sid)
+            assert rec
+            clock[0] += rec.current_grace_ms + 500
+            ctl.sweep()
+            assert ctl.wait_idle()
+            rec = ctl.state.get_attempt(sid)
+            assert rec and rec.state == core.HibernationState.HIBERNATED_RAM
+
+        def wake() -> str:
+            ctl.begin_op(sid)
+            ctl.end_op(sid)
+            assert ctl.wait_idle()
+            backing = ctl._sessions[sid].backing
+            assert backing is not None and not buffers(restored[-1])
+            handle, release = backing
+            assert release is restored[-1].release
+            assert engine.store.entries[handle.id].mappings == 1
+            slot = d.sessions[sid]
+            assert (slot.mem_mib, slot.work_mib, slot.private_mib) == (128, 32, 136)
+            assert not d._reserved_mem_mib and not d.reserved_disk_bytes()
+            return handle.id
+
+        sleep(1)
+        first = wake()
+        sleep(2)
+        # Hibernating again released the first lease, so its generation could be reaped.
+        assert first not in engine.store.entries and not d.sessions
+        second = wake()
+        assert second != first and len(restored) == 2
+
+        # A release that fails at teardown is queued, and a later sweep retries it.
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_release_lease", Mock(side_effect=OSError("transient")))
+            ctl.delete(sid)
+            assert not d.sessions and engine.store.entries[second].mappings == 1
+        deadline = time.monotonic() + 5
+        while engine.store.entries:
+            assert time.monotonic() < deadline
+            ctl.sweep()
+            time.sleep(0.01)
+    finally:
+        d.close()
+
+
+def test_failed_thaw_with_surviving_jail_drops_buffers(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = rig.create()
+    rig.create()
+    rig.hibernate(sid)
+    restored: list[RestoredCheckpoint] = []
+    restore = rig.fake.restore
+
+    def record(handle: GenerationHandle, *, tenant: str, attempt: str) -> RestoredCheckpoint:
+        restored.append(restore(handle, tenant=tenant, attempt=attempt))
+        return restored[-1]
+
+    monkeypatch.setattr(rig.fake, "restore", record)
+    rig.adapter.load_error = RuntimeError("load failed")
+    rig.adapter.cgroup_empties = False
+    assert rig.exec(sid, "never").status == 410
+    assert rig.ctl.wait_idle()
+    # The surviving jail may still map the checkpoint, so the lease stays with the debt.
+    assert len(restored) == 1 and not buffers(restored[0])
+    assert rig.ctl._sessions[sid].backing and any(rig.fake.leases.values())
+    assert rig.daemon._reserved_mem_mib
+    rig.adapter.cgroup_empties = True
+    rig.sweep()
+    assert not any(rig.fake.leases.values()) and not rig.daemon._reserved_mem_mib
+
+
+@pytest.mark.usefixtures("private_mount")
+@pytest.mark.parametrize("limit", ["memory", "ramdisk"])
+def test_thawed_residents_stay_charged_until_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    cfg = replace(
+        runtime(tmp_path),
+        sleep_slots=5,
+        logical_limit=None,
+        base_config=replace(CONFIG, sweep_interval_s=60),
+    )
+    # One resident holds 128 MiB of guest memory and 32 + 136 MiB of ramdisk files.
+    # Three fit either budget. A fourth thaw or a new session does not.
+    d = worker(
+        cfg,
+        max_sessions=5,
+        mem_overhead_mib=0,
+        min_host_free_mem_mib=0,
+        min_ramdisk_free_mib=0,
+        max_mem_budget_mib=1100 if limit == "memory" else None,
+    )
+    # Free space always reads as the total, so only the recorded charges can refuse.
+    ramdisk = 100_000 if limit == "memory" else 600
+
+    def statvfs(_: Path) -> tuple[int, int]:
+        return ramdisk, ramdisk
+
+    monkeypatch.setattr(wd, "_statvfs_mib", statvfs)
+    monkeypatch.setattr(wd, "_is_memory_backed_fs", Mock(return_value=True))
+    monkeypatch.setattr(wd, "_read_meminfo_mib", lambda: (100_000, 100_000))
+    monkeypatch.setattr(wd, "_read_cgroup_mem_mib", Mock(return_value=(None, None)))
+    refusal = "memory budget" if limit == "memory" else "ramdisk commitment"
+    request = wd._Create(mem_mib=128, work_mib=32)
+    try:
+        d.start()
+        fake_boot(d, monkeypatch)
+
+        def thaw(sid: str) -> None:
+            d.reserve_thaw(sid, thaw_vm())
+            # While loading, the image is in worker memory as well as on the ramdisk.
+            assert d._reserved_mem_mib == 128 + 168 and d.reserved_disk_bytes() == 168 << 20
+            d.attach_thaw(sid, thaw_vm())
+
+        def refused() -> None:
+            with pytest.raises(wd.HibernationRejected, match=refusal):
+                d.reserve_thaw("over", thaw_vm())
+            with pytest.raises(wd._HTTPError, match=refusal):
+                d._create(request)
+            assert set(d.sessions) == {"a", "b", "c"} and d._admitted_sessions == 3
+            assert not d._thaws and not d._reserved_mem_mib and not d.reserved_disk_bytes()
+
+        for sid in ("a", "b", "c"):
+            thaw(sid)
+        refused()
+        d.release_resident("b")
+        thaw("b")
+        refused()
+        d.release_resident("b")
+        created = str(d._create(request)["session_id"])
+        assert d.sessions[created].private_mib == 0
+        d.release_resident("a")
+        d.release_resident("c")
+        assert set(d.sessions) == {created}
+    finally:
+        d.close()
+    assert not d.sessions and not d._reserved_mem_mib and not d.reserved_disk_bytes()
 
 
 def test_stale_reason(rig: Rig) -> None:

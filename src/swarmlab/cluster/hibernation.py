@@ -266,8 +266,9 @@ class _Session[V]:
     wake_seq: int | None = None
     capture_ms: int = 0
     # Sleeping checkpoint, and the consumed one whose mapping may still back the live VM.
+    # ``backing`` holds only the lease release, never the checkpoint buffers.
     handle: GenerationHandle | None = None
-    backing: tuple[GenerationHandle, RestoredCheckpoint] | None = None
+    backing: tuple[GenerationHandle, Callable[[], None]] | None = None
     fenced: GenerationHandle | None = None
     stale: list[GenerationHandle] = field(default_factory=list[GenerationHandle])
     replies: OrderedDict[str, tuple[tuple[object, ...], dict[str, object]]] = field(
@@ -896,10 +897,10 @@ class HibernationController[V]:
     def _unmap(self, s: _Session[V]) -> None:
         """Release the mapping lease behind a jail that is confirmed gone."""
         if s.backing is not None:
-            handle, restored = s.backing
+            handle, release = s.backing
             s.backing = None
             s.stale.append(handle)
-            self._collect(restored.release)
+            self._collect(release)
 
     def _collect(self, action: Callable[[], None]) -> None:
         """Run one cleanup, or queue it for ``_drain_garbage`` if it fails."""
@@ -1342,6 +1343,8 @@ class HibernationController[V]:
             vm = self.adapter.new_jail(template)
             s.vm = vm
             self.adapter.load_paused(vm, restored.image)
+            # The jail has its own copies now, so free these before the guest runs.
+            restored.drop_image()
             with self._lock:
                 if s.deleting or self._now() >= self._rec(s).expires_at_ms:
                     raise HibernationRejected(410, "session expired or lost")
@@ -1358,7 +1361,7 @@ class HibernationController[V]:
             self._fail_thaw(s, handle, restored, resumed, exc)
             return False
 
-        s.backing, s.handle = (handle, restored), None
+        s.backing, s.handle = (handle, restored.release), None
         with self._lock:
             now = self._now()
             self._require(
@@ -1393,6 +1396,8 @@ class HibernationController[V]:
     ) -> None:
         """Retry only failures known to precede resume. Anything later loses the session."""
         logger.warning("thaw failed: %s", type(exc).__name__)
+        if restored is not None:
+            restored.drop_image()
         # A delete or expiry noticed mid-thaw is not evidence against the checkpoint.
         s.thaw_failures += not isinstance(exc, HibernationRejected)
         empty = s.vm is None or self._teardown(s.vm)
@@ -1402,7 +1407,7 @@ class HibernationController[V]:
                 self._collect(restored.release)
         elif restored is not None:
             # The surviving jail may still map these bytes: hold the lease with the debt.
-            s.backing, s.handle = (handle, restored), None
+            s.backing, s.handle = (handle, restored.release), None
         with self._lock:
             self._require(
                 fail_thaw(

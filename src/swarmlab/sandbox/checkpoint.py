@@ -77,6 +77,14 @@ class RestoredCheckpoint:
     release: Callable[[], None]
     pager: object | None = None
 
+    def drop_image(self) -> None:
+        """Free the buffers but keep the epochs and the mapping lease.
+
+        Call only once the jail has its own copies, or will never be resumed.
+        """
+        self.image = replace(self.image, memory=b"", vmstate=b"", work=b"")
+        self.pager = None
+
     def require_ready(self, *, clock_ok: bool, reseeded: bool, fresh_bridge: bool) -> None:
         """S5-B owns the single-live-owner session/epoch CAS before restore.
         S5-A pins bytes only. On failure S5-B must fence the jail, confirm
