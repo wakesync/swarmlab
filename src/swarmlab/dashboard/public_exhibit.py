@@ -5,6 +5,7 @@ Layout of a bundle::
     exhibit.json                 canonical swarmlab.exhibit.v1
     vocabulary.json              optional labels for hashed names, only with a replay
     dvr/runs/<run_id>/...        the unchanged summary_only DVR bundle, only with a replay
+    receipts/<sha256>.json       canonical swarmlab.public_receipt.v1, only when signed
     manifest.json                size and SHA-256 of every other file
 
 The dashboard layer may import only ``swarmlab.contracts``, so the caller passes the DVR reader
@@ -15,10 +16,28 @@ in. The module ``swarmlab.telemetry.flusher`` satisfies :class:`DvrCodec` as it 
   sequence ranges, labels or a replay are refused.
 - With it, every stage needs a sequence range whose ends are recorded events. The DVR format does
   not say which receipt belongs to a verdict, so a player must not have to guess.
-- ``checked_by: publisher`` needs the original signed Witness envelopes. They hold private node
+- :data:`PUBLISHER_CHECK` needs the original signed Witness envelopes. They hold private node
   details, so they are checked here and never copied. A reader cannot repeat that check and has to
   trust the publisher for it. Every envelope must come from a sealed sandbox, all of them must
   cover the same source and command, and reruns on several nodes need as many Witness nodes.
+- :data:`PINNED_CHECK` needs public receipts instead, which a reader can verify again. Each rerun
+  needs a receipt of its own, from the node that the stage names. Envelopes are then optional, but
+  they are checked in full when they are supplied.
+
+What a pinned receipt proves: the holder of the pinned key signed that this patch passed in a
+sealed sandbox, for this attempt, node alias, source, command and replay digest.
+
+What it does not prove:
+
+- That the key belongs to a Witness. The keyring is trusted configuration of the caller. It is
+  never read from a bundle or written to one, so a reader must get the pinned key from somewhere
+  other than the bundle.
+- That the run is recent. An exhibit is an archive, so neither ``issued_at`` nor the request nonce
+  is checked for freshness. Nonces only have to differ within one exhibit.
+- Anything else in the exhibit. Titles, ``shows``, ``source_pin``, fact ids and stages other than
+  reruns are statements of the publisher, and no signature covers the bundle as a whole. Someone
+  can remove the receipts together with the claim, and what is left is a valid unsigned exhibit.
+  A reader who expects a signed one must pass ``require_signed=True``.
 """
 
 from __future__ import annotations
@@ -27,7 +46,9 @@ import hashlib
 import hmac
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -54,6 +75,13 @@ from swarmlab.contracts.models import (
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
 )
+from swarmlab.contracts.public_receipt import (
+    MAX_PUBLIC_RECEIPT_BYTES,
+    PinnedKeyring,
+    PublicWitnessReceipt,
+    canonical_public_receipt_bytes,
+    verify_public_witness_receipt,
+)
 from swarmlab.contracts.witness_output import observe_verifier_output
 from swarmlab.dashboard.bounded_io import open_directory, read_at
 from swarmlab.dashboard.loss_curve import loads_strict
@@ -66,6 +94,7 @@ from swarmlab.dashboard.static_export import (
 
 __all__ = [
     "EXHIBIT_KIND",
+    "PINNED_CHECK",
     "PUBLISHER_CHECK",
     "UNVERIFIED",
     "DvrCodec",
@@ -83,6 +112,9 @@ EXHIBIT_FILE: Final = "exhibit.json"
 VOCABULARY_FILE: Final = "vocabulary.json"
 DVR_DIR: Final = "dvr"
 DVR_MANIFEST: Final = "manifest.json"
+RECEIPT_DIR: Final = "receipts"
+# An exhibit has at most 64 stages, so it never needs more receipts than that.
+MAX_RECEIPTS: Final = 64
 SUMMARY_ONLY: Final = "summary_only"
 _HEX64_RE: Final = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _HEX128_RE: Final = re.compile(r"^[0-9a-f]{128}$", re.ASCII)
@@ -92,8 +124,12 @@ _CHUNK_PATH_RE: Final = re.compile(r"chunks/[0-9]{6}-[0-9a-f]{64}\.ndjson\.gz", 
 _KEYFRAME_PATH_RE: Final = re.compile(r"keyframes/[0-9]{6}-[0-9a-f]{64}\.json\.gz", re.ASCII)
 _DIR_NOFOLLOW_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
-# Witness keys are not pinned yet and browsers cannot see the signed envelope, so a public
-# exhibit can make one of these two statements and no stronger one.
+# An exhibit can make one of these three statements and no other. Only PINNED_CHECK says that the
+# Witness key is pinned and that a reader can verify the signature, so it needs public receipts.
+# PUBLISHER_CHECK rests on private envelopes, which a reader cannot see.
+PINNED_CHECK: Final = ExhibitSignatureCheck(
+    checked_by="publisher", key_pinned=True, browser_verifiable=True
+)
 PUBLISHER_CHECK: Final = ExhibitSignatureCheck(
     checked_by="publisher", key_pinned=False, browser_verifiable=False
 )
@@ -146,6 +182,16 @@ class PublicExhibitBundle:
         return self.exhibit.dvr_manifest_sha256 is not None
 
 
+@contextmanager
+def _unchained() -> Generator[None]:
+    """Drop the exception behind a refusal. ``from None`` only hides it, and it can hold input."""
+    try:
+        yield
+    except StaticExportError as exc:
+        exc.__context__ = None
+        raise
+
+
 # Witness signature ---------------------------------------------------------
 
 
@@ -190,6 +236,7 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+@_unchained()
 def check_witness_evidence(evidence: WitnessEvidence, patch_sha256: str) -> WitnessOutcome:
     """Verify both signatures of one envelope for ``patch_sha256`` and return its outcome.
 
@@ -302,10 +349,16 @@ def _verify_evidence(
     return envelope, observed.outcome
 
 
-def _check_signature_claim(exhibit: ExhibitDocument, evidence: Sequence[WitnessEvidence]) -> None:
+def _check_signature_claim(
+    exhibit: ExhibitDocument,
+    evidence: Sequence[WitnessEvidence],
+    receipts: Sequence[PublicWitnessReceipt],
+) -> None:
     if exhibit.signature_check == UNVERIFIED:
         if evidence:
             raise StaticExportError("the exhibit ignores its Witness envelopes")
+        return
+    if receipts and not evidence:
         return
     envelopes: list[_Envelope] = []
     for item in evidence:
@@ -334,6 +387,81 @@ def _check_signature_claim(exhibit: ExhibitDocument, evidence: Sequence[WitnessE
         len({(envelope.base_sha, envelope.verify_cmd_sha256) for envelope in envelopes}) != 1
     ):
         raise StaticExportError("the Witness envelopes do not share one source and command")
+    if any(
+        (receipt.base_sha, receipt.verify_cmd_sha256)
+        != (envelopes[0].base_sha, envelopes[0].verify_cmd_sha256)
+        for receipt in receipts
+    ):
+        raise StaticExportError("the public receipts are for another source or command")
+
+
+# Public receipts -----------------------------------------------------------
+
+
+def _verify_receipt(
+    item: PublicWitnessReceipt | bytes, exhibit: ExhibitDocument, keyring: PinnedKeyring
+) -> tuple[bytes, PublicWitnessReceipt]:
+    """Verify one receipt against the pins and the exhibit. Return its canonical bytes too."""
+    try:
+        raw = item if isinstance(item, bytes) else canonical_public_receipt_bytes(item)
+        check = verify_public_witness_receipt(raw, keyring, require_pass=True)
+        # The verifier has accepted these bytes but does not return the fields.
+        receipt = PublicWitnessReceipt.model_validate_json(raw)
+        canonical = canonical_public_receipt_bytes(receipt)
+    except (ValueError, TypeError, RecursionError) as exc:
+        # The contract raises plain ValueErrors with fixed texts. Any subclass can hold input.
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        raise StaticExportError(f"a public receipt does not verify: {reason}") from None
+    if raw != canonical:
+        raise StaticExportError("a public receipt is not canonical JSON")
+    if check != exhibit.signature_check:
+        raise StaticExportError("the exhibit does not claim the check of its public receipts")
+    if (receipt.patch_sha256, receipt.attempt_public_id, receipt.dvr_manifest_sha256) != (
+        exhibit.patch_sha256,
+        exhibit.attempt_public_id,
+        exhibit.dvr_manifest_sha256,
+    ):
+        raise StaticExportError("a public receipt is for another patch, attempt or replay")
+    return raw, receipt
+
+
+def _check_receipts(
+    exhibit: ExhibitDocument,
+    items: Sequence[PublicWitnessReceipt | bytes],
+    keyring: PinnedKeyring | None,
+) -> tuple[dict[str, bytes], tuple[PublicWitnessReceipt, ...]]:
+    """Verify all receipts of a signed exhibit and return their files and fields."""
+    if keyring is None:
+        raise StaticExportError("a public receipt needs a pinned keyring")
+    if len(items) > MAX_RECEIPTS:
+        raise StaticExportError("the exhibit has too many public receipts")
+    verified = [_verify_receipt(item, exhibit, keyring) for item in items]
+    receipts = tuple(receipt for _, receipt in verified)
+    if len({receipt.request_nonce for receipt in receipts}) != len(receipts):
+        raise StaticExportError("two public receipts share one request nonce")
+    # Both sides use public aliases here, so each rerun is matched with a receipt of its node. A
+    # rerun without a node takes any receipt that is left over.
+    reruns = [stage.node for stage in exhibit.stages if stage.kind == "rerun"]
+    named = Counter(node for node in reruns if node is not None)
+    if len(receipts) < len(reruns) or named - Counter(r.node_alias for r in receipts):
+        raise StaticExportError("each rerun needs a public receipt of its own from its node")
+    if len({(receipt.base_sha, receipt.verify_cmd_sha256) for receipt in receipts}) != 1:
+        raise StaticExportError("the public receipts do not share one source and command")
+    files = {f"{RECEIPT_DIR}/{hashlib.sha256(raw).hexdigest()}.json": raw for raw, _ in verified}
+    return files, receipts
+
+
+def _read_receipts(directory: int) -> tuple[bytes, ...]:
+    """Read the receipt files of a bundle. Their names are compared later, with all others."""
+    try:
+        names = _list_nofollow(directory, (RECEIPT_DIR,))
+    except FileNotFoundError:
+        return ()
+    if len(names) > MAX_RECEIPTS:
+        raise StaticExportError("the exhibit has too many public receipts")
+    return tuple(
+        read_at(directory, (RECEIPT_DIR, name), MAX_PUBLIC_RECEIPT_BYTES) for name in sorted(names)
+    )
 
 
 # DVR replay ----------------------------------------------------------------
@@ -461,9 +589,15 @@ def _check_replay_links(
 
 
 def _assemble(
-    exhibit: ExhibitDocument, dvr: DvrSource | None, vocabulary: PublicVocabulary | None
-) -> PublicExhibitBundle:
-    """Check everything a reader can check, and return the exact files."""
+    exhibit: ExhibitDocument,
+    dvr: DvrSource | None,
+    vocabulary: PublicVocabulary | None,
+    receipts: Sequence[PublicWitnessReceipt | bytes],
+    keyring: PinnedKeyring | None,
+    require_signed: bool,
+) -> tuple[PublicExhibitBundle, tuple[PublicWitnessReceipt, ...]]:
+    """Check everything a reader can check, and return the exact files and verified receipts."""
+    verified: tuple[PublicWitnessReceipt, ...] = ()
     try:
         # Parse the bytes that are published, whatever built the objects.
         files = {EXHIBIT_FILE: canonical_mission_bytes(exhibit)}
@@ -471,7 +605,12 @@ def _assemble(
         if vocabulary is not None:
             files[VOCABULARY_FILE] = canonical_mission_bytes(vocabulary)
             vocabulary = parse_public_vocabulary(files[VOCABULARY_FILE])
-        if exhibit.signature_check not in (PUBLISHER_CHECK, UNVERIFIED):
+        if receipts:
+            receipt_files, verified = _check_receipts(exhibit, receipts, keyring)
+            files.update(receipt_files)
+        elif require_signed:
+            raise StaticExportError("a signed exhibit is required, but there is no public receipt")
+        elif exhibit.signature_check not in (PUBLISHER_CHECK, UNVERIFIED):
             raise StaticExportError("the exhibit claims a stronger signature check than exists")
         if exhibit.dvr_manifest_sha256 is None:
             if dvr is not None or vocabulary is not None:
@@ -489,22 +628,29 @@ def _assemble(
     except ValueError as exc:
         # A parser error can hold the input, so it is neither repeated nor chained.
         raise StaticExportError(f"exhibit refused: {type(exc).__name__}") from None
-    return PublicExhibitBundle(exhibit, vocabulary, MappingProxyType(seal(EXHIBIT_KIND, files)))
+    sealed = MappingProxyType(seal(EXHIBIT_KIND, files))
+    return PublicExhibitBundle(exhibit, vocabulary, sealed), verified
 
 
+@_unchained()
 def build_public_exhibit(
     exhibit: ExhibitDocument,
     *,
     dvr: DvrSource | None = None,
     vocabulary: PublicVocabulary | None = None,
     evidence: Sequence[WitnessEvidence] = (),
+    receipts: Sequence[PublicWitnessReceipt | bytes] = (),
+    keyring: PinnedKeyring | None = None,
+    require_signed: bool = False,
 ) -> PublicExhibitBundle:
     """Verify an exhibit with everything it refers to. Nothing is written.
 
+    ``receipts`` makes a signed exhibit. It needs ``keyring``, and an exhibit that states
+    :data:`PINNED_CHECK`. ``require_signed`` refuses an exhibit without receipts.
     Raises ``StaticExportError``, or ``StaticExportLeakError`` for private text.
     """
-    bundle = _assemble(exhibit, dvr, vocabulary)
-    _check_signature_claim(bundle.exhibit, evidence)
+    bundle, verified = _assemble(exhibit, dvr, vocabulary, tuple(receipts), keyring, require_signed)
+    _check_signature_claim(bundle.exhibit, evidence, verified)
     return bundle
 
 
@@ -515,31 +661,58 @@ def export_public_exhibit(
     dvr: DvrSource | None = None,
     vocabulary: PublicVocabulary | None = None,
     evidence: Sequence[WitnessEvidence] = (),
+    receipts: Sequence[PublicWitnessReceipt | bytes] = (),
+    keyring: PinnedKeyring | None = None,
+    require_signed: bool = False,
 ) -> PublicExhibitBundle:
-    """Build an exhibit and publish it to the new directory ``output_dir`` in one step."""
-    bundle = build_public_exhibit(exhibit, dvr=dvr, vocabulary=vocabulary, evidence=evidence)
+    """Build an exhibit and publish it to the new directory ``output_dir`` in one step.
+
+    The arguments are those of :func:`build_public_exhibit`. The keyring is never written.
+    """
+    bundle = build_public_exhibit(
+        exhibit,
+        dvr=dvr,
+        vocabulary=vocabulary,
+        evidence=evidence,
+        receipts=receipts,
+        keyring=keyring,
+        require_signed=require_signed,
+    )
     publish_new_directory(bundle.files, output_dir)
     check_directory(output_dir, bundle.files)
     return bundle
 
 
-def _list_runs_nofollow(directory: int) -> list[str]:
-    """List ``dvr/runs`` under an open directory fd without following any symlinks."""
-    dvr_fd = os.open(DVR_DIR, _DIR_NOFOLLOW_FLAGS, dir_fd=directory)
+def _list_nofollow(directory: int, parts: Sequence[str]) -> list[str]:
+    """List the folder ``parts`` under an open directory fd without following any symlinks."""
+    current = os.dup(directory)
     try:
-        runs_fd = os.open("runs", _DIR_NOFOLLOW_FLAGS, dir_fd=dvr_fd)
+        for part in parts:
+            child = os.open(part, _DIR_NOFOLLOW_FLAGS, dir_fd=current)
+            os.close(current)
+            current = child
+        return os.listdir(current)
     finally:
-        os.close(dvr_fd)
-    try:
-        return os.listdir(runs_fd)
-    finally:
-        os.close(runs_fd)
+        os.close(current)
 
 
-def load_public_exhibit(root: Path, codec: DvrCodec) -> PublicExhibitBundle:
+@_unchained()
+def load_public_exhibit(
+    root: Path,
+    codec: DvrCodec,
+    *,
+    keyring: PinnedKeyring | None = None,
+    require_signed: bool = False,
+) -> PublicExhibitBundle:
     """Verify a published bundle before playback and return the checked bytes.
 
-    One changed byte anywhere is refused. Play from ``files``, not from the directory.
+    The directory must hold exactly the files, manifest included, that are rebuilt from its verified
+    content. A receipt signs only its own statement, not the whole bundle. Play from ``files``, not
+    from the directory.
+
+    A bundle with receipts needs ``keyring``, which must not come from the bundle or its source.
+    Without one it is refused and never treated as unsigned. An unsigned bundle still loads when a
+    keyring is given, unless ``require_signed`` is set.
     """
     try:
         with open_directory(root) as directory:
@@ -554,14 +727,15 @@ def load_public_exhibit(root: Path, codec: DvrCodec) -> PublicExhibitBundle:
             )
             dvr = None
             if exhibit.dvr_manifest_sha256 is not None:
-                runs = _list_runs_nofollow(directory)
+                runs = _list_nofollow(directory, (DVR_DIR, "runs"))
                 if len(runs) != 1:
                     raise StaticExportError("the bundle must hold one DVR run")
                 dvr = DvrSource(codec, root / DVR_DIR, runs[0])
+            receipts = _read_receipts(directory)
     except PublicLeakError as exc:
         raise StaticExportLeakError(f"exhibit refused: {exc}") from None
     except (OSError, ValueError, RecursionError) as exc:
         raise StaticExportError(f"exhibit unreadable: {type(exc).__name__}") from None
-    bundle = _assemble(exhibit, dvr, vocabulary)
+    bundle, _ = _assemble(exhibit, dvr, vocabulary, receipts, keyring, require_signed)
     check_directory(root, bundle.files)
     return bundle
