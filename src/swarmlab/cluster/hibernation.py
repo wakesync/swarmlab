@@ -33,6 +33,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from swarmlab.core.hibernation import (
     HIBERNATED_STATES,
+    RESIDENT_STATES,
     TERMINAL_STATES,
     AttemptRecord,
     ControllerState,
@@ -68,6 +69,7 @@ from swarmlab.core.hibernation import (
     fail_hibernation_precommit,
     fail_thaw,
     ingest_pressure_sample,
+    logical_session_count,
     make_controller,
     mark_hibernation_paused,
     pressure_decision,
@@ -83,9 +85,10 @@ from swarmlab.sandbox.checkpoint import (
     FencedCapture,
     GenerationHandle,
     Image,
+    LocalCheckpointEngine,
     RestoredCheckpoint,
 )
-from swarmlab.sandbox.snapshot_tiers import IntegrityError, PinInUseError, Tier
+from swarmlab.sandbox.snapshot_tiers import Entry, IntegrityError, PinInUseError, Tier
 
 from .host_pressure import sample_memory_io_psi
 
@@ -186,6 +189,7 @@ class _FencedStore(Protocol):
 @dataclass(frozen=True)
 class HibernationConfig:
     max_hibernated_session_slots: int = 8
+    max_logical_sessions: int | None = None
     session_ttl_ms: int = 3_600_000
     idle_ttl_ms: int = 600_000
     wake_headroom_slots: int = 1
@@ -207,6 +211,10 @@ class HibernationConfig:
     pressure: PressurePolicyConfig = field(default_factory=PressurePolicyConfig)
 
     def __post_init__(self) -> None:
+        if self.max_logical_sessions is not None and (
+            type(self.max_logical_sessions) is not int or self.max_logical_sessions < 1
+        ):
+            raise ValueError("max_logical_sessions must be an integer >= 1")
         for name, minimum in (
             ("max_hibernated_session_slots", 0),
             ("session_ttl_ms", 1),
@@ -339,13 +347,16 @@ class HibernationController[V]:
         sink: EventSink | None = None,
         worker_epoch: int | None = None,
         foreign_slots: Callable[[], int] = lambda: 0,
+        recover_private_store: bool = False,
     ) -> None:
         """``foreign_slots`` counts physical slots held by work this controller does not own.
 
         It is called under the controller lock, so it must not block or take a lock.
+        Only the exclusive worker namespace owner may set ``recover_private_store``.
         """
         self.config = config
         self._foreign_slots = foreign_slots
+        self._recover_private_store = recover_private_store
         self.engine = engine
         self.adapter = adapter
         self.host = host
@@ -358,12 +369,19 @@ class HibernationController[V]:
         self.active_capacity = active_capacity
         # Without an engine nothing can sleep, so nothing may be oversubscribed either.
         self.sleep_capacity = config.max_hibernated_session_slots if engine is not None else 0
-        self.max_logical = active_capacity + self.sleep_capacity
+        upper_logical = active_capacity + self.sleep_capacity
+        if config.max_logical_sessions is not None:
+            if config.max_logical_sessions > upper_logical:
+                raise ValueError("max_logical_sessions exceeds active plus hibernated capacity")
+            self.max_logical = config.max_logical_sessions
+        else:
+            self.max_logical = upper_logical
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._state = make_controller(
             active_capacity=active_capacity,
             sleep_capacity=self.sleep_capacity,
+            logical_capacity=self.max_logical,
             dwell_config=config.dwell,
             pressure_config=config.pressure,
         )
@@ -468,6 +486,23 @@ class HibernationController[V]:
             s = self._sessions.get(sid)
             return None if s is None else self._view(s)
 
+    def is_vm_idle(self, vm: V) -> bool:
+        """Return True only when ``vm`` belongs to a live, non-executing session."""
+        with self._lock:
+            for s in self._sessions.values():
+                if s.vm is vm:
+                    if s.op_active or s.op_waiting or s.deleting:
+                        return False
+                    rec = self._state.get_attempt(s.sid)
+                    if rec is None or rec.in_flight_ops != 0:
+                        return False
+                    return rec.state in (
+                        HibernationState.ACTIVE_EXEC,
+                        HibernationState.THINK_IDLE,
+                        HibernationState.HIBERNATING,
+                    )
+            return False
+
     def _sleepers(self) -> list[_Session[V]]:
         return [s for s in self._sessions.values() if self._rec(s).state in HIBERNATED_STATES]
 
@@ -486,9 +521,7 @@ class HibernationController[V]:
         return len(self._backlog)
 
     def _logical(self) -> int:
-        return sum(
-            r.state not in TERMINAL_STATES or r.unsafe_debt for r in self._state.attempt_records()
-        )
+        return logical_session_count(self._state)
 
     def _free_slots(self) -> int:
         """Active tokens that also have a physical slot behind them."""
@@ -522,6 +555,8 @@ class HibernationController[V]:
             now = self._now()
             if sid in self._sessions:
                 raise ValueError("duplicate session")
+            if self._logical() >= self.max_logical:
+                raise self._retry(429, "logical session limit reached")
             if self._admissible(now) < 1:
                 self._backlog.append(now)
                 self._kick.set()
@@ -1180,6 +1215,7 @@ class HibernationController[V]:
                 )
                 if begun.accepted:
                     self._apply(begun)
+            generation = self._rec(s).thaw_target_generation
             thawing = self._rec(s).state == HibernationState.THAWING
         if not thawing:
             self._drop_host(s)
@@ -1190,6 +1226,11 @@ class HibernationController[V]:
         resumed = False
         try:
             restored = engine.restore(handle, tenant=s.tenant, attempt=s.sid)
+            if (
+                restored.image.epoch != generation
+                or restored.image.disk_epoch != restored.image.epoch
+            ):
+                raise IntegrityError("stale checkpoint generation")
             vm = self.adapter.new_jail(template)
             s.vm = vm
             self.adapter.load_paused(vm, restored.image)
@@ -1362,6 +1403,35 @@ class HibernationController[V]:
                 if self._state.pressure.last_sample_ms != previous_ms:
                     self._oom_pending = False
 
+    def _discard_private_generations(self) -> None:
+        """Exclusive, quiescent namespace only. No old route survives restart."""
+        engine = self.engine
+        if not isinstance(engine, LocalCheckpointEngine):
+            raise RuntimeError("private checkpoint store required")
+        store = engine.store
+        with store.transaction():
+            pending = {k: e for k, e in store.entries.items() if e.tier != Tier.L3}
+            if any(e.mappings or not e.tenant or not e.attempt for e in pending.values()):
+                raise RuntimeError("checkpoint ownership unresolved")
+        while pending:
+            leaves = pending.keys() - {e.parent for e in pending.values()}
+            if not leaves:
+                raise RuntimeError("checkpoint dependency cycle")
+            for key in leaves:
+                entry = pending.pop(key)
+                handle = GenerationHandle(key, entry.tenant, entry.attempt, entry.digest)
+                if entry.fenced:
+                    engine.discard_fenced(handle, cgroup_empty=True)
+                else:
+                    engine.reap(handle)
+
+    def request_sweep(self) -> None:
+        # Do not block the UID/pin reaper behind sampling or storage IO.
+        if self._thread is None:
+            self.sweep()
+        else:
+            self._kick.set()
+
     def sweep(self) -> None:
         """Run one policy pass. Slow work is queued on the IO executor."""
         self.sample_pressure()
@@ -1448,7 +1518,10 @@ class HibernationController[V]:
     def start(self) -> None:
         """Start sweeping. Call after the worker has fenced its predecessor's jails."""
         if self.engine is not None:
-            self.engine.reconcile()
+            if not self._recover_private_store:
+                self.engine.reconcile()
+            else:
+                self._discard_private_generations()
         self.sample_pressure()
         self._thread = threading.Thread(target=self._loop, name="hibernation-sweep", daemon=True)
         self._thread.start()
@@ -1487,16 +1560,65 @@ class HibernationController[V]:
                     logger.exception("hibernation shutdown cleanup failed")
         self._drain_garbage()
         self.flush_events()
+        if self._recover_private_store:
+            if self._logical() or self._garbage:
+                raise RuntimeError("unresolved hibernation teardown")
+            self._discard_private_generations()
 
     # -- health ------------------------------------------------------------------------
 
+    def _checkpoint_storage_stats(self) -> dict[str, int]:
+        engine = self.engine
+        if not isinstance(engine, LocalCheckpointEngine):
+            return {
+                "checkpoint_entries": 0,
+                "checkpoint_fenced_entries": 0,
+                "checkpoint_bytes_used": 0,
+                "checkpoint_bytes_capacity": 0,
+            }
+        store = engine.store
+        entries: tuple[Entry, ...] = ()
+        for _ in range(2):
+            try:
+                entries = tuple(store.entries.values())
+                break
+            except RuntimeError:
+                continue
+        live = [e for e in entries if not e.staging and not e.deleting]
+        return {
+            "checkpoint_entries": len(live),
+            "checkpoint_fenced_entries": sum(1 for e in live if e.fenced),
+            "checkpoint_bytes_used": sum(e.charge for e in entries),
+            "checkpoint_bytes_capacity": store.limits.capacity,
+        }
+
     def health(self, tier_free_bytes: dict[str, int]) -> dict[str, object]:
         """Versioned ``hibernation_v1`` wire object. Unsafe debt counts as active."""
+        storage_stats = self._checkpoint_storage_stats()
         with self._lock:
             now = self._now()
             state = self._state
+            recs = state.attempt_records()
+            decision = pressure_decision(state.pressure, now_ms=now, config=self.config.pressure)
+            resident_sessions = sum(1 for r in recs if r.state in RESIDENT_STATES)
+            executing_sessions = sum(
+                1 for s in self._sessions.values() if s.op_active or self._rec(s).in_flight_ops > 0
+            )
+            hibernating_sessions = sum(1 for r in recs if r.state == HibernationState.HIBERNATING)
+            hibernated_sessions = sum(1 for r in recs if r.state in HIBERNATED_STATES)
+            waking_sessions = sum(1 for r in recs if r.state == HibernationState.THAWING)
+            quarantined_sessions = sum(
+                1 for r in recs if r.state == HibernationState.QUARANTINED and r.unsafe_debt
+            )
+            sample_age_ms = (
+                None
+                if state.pressure.last_sample_ms is None
+                else max(0, now - state.pressure.last_sample_ms)
+            )
             return {
                 "version": HIBERNATION_WIRE_VERSION,
+                "hibernation_enabled": True,
+                "checkpoint_enabled": self.engine is not None,
                 "worker_epoch": self.worker_epoch,
                 "max_active_exec_slots": self.active_capacity,
                 "active_exec_slots": self.active_capacity - state.active_tokens_free,
@@ -1504,10 +1626,24 @@ class HibernationController[V]:
                 "hibernated_session_slots": self.sleep_capacity - state.sleep_tokens_free,
                 "max_logical_sessions": self.max_logical,
                 "logical_sessions": self._logical(),
+                "resident_sessions": resident_sessions,
+                "executing_sessions": executing_sessions,
+                "hibernating_sessions": hibernating_sessions,
+                "hibernated_sessions": hibernated_sessions,
+                "waking_sessions": waking_sessions,
+                "quarantined_sessions": quarantined_sessions,
+                "unsafe_active_debt": state.unsafe_active_debt,
                 "wake_queue_depth": len(self._queued_wakes(now)),
                 "admissible_new": self._admissible(now),
-                "pressure_mode": pressure_decision(
-                    state.pressure, now_ms=now, config=self.config.pressure
-                ).mode.value,
+                "pressure_mode": decision.mode.value,
+                "pressure": {
+                    "mode": decision.mode.value,
+                    "hard_freeze_reasons": list(state.pressure.hard_freeze_reasons),
+                    "ramdisk_free_pct": round(state.pressure.last_ramdisk_free_pct, 2),
+                    "oom_latched": bool(state.pressure.oom_latched),
+                    "active_writers": state.pressure.active_writers,
+                    "sample_age_ms": sample_age_ms,
+                },
+                **storage_stats,
                 "tier_free_bytes": dict(tier_free_bytes),
             }

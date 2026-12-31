@@ -1020,6 +1020,7 @@ class AttemptRecord:
 class ControllerState:
     active_capacity: int = 1
     sleep_capacity: int = 2
+    logical_capacity: int | None = None
     active_tokens_free: int = 1
     sleep_tokens_free: int = 2
     unsafe_active_debt: int = 0
@@ -1075,20 +1076,41 @@ class ReclaimPlan:
     candidate_attempt_ids: tuple[str, ...]
 
 
+def effective_logical_capacity(state: ControllerState) -> int:
+    """Return the hard logical session cap (defaults to active + sleep when omitted)."""
+    if state.logical_capacity is None:
+        return state.active_capacity + state.sleep_capacity
+    return state.logical_capacity
+
+
+def logical_session_count(state: ControllerState) -> int:
+    """Count non-terminal attempts plus quarantined attempts holding unsafe debt."""
+    return sum(
+        1 for r in state.attempt_records() if r.state not in TERMINAL_STATES or r.unsafe_debt
+    )
+
+
 def make_controller(
     *,
     active_capacity: int = 1,
     sleep_capacity: int = 2,
+    logical_capacity: int | None = None,
     dwell_config: DwellPolicyConfig = DwellPolicyConfig(),
     pressure_config: PressurePolicyConfig = PressurePolicyConfig(),
 ) -> ControllerState:
     if not _is_pos_int(active_capacity) or not _is_nonneg_int(sleep_capacity):
         raise ValueError("invalid capacity bounds")
+    resolved_logical = (
+        active_capacity + sleep_capacity if logical_capacity is None else logical_capacity
+    )
+    if not _is_pos_int(resolved_logical) or resolved_logical > active_capacity + sleep_capacity:
+        raise ValueError("invalid logical capacity bounds")
     _validate_dwell_config(dwell_config)
     _validate_pressure_config(pressure_config)
     return ControllerState(
         active_capacity=active_capacity,
         sleep_capacity=sleep_capacity,
+        logical_capacity=resolved_logical,
         active_tokens_free=active_capacity,
         sleep_tokens_free=sleep_capacity,
         dwell_config=dwell_config,
@@ -1330,6 +1352,8 @@ def admit_attempt(
         return _reject(state, "invalid_attempt_parameters")
     if state.get_attempt(attempt_id) is not None:
         return _reject(state, "duplicate_attempt_id")
+    if logical_session_count(state) >= effective_logical_capacity(state):
+        return _reject(state, "logical_capacity_exceeded")
     # Hard freeze sheds new interactive admissions before compromising witness or wakes.
     p_decision = pressure_decision(
         state.pressure, now_ms=now_ms, config=state.pressure_config, max_psi_age_ms=max_psi_age_ms
@@ -3907,10 +3931,16 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
                 f"{r.restored_mem_epoch} != {r.latest_generation}"
             )
 
-    # 3. Bounded active/sleep token counts, unsafe resource debt, and disk writer leases
+    # 3. Bounded active/sleep/logical counts, unsafe resource debt, and disk writer leases
     active_held = sum(1 for r in recs if r.active_token_held)
     sleep_held = sum(r.sleep_tokens_held for r in recs)
     debt_count = sum(1 for r in recs if r.unsafe_debt)
+    logical_cap = effective_logical_capacity(state)
+    logical_held = logical_session_count(state)
+    if not _is_pos_int(logical_cap) or logical_cap > state.active_capacity + state.sleep_capacity:
+        violations.append("inv_bounded_tokens_and_debt: logical_capacity out of bounds")
+    if logical_held > logical_cap:
+        violations.append("inv_bounded_tokens_and_debt: logical sessions exceed logical_capacity")
     if not (0 <= state.active_tokens_free <= state.active_capacity):
         violations.append("inv_bounded_tokens_and_debt: active_tokens_free out of bounds")
     if not (0 <= state.sleep_tokens_free <= state.sleep_capacity):

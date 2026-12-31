@@ -1,0 +1,480 @@
+"""T1-04: offline worker boundary, real ledger, forced crash and capacity guards."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+from collections.abc import Iterator
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from swarmlab.cluster import worker_daemon as wd
+from swarmlab.cluster.registry import parse_hibernation_v1
+from swarmlab.core import hibernation as core
+from swarmlab.core.witness_pool import Pool
+from swarmlab.sandbox.checkpoint import LocalCheckpointEngine
+from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
+from swarmlab.sandbox.hibernation_adapter import FirecrackerHibernationAdapter, Manifest
+from test_s5_engine import image
+from test_s5_runtime_wiring import CONFIG, GOOD, TOKEN, Rig
+
+
+@pytest.fixture
+def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
+    worker = Rig(
+        tmp_path,
+        monkeypatch,
+        slots=2,
+        config=replace(CONFIG, max_logical_sessions=2, wake_headroom_slots=0),
+    )
+    try:
+        yield worker
+    finally:
+        worker.close()
+
+
+def health(rig: Rig) -> dict[str, Any]:
+    body = rig.call("GET", "/v1/health").body
+    assert body["hibernation_enabled"] and parse_hibernation_v1(body)
+    return body["hibernation_v1"]
+
+
+def test_sleep_does_not_free_logical_admission(rig: Rig) -> None:
+    first, second = rig.create(), rig.create()
+    assert health(rig)["resident_sessions"] == 2
+    rig.hibernate(first)
+    h = health(rig)
+    assert h["hibernated_sessions"] == 1 and h["active_exec_slots"] == 1
+    assert h["logical_sessions"] == h["max_logical_sessions"] == 2 and not h["admissible_new"]
+    assert rig.try_create().status == 429 and len(rig.vms) == 2
+    rig.ctl.delete(second)
+    assert rig.create()
+
+
+def test_lost_cgroup_holds_logical_and_active_until_sweep(rig: Rig) -> None:
+    sid, other = rig.create(), rig.create()
+    rig.hibernate(other)
+    rig.adapter.cgroup_empties = False
+    rig.ctl.delete(sid)
+    rig.daemon._reap_once()
+    assert rig.ctl.wait_idle()
+    h = health(rig)
+    assert h["logical_sessions"] == 2 and h["quarantined_sessions"] == h["active_exec_slots"] == 1
+    assert rig.try_create().status == 429 and rig.daemon._admitted_sessions == 1
+    rig.adapter.cgroup_empties = True
+    rig.daemon._reap_once()
+    assert rig.ctl.wait_idle() and not rig.daemon._admitted_sessions
+    assert health(rig)["logical_sessions"] == 1 and rig.create()
+
+
+def test_delete_during_capture_never_releases_early(rig: Rig) -> None:
+    sid = rig.create()
+    rig.create()
+    rig.fake.gate = threading.Event()
+    rig.idle(sid)
+    rig.daemon._reap_once()
+    assert rig.fake.entered.wait(5)
+    h = health(rig)
+    assert h["hibernating_sessions"] == 1 and h["active_exec_slots"] == 2
+    assert rig.daemon._admitted_sessions == 2
+    assert rig.call("DELETE", f"/v1/sessions/{sid}").status == 409
+    rig.fake.gate.set()
+    assert rig.ctl.wait_idle() and not rig.fake.images
+    assert rig.exec(sid, "never").status == 410 and health(rig)["logical_sessions"] == 1
+
+
+def test_duplicate_wake_and_stale_lease_cannot_allocate(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = rig.create()
+    rig.create()
+    rig.hibernate(sid)
+    entered, release = threading.Event(), threading.Event()
+
+    def ready(vm: object) -> wd.GuestReadiness:
+        entered.set()
+        assert release.wait(5)
+        return wd.GuestReadiness(True, True, True)
+
+    monkeypatch.setattr(rig.adapter, "resume_ready", ready)
+    try:
+        assert rig.think(sid, "end", 1).status == 200 and entered.wait(5)
+        assert rig.think(sid, "end", 1).status == 200
+        h = health(rig)
+        assert h["waking_sessions"] == 1 and h["logical_sessions"] == 2 and h["admissible_new"] == 0
+        assert rig.adapter.calls.count("load") == 1 and len(rig.daemon._thaws) == 1
+    finally:
+        release.set()
+    assert rig.ctl.wait_idle()
+    assert rig.think(sid, "start", 2, lease_epoch=1).status == 409
+    assert health(rig)["resident_sessions"] == 2
+
+
+def test_stale_generation_never_launches(rig: Rig) -> None:
+    sid = rig.create()
+    rig.create()
+    rig.hibernate(sid)
+    key = next(iter(rig.fake.images))
+    rig.fake.images[key] = replace(rig.fake.images[key], epoch=42, disk_epoch=42)
+    assert rig.exec(sid, "never").status == 410
+    assert "load" not in rig.adapter.calls
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--checkpoint-required"],
+        ["--checkpoint-root", "/no"],
+        ["--sleep-slots", "1"],
+        ["--exclusive-verify"],
+        ["--logical-limit", "5"],
+    ],
+)
+def test_cli_no_implicit_checkpoint_fallback(flags: list[str]) -> None:
+    with pytest.raises(SystemExit) as err:
+        wd.main(["--enable-hibernation", *flags])
+    assert err.value.code == 2
+
+
+def runtime(root: Path) -> wd.HibernationRuntimeConfig:
+    artifact = root / "build"
+    artifact.write_bytes(b"build")
+    artifact.chmod(0o755)
+    digest = hashlib.sha256(b"build").hexdigest()
+    manifest = Manifest(digest, digest, digest, "1.18", "agent", "a" * 64)
+    path = root / "manifest"
+    path.write_text(json.dumps(asdict(manifest)))
+    path.chmod(0o600)
+    store = root / "checkpoints"
+    store.mkdir(0o700)
+    return wd.HibernationRuntimeConfig(
+        store,
+        wd.load_hibernation_manifest(path),
+        2,
+        logical_limit=2,
+        sampler=lambda now: replace(GOOD, timestamp_ms=now),
+    )
+
+
+def worker(cfg: wd.HibernationRuntimeConfig, **kwargs: Any) -> wd.ClusterWorkerDaemon:
+    root = cfg.checkpoint_root.parent
+    artifact = root / "build"
+    pool = FirecrackerSnapshotPool(
+        ramdisk=root,
+        kernel_path=artifact,
+        rootfs_path=artifact,
+        firecracker_bin=artifact,
+        jailer_bin=artifact,
+        cgroup_root=root / "cg",
+        lock_dir=root / "locks",
+    )
+    parent = pool.cgroup_root / pool.parent_cgroup
+    parent.mkdir(parents=True, exist_ok=True)
+    (parent / "cgroup.events").write_text("populated 0\n")
+    return wd.ClusterWorkerDaemon(port=0, token=TOKEN, pool=pool, hibernation_runtime=cfg, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "fault", ["helper", "layout", "tmpfs", "pressure", "permissions", "launcher", "cgroup"]
+)
+def test_factory_fails_before_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    cfg = runtime(tmp_path)
+    monkeypatch.setattr(wd, "is_memory_backed_fs", Mock(return_value=fault != "tmpfs"))
+    if fault == "helper":
+        cfg = replace(cfg, manifest=replace(cfg.manifest, privileged_reseed_helper=None))
+    if fault == "layout":
+        cfg = replace(cfg, manifest=replace(cfg.manifest, kernel="0" * 64))
+    if fault == "pressure":
+        cfg = replace(cfg, sampler=Mock(side_effect=OSError))
+    if fault == "permissions":
+        cfg.checkpoint_root.chmod(0o755)
+    daemon = worker(cfg)
+    if fault == "launcher":
+        daemon.pool.jailer = None
+    if fault == "cgroup":
+        (daemon.pool.cgroup_root / daemon.pool.parent_cgroup / "cgroup.events").unlink()
+    try:
+        with pytest.raises((ValueError, RuntimeError)):
+            daemon.start()
+        assert not daemon.thread.is_alive()
+    finally:
+        daemon.close()
+
+
+def test_thin_and_witness_refused(tmp_path: Path) -> None:
+    cfg = runtime(tmp_path)
+    with pytest.raises(ValueError, match="thin"):
+        worker(cfg, thin_config=(Mock(), 1))
+    with pytest.raises(ValueError, match="witness"):
+        worker(cfg, exclusive_verify=True)
+
+
+@pytest.mark.parametrize("edge", ["capture", "restore"])
+def test_killed_worker_reaps_private_generations_after_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edge: str
+) -> None:
+    cfg = runtime(tmp_path)
+    monkeypatch.setattr(wd, "is_memory_backed_fs", Mock(return_value=True))
+    pid = os.fork()
+    if not pid:
+        try:
+            daemon = worker(cfg)
+            daemon.start()
+            assert daemon.hibernation
+            engine = daemon.hibernation.engine
+            assert isinstance(engine, LocalCheckpointEngine)
+
+            def crash() -> bool:
+                os.kill(os.getpid(), signal.SIGKILL)
+                return False
+
+            handle = engine.capture(
+                "tenant", "session", image(1), teardown=crash if edge == "capture" else lambda: True
+            )
+            engine.restore(handle, tenant="tenant", attempt="session")
+            crash()
+        finally:
+            os._exit(3)
+    assert os.waitpid(pid, 0)[1] == signal.SIGKILL
+    assert list((cfg.checkpoint_root / "hot").iterdir())
+    replacement = worker(cfg)
+    try:
+        replacement.start()
+        ctl = replacement.hibernation
+        assert ctl and isinstance(ctl.adapter, FirecrackerHibernationAdapter)
+        assert isinstance(ctl.engine, LocalCheckpointEngine) and not ctl.engine.store.entries
+        assert not list((cfg.checkpoint_root / "hot").iterdir())
+        ctl.engine.capture("tenant", "new", image(2), teardown=lambda: True)
+        h = replacement._health()["hibernation_v1"]
+        assert isinstance(h, dict) and h["checkpoint_bytes_used"] > 0
+        assert str(tmp_path) not in json.dumps(h) and TOKEN not in json.dumps(h)
+    finally:
+        replacement.close()
+        assert replacement.wait_closed(5)
+    assert not list((cfg.checkpoint_root / "hot").iterdir())
+
+
+def _quint_bin() -> str:
+    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    assert quint, "Quint not installed"
+    return quint
+
+
+def test_logical_guard_itf(tmp_path: Path) -> None:
+    out = tmp_path / "cap.json"
+    subprocess.run(
+        [
+            _quint_bin(),
+            "run",
+            "specs/quint/vm_hibernation_lifecycle.qnt",
+            "--backend=rust",
+            "--n-threads=1",
+            "--seed=35",
+            "--max-samples=1",
+            "--max-steps=5",
+            "--step=capReplay",
+            f"--out-itf={out}",
+            "--verbosity=0",
+        ],
+        check=True,
+        timeout=90,
+    )
+    state, _ = core.ingest_pressure_sample(core.make_controller(logical_capacity=2), GOOD)
+
+    def admit(s: core.ControllerState, key: str) -> core.TransitionResult:
+        return core.admit_attempt(
+            s,
+            attempt_id=key,
+            attempt_pseudonym=key,
+            tenant_id=key,
+            capabilities=core.SessionCapabilities(is_witness=key == "b"),
+            now_ms=0,
+            ttl_ms=5000,
+        )
+
+    state = admit(admit(state, "a").state, "b").state
+    for row in json.loads(out.read_text())["states"]:
+        s = row["s"]
+        match s["event"]:
+            case "warm_ready":
+                state = core.stage_warm_ready(state, "a", expected_epoch=0, now_ms=0).state
+            case "dirty":
+                state = core.request_delete_or_expire(state, "a", now_ms=0).state
+            case "refused":
+                assert admit(state, "c").reason == "logical_capacity_exceeded"
+            case "quarantine_swept":
+                state = core.sweep_quarantined_cgroup(state, "a", cgroup_empty=True, now_ms=0).state
+            case "admit_cold":
+                state = admit(state, "c").state
+            case _:
+                assert s["event"] == "init"
+        rec = state.get_attempt("a")
+        assert (
+            rec
+            and rec.state.value == s["a1"]["phase"]
+            and rec.unsafe_debt == s["a1"]["unsafe_debt"]
+        )
+        assert (state.get_attempt("c") is not None) == s["contender"]
+        assert not core.check_controller_invariants(state)
+    assert state.get_attempt("c")
+
+
+def test_logical_cap_strictly_below_active_plus_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Rig(
+        tmp_path,
+        monkeypatch,
+        slots=2,
+        config=replace(
+            CONFIG,
+            max_hibernated_session_slots=4,
+            max_logical_sessions=3,
+            wake_headroom_slots=0,
+        ),
+    )
+    try:
+        s1, s2 = worker.create(), worker.create()
+        worker.hibernate(s1)
+        s3 = worker.create()
+        worker.hibernate(s2)
+        h = health(worker)
+        # 1 physical slot and 2 sleep slots remain free, yet logical cap (3 < 2+4) is saturated.
+        assert h["active_exec_slots"] == 1 and h["max_active_exec_slots"] == 2
+        assert h["hibernated_sessions"] == 2 and h["max_hibernated_session_slots"] == 4
+        assert h["logical_sessions"] == 3 and h["max_logical_sessions"] == 3
+        assert h["admissible_new"] == 0
+        rejected = worker.try_create()
+        assert rejected.status == 429 and rejected.retry_after is not None
+        assert not worker.ctl._backlog
+        assert worker.call("DELETE", f"/v1/sessions/{s3}").status == 200
+        assert worker.create()
+    finally:
+        worker.close()
+
+
+def test_reap_once_preserves_witness_pin_reclamation_and_lock_order(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = rig.create()
+    assert rig.verify().status == 200
+    assert rig.ctl.state.get_attempt(sid) is not None
+    assert len(rig.ctl.state.attempt_records()) == 1
+
+    rig.daemon.pins = Pool((1, 2), quarantine=frozenset({1}))
+    reclaimed = Mock(return_value=1)
+    swept = Mock(return_value={1})
+    monkeypatch.setattr(rig.daemon.pool, "reclaim_quarantined_uids", reclaimed)
+    monkeypatch.setattr(rig.daemon.pool, "take_swept_pins", swept)
+
+    rig.daemon._reap_once()
+    assert rig.ctl.wait_idle()
+    reclaimed.assert_called_once()
+    swept.assert_called_once_with(frozenset({1}))
+    assert not rig.daemon.pins.quarantine and 1 in rig.daemon.pins.free
+
+
+def test_quint_buggy_logical_step_killed() -> None:
+    proc = subprocess.run(
+        [
+            _quint_bin(),
+            "run",
+            "specs/quint/vm_hibernation_lifecycle.qnt",
+            "--backend=rust",
+            "--n-threads=1",
+            "--seed=35",
+            "--max-samples=2000",
+            "--max-steps=40",
+            "--step=buggyLogicalStep",
+            "--invariants",
+            "inv_unique_runnable_owner",
+            "inv_no_stale_thaw",
+            "inv_bounded_tokens_and_debt",
+            "inv_no_unpinned_dependency",
+            "inv_matched_disk_mem_epoch",
+            "inv_terminal_monotonic",
+            "inv_no_witness_sleep",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=90,
+    )
+    assert proc.returncode == 1
+    assert re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE) == [
+        "inv_bounded_tokens_and_debt"
+    ]
+
+
+def test_guard_removal_mutants_fail_invariants() -> None:
+    base, _ = core.ingest_pressure_sample(
+        core.make_controller(active_capacity=1, sleep_capacity=2, logical_capacity=2), GOOD
+    )
+    a1 = core.admit_attempt(
+        base,
+        attempt_id="a1",
+        attempt_pseudonym="p1",
+        tenant_id="t1",
+        capabilities=core.SessionCapabilities(),
+        now_ms=10,
+        ttl_ms=60_000,
+    ).state
+    a2 = core.admit_attempt(
+        a1,
+        attempt_id="a2",
+        attempt_pseudonym="p2",
+        tenant_id="t2",
+        capabilities=core.SessionCapabilities(is_witness=True),
+        now_ms=10,
+        ttl_ms=60_000,
+    ).state
+    assert not core.check_controller_invariants(a2)
+
+    # Mutant 1: bypass logical cap guard -> invariant violation.
+    rec1 = a2.get_attempt("a1")
+    assert rec1 is not None
+    overbooked = replace(
+        a2,
+        attempts=(*a2.attempts, ("a3", replace(rec1, attempt_id="a3", incarnation_id=3))),
+        next_incarnation_id=4,
+    )
+    assert any(
+        "logical sessions exceed logical_capacity" in v
+        for v in core.check_controller_invariants(overbooked)
+    )
+
+    # Mutant 2: bypass witness sleep exclusion -> inv_no_witness_sleep violation.
+    rec2 = a2.get_attempt("a2")
+    assert rec2 is not None
+    sleeping_witness = replace(
+        a2,
+        attempts=(
+            a2.attempts[0],
+            ("a2", replace(rec2, state=core.HibernationState.THINK_IDLE)),
+        ),
+    )
+    assert any(
+        "inv_no_witness_sleep" in v for v in core.check_controller_invariants(sleeping_witness)
+    )
+
+    # Mutant 3: premature active release without sweeping unsafe debt -> conservation violation.
+    staged = core.stage_warm_ready(a1, "a1", expected_epoch=0, now_ms=10).state
+    quarantined = core.request_delete_or_expire(staged, "a1", now_ms=20, cgroup_empty=False).state
+    assert quarantined.unsafe_active_debt == 1 and quarantined.active_tokens_free == 0
+    premature_release = replace(quarantined, active_tokens_free=1)
+    assert any(
+        "active token conservation failed" in v
+        for v in core.check_controller_invariants(premature_release)
+    )

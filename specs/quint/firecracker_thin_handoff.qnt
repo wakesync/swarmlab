@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/firecracker_thin_handoff.py, src/swarmlab/core/thin_storage.py, src/swarmlab/sandbox/firecracker.py, src/swarmlab/sandbox/thin_storage.py, src/swarmlab/cluster/worker_daemon.py, src/swarmlab/sandbox/hibernation_adapter.py
-// last_checked_digest: 5901ddc3fd088123f98f58be2e89bfe71364cc1db869ebf109e0ea9f92606747
+// last_checked_digest: b2b39028972937263c14d0b68a811de516c70e932e2a44df0c46bf7f521ed352
 // The seam between a jailed session and the thin pool. dm_thin_storage proves the
 // pool alone. Template 1 is ready and stays; two guests share child IDs 2 and 3.
 //
@@ -26,6 +26,8 @@
 // sweep before the pool opens, is a reviewed assumption; worker_daemon.py is covered
 // only as a drift fence for it. Deleting an unacknowledged create is allowed here;
 // the shell keeps that ID for an operator.
+// The checkpoint factory rejects thin workers before opening storage. No
+// checkpoint operation can substitute for close or change mapper ownership.
 module firecracker_thin_handoff {
   type Guest = {phase:str, disk:int, vmm:str, policy:bool, drive:bool}
   type Disk = {phase:str, owner:str, mapped:bool}

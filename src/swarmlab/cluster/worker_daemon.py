@@ -58,7 +58,8 @@ from swarmlab.contracts.worker_limits import MAX_EXEC_CMD_CHARS
 from swarmlab.core.hibernation import EventSink, SessionCapabilities, ThinkPhase
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
-from swarmlab.sandbox.checkpoint import CheckpointEngine, Image
+from swarmlab.sandbox import _bounded as _sandbox_bounds
+from swarmlab.sandbox.checkpoint import CheckpointEngine, Image, LocalCheckpointEngine
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
@@ -70,6 +71,7 @@ from swarmlab.sandbox.firecracker import (
     GuestTransportError,
     RestoreMiss,
     RunReceipt,
+    _read_cgroup_populated,  # pyright: ignore[reportPrivateUsage]
     _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
     reclaim_vm,
@@ -84,8 +86,14 @@ from swarmlab.sandbox.gpu_slot_pool import (
     discover_nvidia_gpus,
     parse_gpu_device_specs,
 )
+from swarmlab.sandbox.hibernation_adapter import (
+    Admission,
+    FirecrackerHibernationAdapter,
+    Manifest,
+)
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
+from swarmlab.sandbox.snapshot_tiers import Limits, SnapshotStore
 from swarmlab.sandbox.storage_hygiene import (
     DEFAULT_MIN_AGE_S,
     probe_storage,
@@ -724,6 +732,303 @@ class HibernationDeps:
             raise ValueError("a checkpoint engine requires a guest adapter")
 
 
+_HIBERNATION_MANIFEST_MAX_BYTES = 65536
+_HIBERNATION_MANIFEST_KEYS = frozenset(
+    {
+        "kernel",
+        "rootfs",
+        "firecracker",
+        "firecracker_version",
+        "agent_version",
+        "privileged_reseed_helper",
+    }
+)
+
+
+@dataclass(frozen=True)
+class HibernationRuntimeConfig:
+    """Production opt-in config for Firecracker hibernation runtime wiring."""
+
+    checkpoint_root: Path
+    manifest: Manifest
+    sleep_slots: int
+    logical_limit: int | None = None
+    checkpoint_required: bool = True
+    checkpoint_capacity_mib: int | None = None
+    store_limits: Limits | None = None
+    sampler: PressureSampler | None = None
+    sink: EventSink | None = None
+    now_ms: Callable[[], int] = monotonic_ms
+    base_config: HibernationConfig | None = None
+
+
+def _hash_pinned_artifact(path: Path, label: str) -> str:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"hibernation {label} path must be absolute without '..'")
+    if path.is_symlink():
+        raise ValueError(f"hibernation {label} must not be a symlink")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"hibernation {label} unavailable") from exc
+    if resolved != path:
+        raise ValueError(f"hibernation {label} path must be canonical")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError(f"hibernation {label} unreadable") from exc
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid not in (0, os.geteuid())
+            or bool(st.st_mode & 0o022)
+        ):
+            raise ValueError(f"hibernation {label} has untrusted ownership or mode")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while chunk := stream.read(_COPY_CHUNK_BYTES):
+                digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def load_hibernation_manifest(path: Path) -> Manifest:
+    """Load and validate a pinned hibernation build manifest from disk."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("hibernation manifest path must be absolute without '..'")
+    if path.resolve() != path:
+        raise ValueError("hibernation manifest must not be a symlink")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError("hibernation manifest unreadable") from exc
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid not in (0, os.geteuid())
+            or bool(st.st_mode & 0o022)
+        ):
+            raise ValueError("hibernation manifest has untrusted ownership or mode")
+        if st.st_size <= 0 or st.st_size > _HIBERNATION_MANIFEST_MAX_BYTES:
+            raise ValueError("hibernation manifest size out of bounds")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(_HIBERNATION_MANIFEST_MAX_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _HIBERNATION_MANIFEST_MAX_BYTES:
+        raise ValueError("hibernation manifest size out of bounds")
+    try:
+        parsed: object = _sandbox_bounds.loads(raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("hibernation manifest is not valid JSON") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError("hibernation manifest must be a JSON object")
+    data = cast(Mapping[object, object], parsed)
+    if set(data) != set(_HIBERNATION_MANIFEST_KEYS):
+        raise ValueError("hibernation manifest keys must match pinned schema")
+    values: dict[str, str] = {}
+    for key in _HIBERNATION_MANIFEST_KEYS:
+        raw_val = data[key]
+        if type(raw_val) is not str:
+            raise ValueError(f"hibernation manifest {key} must be a string")
+        values[key] = raw_val
+    return Manifest(
+        kernel=values["kernel"],
+        rootfs=values["rootfs"],
+        firecracker=values["firecracker"],
+        firecracker_version=values["firecracker_version"],
+        agent_version=values["agent_version"],
+        privileged_reseed_helper=values["privileged_reseed_helper"],
+    )
+
+
+def validate_hibernation_manifest(manifest: Manifest, *, pool: FirecrackerSnapshotPool) -> None:
+    """Fail closed unless manifest pins helper and matches the jailed Firecracker pool."""
+    for name, value in (
+        ("kernel", manifest.kernel),
+        ("rootfs", manifest.rootfs),
+        ("firecracker", manifest.firecracker),
+        ("privileged_reseed_helper", manifest.privileged_reseed_helper),
+    ):
+        if type(value) is not str or not _HEX64_RE.fullmatch(value):
+            raise ValueError(f"hibernation manifest requires pinned 64-hex {name}")
+    for name, value in (
+        ("firecracker_version", manifest.firecracker_version),
+        ("agent_version", manifest.agent_version),
+    ):
+        if type(value) is not str or not value or value != value.strip() or not value.isprintable():
+            raise ValueError(f"hibernation manifest requires valid {name}")
+    if (
+        pool.jailer is None
+        or not pool.jailer.is_file()
+        or not os.access(pool.jailer, os.X_OK)
+        or pool.has_custom_launcher
+    ):
+        raise ValueError("checkpoint hibernation requires jailed Firecracker backend")
+    for label, artifact_path, expected in (
+        ("kernel", pool.kernel, manifest.kernel),
+        ("rootfs", pool.rootfs, manifest.rootfs),
+        ("firecracker", pool.firecracker, manifest.firecracker),
+    ):
+        actual = _hash_pinned_artifact(artifact_path, label)
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(f"hibernation {label} digest mismatch against pinned manifest")
+
+
+def _default_checkpoint_limits(
+    *,
+    sleep_slots: int,
+    max_mem_mib: int,
+    checkpoint_capacity_mib: int | None,
+) -> Limits:
+    per_memory = max_mem_mib << 20
+    per_disk = max(512 << 20, per_memory)
+    per_attempt = per_memory + per_disk + (16 << 20)
+    if checkpoint_capacity_mib is not None:
+        if type(checkpoint_capacity_mib) is not int or checkpoint_capacity_mib < 1:
+            raise ValueError("checkpoint_capacity_mib must be a positive integer")
+        total_cap = checkpoint_capacity_mib << 20
+        per_memory = min(per_memory, total_cap)
+        per_disk = min(per_disk, total_cap)
+        per_attempt = min(per_attempt, total_cap)
+    else:
+        total_cap = per_attempt * max(1, sleep_slots)
+    return Limits(
+        capacity=total_cap,
+        attempt=min(total_cap, per_attempt * 2),
+        tenant=total_cap,
+        memory=per_memory,
+        disk=per_disk,
+    )
+
+
+def build_hibernation_runtime(
+    runtime: HibernationRuntimeConfig,
+    *,
+    pool: FirecrackerSnapshotPool,
+    token: str,
+    max_sessions: int,
+    max_mem_mib: int,
+    idle_seconds: float,
+    exclusive_verify: bool = False,
+    ticket_enforcer: TicketEnforcer | None = None,
+    thin_config: tuple[ThinPoolConfig, int] | None = None,
+    gpu_pool: GpuSlotPool | None = None,
+    controller_ref: Callable[[], HibernationController[FirecrackerInteractiveSession] | None],
+) -> tuple[HibernationConfig, HibernationDeps]:
+    """Build validated checkpoint engine, Firecracker guest adapter, and hibernation config."""
+    if exclusive_verify or ticket_enforcer is not None:
+        raise ValueError("hibernation cannot be enabled on a witness or ticketed worker")
+    if thin_config is not None:
+        raise ValueError("checkpoint hibernation cannot be enabled on a thin-disk worker")
+    if gpu_pool is not None:
+        raise ValueError("checkpoint hibernation cannot be required on a GPU worker")
+    if type(runtime.sleep_slots) is not int or runtime.sleep_slots < 1:
+        raise ValueError("sleep_slots must be an integer >= 1")
+    upper_logical = max_sessions + runtime.sleep_slots
+    if runtime.logical_limit is not None and (
+        type(runtime.logical_limit) is not int or not 1 <= runtime.logical_limit <= upper_logical
+    ):
+        raise ValueError(f"logical_limit must be an integer within 1..{upper_logical}")
+    token_bytes = _validate_token(token)
+    validate_hibernation_manifest(runtime.manifest, pool=pool)
+
+    root = runtime.checkpoint_root
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("checkpoint_root must be an absolute path without '..'")
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("checkpoint_root must be an existing private directory") from exc
+    if resolved_root != root:
+        raise ValueError("checkpoint_root must not traverse symlinks")
+    if resolved_root == pool.ramdisk.resolve():
+        raise ValueError("checkpoint_root must be a dedicated private directory, not ramdisk root")
+    root_stat = root.lstat()
+    if (
+        not stat.S_ISDIR(root_stat.st_mode)
+        or root_stat.st_uid != os.geteuid()
+        or bool(root_stat.st_mode & 0o077)
+    ):
+        raise ValueError("checkpoint_root must be owned by worker user with mode 0700")
+
+    if root.parent != pool.ramdisk or not re.fullmatch(r"checkpoints(?:-[a-z0-9_]+)?", root.name):
+        raise ValueError("use a dedicated checkpoints directory directly under the locked ramdisk")
+    if not is_memory_backed_fs(pool.ramdisk, tmpfs_only=True):
+        raise ValueError("Firecracker jails require tmpfs")
+    limits = runtime.store_limits or _default_checkpoint_limits(
+        sleep_slots=runtime.sleep_slots,
+        max_mem_mib=max_mem_mib,
+        checkpoint_capacity_mib=runtime.checkpoint_capacity_mib,
+    )
+    store_key = hashlib.sha256(b"swarmlab-checkpoint-store-key/v1\0" + token_bytes).digest()
+    initialize = not any(_sandbox_bounds.entries(root))
+    store = SnapshotStore(
+        root,
+        limits,
+        store_key,
+        verify_volatile=lambda path: is_memory_backed_fs(path, tmpfs_only=True),
+        initialize=initialize,
+    )
+    engine = LocalCheckpointEngine(store)
+
+    def admission(vm: FirecrackerInteractiveSession) -> Admission:
+        controller = controller_ref()
+        idle = controller is not None and controller.is_vm_idle(vm)
+        return Admission(
+            interactive_cpu=(
+                gpu_pool is None and not vm.thin_work and vm.pinned_cpu is None and not vm.stage_mib
+            ),
+            idle=idle,
+            networked=bool(vm.has_gateway),
+            ticketed=ticket_enforcer is not None,
+            witness=exclusive_verify or vm.pinned_cpu is not None or bool(vm.stage_mib),
+        )
+
+    adapter: GuestAdapter[FirecrackerInteractiveSession] = FirecrackerHibernationAdapter(
+        runtime.manifest,
+        admission,
+        pool.allocate_private_restore,
+        GuestReadiness,
+    )
+    sampler = runtime.sampler or make_host_sampler(pool.ramdisk)
+    if runtime.checkpoint_required:
+        try:
+            probe = sampler(runtime.now_ms())
+        except Exception as exc:
+            raise ValueError("hibernation pressure sampler unavailable") from exc
+        if probe.stale_or_missing_psi:
+            raise ValueError("hibernation pressure sampler reported missing PSI telemetry")
+
+    base = runtime.base_config or HibernationConfig()
+    if base.nvme_tier is not None or base.io_workers > 2:
+        raise ValueError("only RAM checkpoints and at most two IO workers are supported")
+    config = replace(
+        base,
+        max_hibernated_session_slots=runtime.sleep_slots,
+        max_logical_sessions=runtime.logical_limit
+        if runtime.logical_limit is not None
+        else base.max_logical_sessions,
+        idle_ttl_ms=max(1, int(idle_seconds * 1000)),
+    )
+    deps = HibernationDeps(
+        engine=engine,
+        adapter=adapter,
+        sampler=sampler,
+        sink=runtime.sink,
+        now_ms=runtime.now_ms,
+        nvme_root=None,
+    )
+    return config, deps
+
+
 class _Server(ThreadingHTTPServer):
     # Join request handlers before closing the session registry.
     daemon_threads = False
@@ -1104,6 +1409,7 @@ class ClusterWorkerDaemon:
         enable_pmu: bool = False,
         hibernation_config: HibernationConfig | None = None,
         hibernation_deps: HibernationDeps | None = None,
+        hibernation_runtime: HibernationRuntimeConfig | None = None,
         node: str | None = None,
         witness_keypair: Ed25519KeyPair | None = None,
         witness_key_path: Path | None = None,
@@ -1121,10 +1427,20 @@ class ClusterWorkerDaemon:
         self.stage_mib = stage_mib
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
-        if hibernation_config is not None and (exclusive_verify or ticket_enforcer is not None):
+        if hibernation_runtime is not None and hibernation_deps is not None:
+            raise ValueError("hibernation_runtime cannot be combined with hibernation_deps")
+        if (hibernation_config is not None or hibernation_runtime is not None) and (
+            exclusive_verify or ticket_enforcer is not None
+        ):
             raise ValueError("hibernation cannot be enabled on a witness or ticketed worker")
         if hibernation_config is None and hibernation_deps is not None:
             raise ValueError("hibernation_deps requires hibernation_config")
+        if (
+            hibernation_deps is not None
+            and hibernation_deps.engine is not None
+            and thin_config is not None
+        ):
+            raise ValueError("checkpoint hibernation cannot be enabled on a thin-disk worker")
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
             ip in ipaddress.IPv4Network(net)
@@ -1228,26 +1544,30 @@ class ClusterWorkerDaemon:
         self._thaws: dict[str, tuple[int, int]] = {}
         self.hibernation: HibernationController[FirecrackerInteractiveSession] | None = None
         self._nvme_root: Path | None = None
-        if hibernation_config is not None:
-            deps = hibernation_deps or HibernationDeps()
-            self._nvme_root = deps.nvme_root
-            self.hibernation = HibernationController(
-                replace(hibernation_config, idle_ttl_ms=max(1, int(idle_seconds * 1000))),
-                active_capacity=max_sessions,
-                adapter=deps.adapter or ResidentOnlyAdapter(),
-                host=_SessionHost(self),
-                sampler=deps.sampler or make_host_sampler(self.pool.ramdisk),
-                engine=deps.engine,
-                now_ms=deps.now_ms,
-                sink=deps.sink,
-                foreign_slots=lambda: self.active_verifies,
-            )
+        self._checkpoint_root: Path | None = None
+        self._runtime = hibernation_runtime
+        if hibernation_runtime is not None:
+            if (
+                hibernation_config is not None
+                or not sweep_on_start
+                or thin_config
+                or gpu_pool
+                or hardware != "cpu_firecracker"
+            ):
+                raise ValueError(
+                    "checkpoint runtime requires a dedicated CPU worker with orphan fencing, no thin disk or separate config"
+                )
+            self._checkpoint_root = hibernation_runtime.checkpoint_root
+        elif hibernation_config is not None:
+            self._configure_hibernation(hibernation_config, hibernation_deps or HibernationDeps())
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
         # Sleeping sessions send hints and queue wakes too, so they need connections.
         clients = max(
             max_sessions, verify_slots or 1, self.hibernation.max_logical if self.hibernation else 0
         )
+        if hibernation_runtime is not None:
+            clients = max(clients, max_sessions + hibernation_runtime.sleep_slots)
         self.server = _Server((host, port), self._handler(), 2 * clients + 8)
         if ticket_enforcer and ticket_enforcer.tls:
             self.server.socket = ticket_enforcer.tls.wrap_socket(
@@ -1265,6 +1585,42 @@ class ClusterWorkerDaemon:
             target=self._maintain_thin, name="thin-maintenance", daemon=True
         )
 
+    def _configure_hibernation(
+        self, hibernation_config: HibernationConfig, deps: HibernationDeps
+    ) -> None:
+        self._nvme_root = deps.nvme_root
+        self.hibernation = HibernationController(
+            replace(hibernation_config, idle_ttl_ms=max(1, int(self.idle_seconds * 1000))),
+            active_capacity=self.max_sessions,
+            adapter=deps.adapter or ResidentOnlyAdapter(),
+            host=_SessionHost(self),
+            sampler=deps.sampler or make_host_sampler(self.pool.ramdisk),
+            engine=deps.engine,
+            now_ms=deps.now_ms,
+            sink=deps.sink,
+            foreign_slots=lambda: self.active_verifies,
+            recover_private_store=self._runtime is not None,
+        )
+
+    def _open_checkpoints(self, runtime: HibernationRuntimeConfig) -> None:
+        parent = self.pool.cgroup_root / self.pool.parent_cgroup
+        if (
+            self.pool.quarantined_uids
+            or _read_cgroup_populated(parent) is not False
+            or (self.pool.records.exists() and any(self.pool.records.iterdir()))
+        ):
+            raise RuntimeError("unresolved predecessor jail")
+        config, deps = build_hibernation_runtime(
+            runtime,
+            pool=self.pool,
+            token=self.token.decode(),
+            max_sessions=self.max_sessions,
+            max_mem_mib=self.max_mem_mib,
+            idle_seconds=self.idle_seconds,
+            controller_ref=lambda: self.hibernation,
+        )
+        self._configure_hibernation(config, deps)
+
     @property
     def port(self) -> int:
         return self.server.server_port
@@ -1278,6 +1634,8 @@ class ClusterWorkerDaemon:
                     self.pins = Pool(
                         self.pins.pins, quarantine=self.pool.orphan_pins(self.pins.pins)
                     )
+            if self._runtime is not None:
+                self._open_checkpoints(self._runtime)
             if self.thin_config is not None:
                 config, base = self.thin_config
                 if (
@@ -1317,7 +1675,15 @@ class ClusterWorkerDaemon:
                 # HTTP and reaper threads inherit the housekeeping core.
                 os.sched_setaffinity(0, self.cores[0])
             if self.hibernation is not None:
+                if self.hibernation.engine is not None and not self.sweep_on_start:
+                    raise RuntimeError("checkpoint hibernation requires sweep_on_start")
                 self.hibernation.start()
+                if (
+                    self._runtime is not None
+                    and self._runtime.checkpoint_required
+                    and self.hibernation.state.pressure.hard_freeze_active
+                ):
+                    raise RuntimeError("hibernation pressure sampler unavailable")
             self.thread.start()
             self.reaper.start()
             if self.thin:
@@ -1440,7 +1806,9 @@ class ClusterWorkerDaemon:
             self._acquire(verify=False)
             try:
                 held = self._reserve_resources(
-                    template.mem_mib, template.work_mib, include_snapshot_cache=False
+                    template.mem_mib,
+                    template.work_mib + (template.mem_mib + 8 if self._runtime else 0),
+                    include_snapshot_cache=False,
                 )
             except BaseException:
                 self._release_session()
@@ -2279,12 +2647,16 @@ class ClusterWorkerDaemon:
         try:
             gpu = self._reserve_gpu("session")
             if self.hibernation is not None:
+                quiesceable = self.hibernation.engine is not None and (
+                    bool(req.use_snapshot)
+                    or not isinstance(self.hibernation.adapter, FirecrackerHibernationAdapter)
+                )
                 self.hibernation.register(
                     sid,
                     tenant=self._tenant,
                     capabilities=SessionCapabilities(
                         has_gpu=gpu is not None,
-                        quiesceable=self.hibernation.engine is not None,
+                        quiesceable=quiesceable,
                         has_external_drive=self.thin_config is not None,
                         has_network=req.bridge_gateway,
                     ),
@@ -2352,6 +2724,17 @@ class ClusterWorkerDaemon:
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
+            if (
+                self._runtime is not None
+                and self._runtime.checkpoint_required
+                and (
+                    not vm.snapshot_memory
+                    or vm.thin_work
+                    or vm.pinned_cpu is not None
+                    or vm.has_gateway
+                )
+            ):
+                raise _HTTPError(503, "session cannot checkpoint")
             if req.seed_patch:
                 self._seed_guest(vm, req.seed_patch)
             response: dict[str, object] = {
@@ -2912,6 +3295,9 @@ class ClusterWorkerDaemon:
             if self.pins.quarantine:
                 for cpu in self.pool.take_swept_pins(self.pins.quarantine):
                     self.pins = self.pins.sweep(cpu, empty=True)
+        if self.hibernation is not None and not self.stop_event.is_set():
+            # Never hold daemon.lock or pool.lock across hibernation sweep or orphan reaping.
+            self.hibernation.request_sweep()
 
         if self.ticket_enforcer:
             enforcer = self.ticket_enforcer
@@ -3092,7 +3478,7 @@ class ClusterWorkerDaemon:
         hibernation: dict[str, object] = {}
         if self.hibernation is not None:
             capacity = self._hibernation_health(self.hibernation, verifies, free_cap)
-            hibernation = {"hibernation_v1": capacity}
+            hibernation = {"hibernation_enabled": True, "hibernation_v1": capacity}
             # Old coordinators see only starts this worker would admit right now.
             active = maximum - min(maximum - active, cast(int, capacity["admissible_new"]))
         return {
@@ -3134,7 +3520,13 @@ class ClusterWorkerDaemon:
         free_cap: int,
     ) -> dict[str, object]:
         tiers: dict[str, int] = {}
-        for name, root in (("ram_tmpfs", self.pool.ramdisk), ("nvme", self._nvme_root)):
+        tier_roots: list[tuple[str, Path | None]] = [
+            ("ram_tmpfs", self.pool.ramdisk),
+            ("nvme", self._nvme_root),
+        ]
+        if self._checkpoint_root is not None and self._checkpoint_root != self.pool.ramdisk:
+            tier_roots.insert(1, ("checkpoint_tmpfs", self._checkpoint_root))
+        for name, root in tier_roots:
             if root is not None:
                 try:
                     st = os.statvfs(root)
@@ -3475,8 +3867,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--enable-hibernation",
         action="store_true",
-        help="Accept think hints and report hibernation_v1. This CLI configures no checkpoint "
-        "engine, so sessions stay resident and no extra capacity is advertised.",
+        help="Accept think hints and report hibernation_v1. Without --checkpoint-root, runs "
+        "hints-only with no extra logical capacity.",
+    )
+    parser.add_argument(
+        "--checkpoint-root",
+        type=Path,
+        default=None,
+        help="Private 0700 tmpfs directory <ramdisk>/checkpoints for local snapshots.",
+    )
+    parser.add_argument(
+        "--hibernation-manifest",
+        type=Path,
+        default=None,
+        help="Pinned JSON manifest with kernel, rootfs, firecracker, versions, and "
+        "privileged_reseed_helper digests.",
+    )
+    parser.add_argument(
+        "--sleep-slots",
+        type=int,
+        default=None,
+        help="Explicit hibernated session slot cap (required when --checkpoint-root is set).",
+    )
+    parser.add_argument(
+        "--logical-limit",
+        type=int,
+        default=None,
+        help="Hard cap on total logical sessions (active + hibernated + waking + quarantined).",
+    )
+    parser.add_argument(
+        "--checkpoint-required",
+        action="store_true",
+        help="Fail startup if checkpoint root, pinned manifest, tmpfs, sampler, or "
+        "reconciliation fail.",
+    )
+    parser.add_argument(
+        "--checkpoint-capacity-mib",
+        type=int,
+        default=None,
+        help="Optional SnapshotStore total capacity cap in MiB.",
     )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
@@ -3522,8 +3951,43 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
     if args.mem_overhead_mib < 0:
         parser.error("--mem-overhead-mib must be nonnegative")
+    checkpoint_flags_used = any(
+        v is not None and v is not False
+        for v in (
+            args.checkpoint_root,
+            args.hibernation_manifest,
+            args.sleep_slots,
+            args.logical_limit,
+            args.checkpoint_required,
+            args.checkpoint_capacity_mib,
+        )
+    )
+    if checkpoint_flags_used and not args.enable_hibernation:
+        parser.error("checkpoint/logical hibernation flags require --enable-hibernation")
     if args.enable_hibernation and (args.exclusive_verify or args.require_ticket):
         parser.error("--enable-hibernation cannot be used on a witness or ticketed worker")
+    if args.checkpoint_required and args.checkpoint_root is None:
+        parser.error("--checkpoint-required requires --checkpoint-root and --hibernation-manifest")
+    if args.checkpoint_root is not None:
+        if thin_config is not None:
+            parser.error("--checkpoint-root cannot be combined with --thin-pool")
+        if args.hibernation_manifest is None:
+            parser.error("--checkpoint-root requires --hibernation-manifest")
+        if args.sleep_slots is None or args.sleep_slots < 1:
+            parser.error("--checkpoint-root requires explicit --sleep-slots >= 1")
+        if args.checkpoint_capacity_mib is not None and args.checkpoint_capacity_mib < 1:
+            parser.error("--checkpoint-capacity-mib must be >= 1")
+        max_logical_upper = args.max_sessions + args.sleep_slots
+    else:
+        if args.hibernation_manifest is not None or args.checkpoint_capacity_mib is not None:
+            parser.error(
+                "--hibernation-manifest and --checkpoint-capacity-mib require --checkpoint-root"
+            )
+        if args.sleep_slots is not None and args.sleep_slots != 0:
+            parser.error("--sleep-slots > 0 requires --checkpoint-root")
+        max_logical_upper = args.max_sessions
+    if args.logical_limit is not None and not 1 <= args.logical_limit <= max_logical_upper:
+        parser.error(f"--logical-limit must be within 1..{max_logical_upper}")
     enforcer = None
     if args.require_ticket and args.jailed_verify:
         parser.error("--jailed-verify cannot be combined with --require-ticket")
@@ -3574,6 +4038,29 @@ def main(argv: list[str] | None = None) -> int:
         kernel_path=args.kernel or args.ramdisk / "vmlinux-6.1.102",
         kernel_sha256=args.kernel_sha256,
     )
+    hibernation_config: HibernationConfig | None = None
+    hibernation_runtime: HibernationRuntimeConfig | None = None
+    if args.enable_hibernation:
+        if args.checkpoint_root is not None:
+            assert args.hibernation_manifest is not None
+            assert args.sleep_slots is not None
+            try:
+                manifest = load_hibernation_manifest(args.hibernation_manifest)
+            except ValueError as exc:
+                parser.error(f"--hibernation-manifest: {exc}")
+            hibernation_runtime = HibernationRuntimeConfig(
+                checkpoint_root=args.checkpoint_root,
+                manifest=manifest,
+                sleep_slots=args.sleep_slots,
+                logical_limit=args.logical_limit,
+                checkpoint_required=bool(args.checkpoint_required),
+                checkpoint_capacity_mib=args.checkpoint_capacity_mib,
+            )
+        else:
+            hibernation_config = HibernationConfig(
+                max_hibernated_session_slots=0,
+                max_logical_sessions=args.logical_limit,
+            )
     daemon = ClusterWorkerDaemon(
         args.host,
         args.port,
@@ -3609,7 +4096,8 @@ def main(argv: list[str] | None = None) -> int:
         exclusive_verify=args.exclusive_verify,
         verify_slots=args.verify_slots,
         enable_pmu=bool(args.enable_pmu),
-        hibernation_config=HibernationConfig() if args.enable_hibernation else None,
+        hibernation_config=hibernation_config,
+        hibernation_runtime=hibernation_runtime,
         witness_key_path=(
             args.witness_key_file
             if args.witness_key_file is not None

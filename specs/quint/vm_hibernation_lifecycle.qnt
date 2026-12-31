@@ -1,10 +1,13 @@
-// covered_files: [src/swarmlab/core/hibernation.py, src/swarmlab/cluster/hibernation.py]
-// last_checked_digest: 406e32319e38d77cf23b932babc3cfded43c4d63b9001088b391f3e20a0cc5ef
+// covered_files: [src/swarmlab/core/hibernation.py, src/swarmlab/cluster/hibernation.py, src/swarmlab/cluster/worker_daemon.py, tests/test_hibernation_runtime.py]
+// last_checked_digest: a189fbdcb4eed47404c7d9126b1ef3bbf09d9417df4353bd8b057524e15ecd2a
 // Two tenants, two attempts (a1 interactive tenant 1, a2 witness tenant 2),
 // one active physical token, two sleep tokens, shared immutable base dependency.
 module vm_hibernation_lifecycle {
   pure val ACTIVE_CAP = 1
   pure val SLEEP_CAP = 2
+  // A third contender may reserve COLD, but not stage, while the two
+  // detailed attempts exercise the physical and sleep ledgers.
+  pure val LOGICAL_CAP = 2
 
   type Attempt = {
     tenant: int,
@@ -54,6 +57,7 @@ module vm_hibernation_lifecycle {
     epoch_floor: int,
     gen_floor: int,
     disk_full: bool,
+    contender: bool,
     event: str
   }
 
@@ -113,10 +117,13 @@ module vm_hibernation_lifecycle {
     epoch_floor: 0,
     gen_floor: 0,
     disk_full: false,
+    contender: false,
     event: "init"
   }
 
   pure def isTerminal(p: str): bool = Set("REAPED", "QUARANTINED").contains(p)
+  pure def charged(a: Attempt): int = if (isTerminal(a.phase) and not(a.unsafe_debt)) 0 else 1
+  val logicalUsed = charged(s.a1) + charged(s.a2) + (if (s.contender) 1 else 0)
   pure def isHibernated(p: str): bool = Set("HIBERNATED_RAM", "HIBERNATED_NVME").contains(p)
   pure def isSleepPipeline(p: str): bool =
     Set("HIBERNATING", "HIBERNATED_RAM", "HIBERNATED_NVME", "THAWING").contains(p)
@@ -689,6 +696,7 @@ module vm_hibernation_lifecycle {
         all {
           isTerminal(a.phase),
           not(a.unsafe_debt),
+          logicalUsed < LOGICAL_CAP,
           s' = pruneReadmitOne(s, id, bug)
         },
 
@@ -847,6 +855,9 @@ module vm_hibernation_lifecycle {
   }
 
   action hostEnvStep(bug: str): bool = any {
+    all { not(s.contender), logicalUsed < LOGICAL_CAP or bug == "overbook",
+          s' = {...s, contender: true, event: "admit_cold"} },
+    all { s.contender, s' = {...s, contender: false, event: "release_cold"} },
     // Toggle ENOSPC disk_full fault state
     s' = { ...s, disk_full: not(s.disk_full), event: "toggle_disk_full" },
     // Evict unpinned immutable base (or buggy unpin while pinned)
@@ -921,7 +932,8 @@ module vm_hibernation_lifecycle {
     )
 
   val inv_bounded_tokens_and_debt =
-    s.active_free >= 0 and s.active_free <= ACTIVE_CAP
+    logicalUsed <= LOGICAL_CAP
+    and s.active_free >= 0 and s.active_free <= ACTIVE_CAP
     and s.sleep_free >= 0 and s.sleep_free <= SLEEP_CAP
     and s.active_free + activeHeldCount + s.unsafe_debt_count == ACTIVE_CAP
     and s.sleep_free + sleepHeldCount == SLEEP_CAP
@@ -976,6 +988,17 @@ module vm_hibernation_lifecycle {
   val nvmeRetryPreserved = s.event == "thaw_retry_pre_resume_nvme" and s.a1.phase == "HIBERNATED_NVME"
 
   // --- Negative-control Bug-Injection Steps ---
+  action buggyLogicalStep = protocol("overbook")
+  // Deterministic projection for ITF replay: an unconfirmed close cannot
+  // make room for a third admission; the empty-cgroup sweep can.
+  action capReplay = any {
+    all { s.event == "init", progressStep(1, "fixed") },
+    all { s.event == "warm_ready", s' = quarantineOne(s, 1, false, "dirty") },
+    all { s.event == "dirty", logicalUsed == LOGICAL_CAP, s' = {...s, event:"refused"} },
+    all { s.event == "refused", faultAndRaceStep(1, "fixed") },
+    all { s.event == "quarantine_swept", logicalUsed < LOGICAL_CAP,
+          s' = {...s, contender:true, event:"admit_cold"} }
+  }
   action buggyDualOwnerStep = protocol("dual_owner")
   action buggyStaleThawStep = protocol("stale_thaw")
   action buggyReadmitAbaStep = protocol("readmit_aba")
