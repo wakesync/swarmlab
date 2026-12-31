@@ -53,6 +53,7 @@ import secrets
 import shlex
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -4808,6 +4809,26 @@ def _scrub_json(value: object, limit: int, secrets: Sequence[str] = ()) -> objec
     return value
 
 
+def _save_live_trajectory(store: LedgerStore, candidate: TrajectoryRecord) -> TrajectoryRecord:
+    """Keep the first observation time, but require every other field to match."""
+    key = candidate.trajectory_id
+    path = store.trajectory_path(key)
+    with contextlib.suppress(FileNotFoundError):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise LedgerIntegrityError(f"not a regular file: {path.parent.name}/{path.name}")
+    try:
+        stored = store.load_trajectory(key)
+    except RecordNotFoundError:
+        try:
+            store.save_trajectory(candidate)
+            return candidate
+        except LedgerIntegrityError:
+            # Another publisher may have linked its trajectory after our lookup.
+            stored = store.load_trajectory(key)
+    store.save_trajectory(candidate.model_copy(update={"recorded_at": stored.recorded_at}))
+    return stored
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=path.parent)
@@ -4817,7 +4838,22 @@ def _atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            conflict = f"conflicting transcript: {path.parent.name}/{path.name}"
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise LedgerIntegrityError(conflict)
+                    with os.fdopen(fd, "rb", closefd=False) as existing:
+                        if existing.read(len(data) + 1) != data:
+                            raise LedgerIntegrityError(conflict)
+                finally:
+                    os.close(fd)
+            except OSError:
+                raise LedgerIntegrityError(conflict) from None
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -5542,7 +5578,10 @@ def record_live_attempt(
     :class:`LedgerUnavailableError`.
 
     The trajectory and ``<ledger>/transcripts/<trajectory_id>.json`` are written
-    after the commit. Losing them never changes the result.
+    after the commit. Losing them never changes the result. Recovery is not
+    automatic: the caller must retry with the same publication ID and inputs.
+    A retry can restore missing files, but only an existing trajectory preserves
+    its original timestamp. A recreated trajectory gets a new timestamp.
     """
     if require_signed and not trusted_witness_pubkeys and not allow_unpinned_pubkeys:
         raise LedgerIntegrityError("require_signed needs pinned trusted_witness_pubkeys")
@@ -5787,7 +5826,8 @@ def record_live_attempt(
             is_duplicate=duplicate,
         )
         recorded = replace(recorded, trajectory=trajectory)
-        store.save_trajectory(trajectory)
+        trajectory = _save_live_trajectory(store, trajectory)
+        recorded = replace(recorded, trajectory=trajectory)
         payload = {
             "schema": "swarmlab.live-transcript.v2",
             **recorded.provenance,
