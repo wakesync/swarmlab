@@ -739,6 +739,9 @@ _EXACT_BENIGN_KEY_TOKENS: Final[frozenset[tuple[str, ...]]] = frozenset(
         ("added", "tokens"),
         ("own", "tokens"),
         ("token", "bytes"),
+        # Usage counters that every llm.turn telemetry event carries.
+        ("completion", "tokens"),
+        ("cached", "tokens"),
     }
 )
 

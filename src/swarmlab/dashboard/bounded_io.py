@@ -37,8 +37,9 @@ def open_directory(root: Path) -> Generator[int]:
         yield fd
 
 
-def read_at(directory: int, parts: Sequence[str], limit: int) -> bytes:
-    """Read ``parts`` below the open ``directory`` without following any symlink."""
+@contextmanager
+def _open_parent(directory: int, parts: Sequence[str]) -> Generator[int]:
+    """Open the directory that holds ``parts[-1]`` without following any symlink."""
     if not parts or any(p in ("", ".", "..") or "/" in p or "\0" in p for p in parts):
         raise OSError(errno.EINVAL, "invalid relative path")
     parent = os.dup(directory)
@@ -47,10 +48,31 @@ def read_at(directory: int, parts: Sequence[str], limit: int) -> bytes:
             child = os.open(part, _DIR_FLAGS, dir_fd=parent)
             os.close(parent)
             parent = child
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def read_at(directory: int, parts: Sequence[str], limit: int) -> bytes:
+    """Read ``parts`` below the open ``directory`` without following any symlink."""
+    with _open_parent(directory, parts) as parent:
         fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=parent)
         try:
             return read_regular_fd(fd, limit)
         finally:
             os.close(fd)
-    finally:
-        os.close(parent)
+
+
+def exists_at(directory: int, parts: Sequence[str]) -> bool:
+    """Whether ``parts`` names an entry of any type below the open ``directory``.
+
+    A symlink is an entry itself. Nothing exists below a symlink or below a file.
+    """
+    try:
+        with _open_parent(directory, parts) as parent:
+            os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return False
+        raise
+    return True
