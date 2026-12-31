@@ -158,8 +158,8 @@ class TurnRouter:
             or parsed.username is not None
             or parsed.password is not None
             or parsed.path
-            or parsed.fragment
-            or parsed.query
+            or "?" in origin  # urlsplit hides an empty query or fragment.
+            or "#" in origin
             or not origin.isascii()
             or not origin.isprintable()
             or "\\" in origin

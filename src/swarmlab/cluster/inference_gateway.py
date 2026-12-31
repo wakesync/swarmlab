@@ -224,7 +224,12 @@ def derive_session_key(slot_id: str) -> str:
 
 
 def derive_prefix_hash(body: bytes) -> str | None:
-    """Hash the first two chat messages, or return None when the body carries none."""
+    """Hash the chat messages up to the first user message, at most two.
+
+    Appending turns keeps the hash once the body has a user message or two messages.
+    Editing a hashed message changes it. Returns None, which leaves routing to the
+    session key, unless each of the first two entries is an object with a role.
+    """
     try:
         parsed: object = json.loads(body)
         if not isinstance(parsed, dict):
@@ -232,8 +237,17 @@ def derive_prefix_hash(body: bytes) -> str | None:
         messages = cast(dict[str, object], parsed).get("messages")
         if not isinstance(messages, list) or not messages:
             return None
+        prefix = cast(list[object], messages)[:2]
+        roles: list[str] = []
+        for message in prefix:
+            if not isinstance(message, dict):
+                return None
+            role = cast(dict[str, object], message).get("role")
+            if not isinstance(role, str) or not role:
+                return None
+            roles.append(role)
         canonical = json.dumps(
-            cast(list[object], messages)[:2],
+            prefix[:1] if roles[0] == "user" else prefix,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
@@ -1064,15 +1078,25 @@ class InferenceGatewayServer:
             config.upstream_base_url, allowlisted_backend_origins, config.max_tracked_slots
         )
         self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
-        self._secrets = [(self._upstream_key, "[REDACTED:UPSTREAM_KEY]")]
+        secrets = [(self._upstream_key, "[REDACTED:UPSTREAM_KEY]")]
         self._control_token: str | None = None
         self.control_server: GatewayControlServer | None = None
         if control_config is not None:
             self._control_token = control_config.control_token
             if hmac.compare_digest(self._control_token.encode(), self._upstream_key.encode()):
                 raise ValueError("control_token must differ from the upstream key")
-            self._secrets.append((self._control_token, "[REDACTED:CONTROL_TOKEN]"))
+            secrets.append((self._control_token, "[REDACTED:CONTROL_TOKEN]"))
             self.control_server = GatewayControlServer(self.router, control_config)
+        # Longest first, so that one secret inside another cannot leave a remainder.
+        self._secrets = sorted(
+            (
+                (form, placeholder)
+                for secret, placeholder in secrets
+                for form in (secret, urllib.parse.quote(secret, safe=""))
+            ),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
         self._telemetry_sink = telemetry_sink
         self._backend_name = backend_name
         self._opener = urllib.request.build_opener(
@@ -1277,14 +1301,12 @@ class InferenceGatewayServer:
         """Remove any literal or URL-encoded copy of the upstream key or control token."""
         for secret, placeholder in self._secrets:
             text = text.replace(secret, placeholder)
-            text = text.replace(urllib.parse.quote(secret, safe=""), placeholder)
         return text
 
     def scrub_bytes(self, data: bytes) -> bytes:
         """Scrub the upstream key and the control token from a byte payload."""
         for secret, placeholder in self._secrets:
             data = data.replace(secret.encode(), placeholder.encode())
-            data = data.replace(urllib.parse.quote(secret, safe="").encode(), placeholder.encode())
         return data
 
     def is_path_allowed(self, raw_path: str) -> bool:

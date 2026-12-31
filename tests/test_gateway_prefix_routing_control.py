@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import socket
 import stat
 import threading
@@ -14,11 +15,13 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from swarmlab.cluster import gateway_control
 from swarmlab.cluster.config import InferenceGatewayConfig
 from swarmlab.cluster.gateway_control import (
     MAX_CONTROL_BODY_BYTES,
@@ -131,7 +134,7 @@ def test_routing_keys_are_validated_and_not_conflated() -> None:
             router.lease("slot", prefix_hash=bad)
 
 
-def test_prefix_hash_covers_the_first_two_messages_canonically() -> None:
+def test_prefix_hash_covers_the_leading_messages_canonically() -> None:
     def digest(*messages: object) -> str | None:
         return derive_prefix_hash(json.dumps({"messages": messages}).encode())
 
@@ -153,6 +156,47 @@ def test_prefix_hash_covers_the_first_two_messages_canonically() -> None:
         b"[" * 100_000,
     ):
         assert derive_prefix_hash(body) is None
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [None],
+        [123],
+        ["hello"],
+        [[]],
+        [{}],
+        [{"content": "no role"}],
+        [{"role": None}],
+        [{"role": 123}],
+        [{"role": ""}],
+        [{"role": "system", "content": "ok"}, "bad"],
+        [{"role": "user", "content": "ok"}, {"role": ""}],
+    ],
+)
+def test_malformed_messages_have_no_prefix_hash(messages: list[object]) -> None:
+    assert derive_prefix_hash(json.dumps({"messages": messages}).encode()) is None
+
+
+@given(st.lists(st.sampled_from(["system", "user", "assistant", "tool"]), min_size=1, max_size=6))
+def test_appending_messages_keeps_the_prefix_hash(roles: list[str]) -> None:
+    messages = [{"role": role, "content": str(i)} for i, role in enumerate(roles)]
+    hashes = [
+        derive_prefix_hash(json.dumps({"messages": messages[:end]}).encode())
+        for end in range(1, len(messages) + 1)
+    ]
+    assert None not in hashes
+    # Only a lone message that is not from the user can still change the hash.
+    assert len(set(hashes if roles[0] == "user" else hashes[1:])) <= 1
+
+
+@pytest.mark.parametrize("suffix", ["?", "#", "?#", "/", "?x=1", "#x"])
+def test_origins_with_anything_after_the_port_are_refused(suffix: str) -> None:
+    origin = "http://127.0.0.1:2" + suffix
+    router = TurnRouter("http://127.0.0.1:1", frozenset({origin}))
+    with pytest.raises(ValueError, match="invalid backend origin"):
+        router.add_backend("pod", origin)
+    assert list(router.backends) == ["default"]
 
 
 # Retirement
@@ -287,7 +331,10 @@ def control(tmp_path: Path) -> Generator[GatewayControlServer]:
         yield server
 
 
-def test_requests_follow_the_rendezvous_route(tmp_path: Path) -> None:
+@pytest.mark.parametrize("system", [[], [{"role": "system", "content": "shared"}]])
+def test_growing_conversations_keep_their_backend(
+    system: list[dict[str, str]], tmp_path: Path
+) -> None:
     first, second = Backend(), Backend()
     with (
         first.serve() as a,
@@ -307,19 +354,26 @@ def test_requests_follow_the_rendezvous_route(tmp_path: Path) -> None:
 
         gateway.router.lease = spy
         for i in range(24):
-            body = json.dumps({"messages": [{"role": "user", "content": str(i)}]}).encode()
+            messages = [*system, {"role": "user", "content": str(i)}]
+            opening = json.dumps({"messages": messages}).encode()
             before = {name: backend.calls for name, backend in backends.items()}
-            for turn in range(2):  # Two turns of one conversation stay together.
-                assert request(gateway, key=f"{2 * i + turn:064x}", body=body)[0] == 200
+            for turn in range(3):
+                body = json.dumps({"messages": messages}).encode()
+                assert request(gateway, key=f"{3 * i + turn:064x}", body=body)[0] == 200
+                messages += [
+                    {"role": "assistant", "content": f"answer {turn}"},
+                    {"role": "user", "content": f"question {turn}"},
+                ]
+            assert len(set(seen[-3:])) == 1
             session, prefix = seen[-1]
             assert session is not None and session.startswith("slot-one-")
-            assert prefix == derive_prefix_hash(body)
+            assert prefix is not None and prefix == derive_prefix_hash(opening)
             expected = route(backends, (session, prefix))
             assert expected is not None
-            assert backends[expected].calls == before[expected] + 2
+            assert backends[expected].calls == before[expected] + 3
             served[expected] += 1
         assert set(served) == {"default", "pod"}
-        assert first.calls + second.calls == 48
+        assert first.calls + second.calls == 72
 
 
 @pytest.mark.parametrize("kind", ["tcp", "unix"])
@@ -472,6 +526,28 @@ def test_control_token_must_be_separate_from_other_credentials() -> None:
     assert TOKEN.encode() not in gateway.scrub_bytes(f"x {TOKEN}".encode())
 
 
+@pytest.mark.parametrize(
+    ("upstream", "token"),
+    [
+        ("inner/key", "synthetic+inner/key+control-tail"),
+        ("upstream+synthetic/inner/control-token+tail", "synthetic/inner/control-token"),
+        # The encoded token contains the upstream key.
+        ("synthetic%2Fcontrol%2Ftoken", "synthetic/control/token/+"),
+    ],
+)
+def test_nested_secrets_are_scrubbed_whole(upstream: str, token: str) -> None:
+    gateway = InferenceGatewayServer(
+        InferenceGatewayConfig(upstream_base_url="http://127.0.0.1:1", bind_port=0),
+        upstream_api_key=upstream,
+        control_config=GatewayControlConfig(token, host="127.0.0.1"),
+    )
+    for secret, label in ((upstream, "UPSTREAM_KEY"), (token, "CONTROL_TOKEN")):
+        for form in (secret, quote(secret, safe="")):
+            expected = f"<[REDACTED:{label}]>"
+            assert gateway.scrub_secret(f"<{form}>") == expected
+            assert gateway.scrub_bytes(f"<{form}>".encode()) == expected.encode()
+
+
 def test_authentication_precedes_everything(
     control: GatewayControlServer, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -573,6 +649,48 @@ def test_routes_methods_and_conflicts(control: GatewayControlServer) -> None:
         assert raw_call(control, "POST", BACKENDS, None, headers)[0] == 400
 
 
+def test_head_replies_have_no_body(control: GatewayControlServer) -> None:
+    for auth, status, payload in (
+        (f"Bearer {TOKEN}", 405, b'{"error":"method_not_allowed"}'),
+        ("Bearer wrong", 401, b'{"error":"unauthorized"}'),
+    ):
+        with socket.create_connection(("127.0.0.1", control.port or 0), timeout=5) as sock:
+            sock.sendall(f"HEAD {BACKENDS} HTTP/1.1\r\nAuthorization: {auth}\r\n\r\n".encode())
+            sock.shutdown(socket.SHUT_WR)
+            with sock.makefile("rb") as stream:
+                head, _, body = stream.read().partition(b"\r\n\r\n")
+        assert head.startswith(f"HTTP/1.1 {status} ".encode())
+        assert f"Content-Length: {len(payload)}".encode() in head
+        assert body == b""
+
+
+def expecting(path: str, length: int, token: str = TOKEN) -> bytes:
+    return (
+        f"POST {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\n"
+        f"Content-Length: {length}\r\nExpect: 100-continue\r\n\r\n"
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    ("token", "length", "status"),
+    [("wrong", 2, 401), (TOKEN, MAX_CONTROL_BODY_BYTES + 1, 413), (TOKEN, 2, 100)],
+)
+def test_continue_is_sent_only_for_an_acceptable_request(
+    control: GatewayControlServer, token: str, length: int, status: int
+) -> None:
+    with socket.create_connection(("127.0.0.1", control.port or 0), timeout=5) as sock:
+        sock.sendall(expecting(f"{BACKENDS}/default/drain", length, token))
+        with sock.makefile("rb") as stream:
+            assert stream.readline().startswith(f"HTTP/1.1 {status} ".encode())
+            if status == 100:
+                assert stream.readline() == b"\r\n"
+                sock.sendall(b"{}")
+                assert stream.readline().startswith(b"HTTP/1.1 200 ")
+            else:
+                sock.shutdown(socket.SHUT_WR)
+                assert b"100 Continue" not in stream.read()
+
+
 def test_allowlisted_remote_origin(tmp_path: Path) -> None:
     origin = "http://10.77.0.201:8000"
     config = control_config("tcp", tmp_path)
@@ -620,8 +738,50 @@ def test_stop_and_restart(kind: str, tmp_path: Path) -> None:
         control.stop()
         assert not list(tmp_path.iterdir())
         with pytest.raises(Exception, match="control_stopped"):
-            control.apply("drain", "default")
+            control.apply("drain", "default", listener_generation=control._listener_generation)
     assert router.backend_snapshot()[0]["ready"] is True
+
+
+@pytest.mark.parametrize("kind", ["tcp", "unix"])
+def test_restart_fences_unfinished_requests_of_the_old_listener(kind: str, tmp_path: Path) -> None:
+    router = pool(2)
+    control = GatewayControlServer(router, control_config(kind, tmp_path))
+    before = router.backend_snapshot()
+    register = json.dumps({"name": "late", "origin": "http://127.0.0.1:9"}).encode()
+    changes = [
+        (f"{BACKENDS}/default/drain", b"{}"),
+        (f"{BACKENDS}/pod-1/retire", b"{}"),
+        (BACKENDS, register),
+    ]
+    stalled: list[http.client.HTTPConnection] = []
+    try:
+        control.start()
+        for path, body in changes:
+            conn = connect(control)
+            stalled.append(conn)
+            conn.connect()
+            conn.sock.sendall(expecting(path, len(body)))
+            # The interim reply proves that the old listener's handler awaits the body.
+            interim = b""
+            while not interim.endswith(b"\r\n\r\n"):
+                chunk = conn.sock.recv(1)
+                assert chunk
+                interim += chunk
+            assert b" 100 " in interim
+        control.stop()
+        control.start()
+        for conn, (_, body) in zip(stalled, changes, strict=True):
+            conn.sock.sendall(body)
+            with conn.sock.makefile("rb") as stream:
+                reply = stream.read()
+            assert reply.startswith(b"HTTP/1.1 503 ") and b"control_stopped" in reply
+        assert router.backend_snapshot() == before
+        # The new listener still works.
+        assert call(control, "POST", f"{BACKENDS}/pod-1/drain")[0] == 200
+    finally:
+        for conn in stalled:
+            conn.close()
+        control.stop()
 
 
 def test_failed_gateway_start_closes_the_control_socket(tmp_path: Path) -> None:
@@ -677,6 +837,49 @@ def test_unix_socket_refuses_symlinks_and_shared_directories(tmp_path: Path) -> 
             GatewayControlServer(pool(1), config).start()
     assert target.read_text() == "keep" and (real / "control.sock").is_symlink()
     assert not list(shared.iterdir())
+
+
+def test_unix_socket_checks_every_ancestor(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    private = shared / "middle" / "private"
+    private.mkdir(parents=True)
+    private.chmod(0o700)
+    (shared / "middle").chmod(0o755)
+    config = GatewayControlConfig(TOKEN, unix_socket=private / "c.sock")
+    for mode in (0o777, 0o775, 0o757):
+        shared.chmod(mode)
+        with pytest.raises(ValueError, match="ancestor"):
+            GatewayControlServer(pool(1), config).start()
+    assert not list(private.iterdir())
+    shared.chmod(0o1777)
+    with GatewayControlServer(pool(1), config) as control:
+        assert call(control, "GET", BACKENDS)[0] == 200
+
+
+def test_failed_socket_allocation_closes_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    open_dir = gateway_control._open_private_dir
+
+    def record(path: Path) -> int:
+        opened.append(open_dir(path))
+        return opened[-1]
+
+    def refuse(*_: object) -> socket.socket:
+        raise OSError("no sockets left")
+
+    control = GatewayControlServer(pool(1), control_config("unix", tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_control, "_open_private_dir", record)
+        patch.setattr(gateway_control.socket, "socket", refuse)
+        with pytest.raises(OSError, match="no sockets left"):
+            control.start()
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+    with control:  # The failure leaves nothing behind that blocks a later start.
+        assert call(control, "GET", BACKENDS)[0] == 200
 
 
 def test_concurrent_changes_never_reuse_a_generation() -> None:

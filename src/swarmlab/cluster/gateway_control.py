@@ -78,11 +78,18 @@ class GatewayControlConfig:
 
 
 def _open_private_dir(path: Path) -> int:
-    """Open a directory without following symlinks. Only trusted users may write to it."""
+    """Open a directory without following symlinks. Only trusted users may write to it.
+
+    An ancestor that others can write to must be sticky, like /tmp. Otherwise they could
+    rename the next component away.
+    """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)
     try:
         for part in path.parts[1:]:
+            mode = os.fstat(fd).st_mode
+            if mode & 0o022 and not mode & stat.S_ISVTX:
+                raise ValueError("control socket path has an ancestor writable by other users")
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -104,7 +111,12 @@ class _UnixListener:
         self._name = path.name
         self._identity: tuple[int, int] | None = None
         self._dir_fd = _open_private_dir(path.parent)
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except BaseException:
+            os.close(self._dir_fd)
+            self._dir_fd = -1
+            raise
         try:
             self._remove_stale(path)
             self.sock.bind(str(path))
@@ -144,13 +156,15 @@ class _UnixListener:
     def close(self) -> None:
         if self._dir_fd < 0:
             return
-        info = self._lstat()
-        if info is not None and self._identity == (info.st_dev, info.st_ino):
+        try:
             with contextlib.suppress(OSError):
-                os.unlink(self._name, dir_fd=self._dir_fd)
-        self.sock.close()
-        os.close(self._dir_fd)
-        self._dir_fd = -1
+                info = self._lstat()
+                if info is not None and self._identity == (info.st_dev, info.st_ino):
+                    os.unlink(self._name, dir_fd=self._dir_fd)
+            self.sock.close()
+        finally:
+            os.close(self._dir_fd)
+            self._dir_fd = -1
 
 
 def _tcp_listener(host: str, port: int) -> socket.socket:
@@ -201,11 +215,14 @@ def _parse_object(raw: bytes) -> dict[str, object]:
 class _ControlHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, listener: socket.socket, control: GatewayControlServer) -> None:
+    def __init__(
+        self, listener: socket.socket, control: GatewayControlServer, listener_generation: int
+    ) -> None:
         super().__init__(("127.0.0.1", 0), _ControlHandler, bind_and_activate=False)
         self.socket.close()
         self.socket = listener
         self.control = control
+        self.listener_generation = listener_generation
         self._permits = threading.BoundedSemaphore(control.config.max_connections)
 
     def process_request(
@@ -240,8 +257,11 @@ class _ControlHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        self._control = cast(_ControlHTTPServer, self.server).control
+        server = cast(_ControlHTTPServer, self.server)
+        self._control = server.control
+        self._listener_generation = server.listener_generation
         self._body_pending = True
+        self._continue_expected = False
         timeout = self._control.config.request_timeout_seconds
         self.connection.settimeout(timeout)
         # A client that trickles bytes would otherwise renew the socket timeout forever.
@@ -263,6 +283,11 @@ class _ControlHandler(BaseHTTPRequestHandler):
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         # The default page repeats parts of the malformed request.
         self._reply(code, {"error": "malformed_request"})
+
+    def handle_expect_100(self) -> bool:
+        # The default invites the body before authentication. _read_body does it later.
+        self._continue_expected = True
+        return True
 
     def parse_request(self) -> bool:
         """Answer here, for every verb, so that no request skips authentication."""
@@ -288,12 +313,19 @@ class _ControlHandler(BaseHTTPRequestHandler):
         if scheme.lower() != "bearer" or not matches:
             raise _Refused(401, "unauthorized")
 
+    def _apply(
+        self, action: str, name: str = "", origin: str = ""
+    ) -> tuple[int, dict[str, object]]:
+        return self._control.apply(
+            action, name, origin, listener_generation=self._listener_generation
+        )
+
     def _dispatch(self) -> tuple[int, dict[str, object]]:
         if self.path == _BACKENDS:
             if self.command == "GET":
                 if self._read_body():
                     raise _Refused(400, "unexpected_body")
-                return self._control.apply("list")
+                return self._apply("list")
             if self.command != "POST":
                 raise _Refused(405, "method_not_allowed", "GET, POST")
             fields = _parse_object(self._read_body())
@@ -302,7 +334,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
             name, origin = fields["name"], fields["origin"]
             if not isinstance(name, str) or not isinstance(origin, str):
                 raise _Refused(400, "fields_must_be_strings")
-            return self._control.apply("register", name, origin)
+            return self._apply("register", name, origin)
         match = _ACTION_RE.fullmatch(self.path)
         if match is None:
             raise _Refused(404, "not_found")
@@ -313,7 +345,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
         raw = self._read_body()
         if raw and _parse_object(raw):
             raise _Refused(400, "unexpected_fields")
-        return self._control.apply(match[2], match[1])
+        return self._apply(match[2], match[1])
 
     def _read_body(self) -> bytes:
         lengths = self.headers.get_all("Content-Length") or ["0"]
@@ -327,6 +359,9 @@ class _ControlHandler(BaseHTTPRequestHandler):
         if length > MAX_CONTROL_BODY_BYTES:
             raise _Refused(413, "request_body_too_large")
         try:
+            if length and self._continue_expected:
+                self.send_response_only(100)
+                self.end_headers()
             raw = self.rfile.read(length)
         except OSError:
             raise _Refused(408, "request_body_timeout") from None
@@ -345,7 +380,8 @@ class _ControlHandler(BaseHTTPRequestHandler):
             if allow is not None:
                 self.send_header("Allow", allow)
             self.end_headers()
-            self.wfile.write(encoded)
+            if self.command != "HEAD":
+                self.wfile.write(encoded)
             if self._body_pending:
                 # Closing with unread input resets the connection and can lose the reply.
                 self.connection.shutdown(socket.SHUT_WR)
@@ -361,6 +397,8 @@ class GatewayControlServer:
         self.config = config
         self._router = router
         self._serving = False
+        # Handler threads can outlive their listener. Every start and stop moves this on.
+        self._listener_generation = 0
         self._httpd: _ControlHTTPServer | None = None
         self._unix: _UnixListener | None = None
         self._thread: threading.Thread | None = None
@@ -372,10 +410,21 @@ class GatewayControlServer:
             return None
         return int(self._httpd.socket.getsockname()[1])
 
-    def apply(self, action: str, name: str = "", origin: str = "") -> tuple[int, dict[str, object]]:
-        """Make one change and report its result as a single step."""
+    def _set_serving(self, serving: bool) -> int:
         with self._router.lock:
-            if not self._serving:
+            self._serving = serving
+            self._listener_generation += 1
+            return self._listener_generation
+
+    def apply(
+        self, action: str, name: str = "", origin: str = "", *, listener_generation: int
+    ) -> tuple[int, dict[str, object]]:
+        """Make one change and report its result as a single step.
+
+        Requests accepted by an earlier listener are refused, even after a restart.
+        """
+        with self._router.lock:
+            if not self._serving or listener_generation != self._listener_generation:
                 raise _Refused(503, "control_stopped")
             if action == "list":
                 return 200, {"backends": self._router.backend_snapshot()}
@@ -400,17 +449,16 @@ class GatewayControlServer:
             assert self.config.host is not None
             listener = _tcp_listener(self.config.host, self.config.port)
         try:
-            httpd = _ControlHTTPServer(listener, self)
+            httpd = _ControlHTTPServer(listener, self, self._set_serving(True))
             thread = threading.Thread(
                 target=httpd.serve_forever,
                 args=(0.1,),
                 name="swarmlab-gateway-control",
                 daemon=True,
             )
-            self._serving = True
             thread.start()
         except BaseException:
-            self._serving = False
+            self._set_serving(False)
             if unix is not None:
                 unix.close()
             listener.close()
@@ -418,9 +466,8 @@ class GatewayControlServer:
         self._httpd, self._unix, self._thread = httpd, unix, thread
 
     def stop(self) -> None:
-        """Close the listener. No pool change happens after this returns."""
-        with self._router.lock:
-            self._serving = False
+        """Close the listener. Its requests change nothing after this returns."""
+        self._set_serving(False)
         httpd, unix, thread = self._httpd, self._unix, self._thread
         self._httpd = self._unix = self._thread = None
         if httpd is not None:
