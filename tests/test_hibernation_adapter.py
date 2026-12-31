@@ -1022,6 +1022,31 @@ def test_cleanup_retry_releases_pin(rig: Rig, other: str) -> None:
     assert not pool.take_swept_pins(PIN)
 
 
+def test_recovered_uid_retains_failed_cleanup(rig: Rig) -> None:
+    pool = real_pool(rig)
+    vm = pinned_vm(rig, pool, killed=False)
+    vm.close()
+    assert pool.quarantined_uids == {vm.jailer_uid} and pool._dirty_pins == {vm.jailer_uid: PIN}
+    assert fc.reclaim_vm(
+        pool.cgroup_root, pool.parent_cgroup, vm.vm_id, require_observed_empty=True
+    )
+    vm.cgroup_reclaimed = True
+    with rig.monkeypatch.context() as mp:
+        mp.setattr(fc.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+        vm.close()
+        assert not pool.quarantined_uids and not pool._quarantined_vms and not pool._dirty_pins
+        assert pool.reclaim_quarantined_uids() == 0
+    assert not vm.teardown_clean and vm.jail_dir.exists()
+    assert pool._cleanup_pending == {vm} and pool._pending_cleanup_pins == {vm: 1}
+    assert not pool.take_swept_pins(PIN)
+    assert pool.reclaim_quarantined_uids() == 0
+    assert vm.teardown_clean and not vm.jail_dir.exists()
+    assert not pool._cleanup_pending and not pool._pending_cleanup_pins
+    assert pool.take_swept_pins(PIN) == PIN
+    vm.close()
+    assert pool.reclaim_quarantined_uids() == 0 and not pool.take_swept_pins(PIN)
+
+
 def test_pending_cleanup_blocks_dirty_sweep(rig: Rig) -> None:
     pool = real_pool(rig)
     vm = pinned_vm(rig, pool, killed=False)

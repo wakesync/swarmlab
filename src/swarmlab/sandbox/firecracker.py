@@ -2820,9 +2820,15 @@ class FirecrackerSnapshotPool:
     def _recover_quarantine(self, uid: int, cg: Path | None) -> None:
         with self.lock:
             if cg is not None and self._quarantined_uids.get(uid) == cg:
-                self._quarantined_vms.pop(uid, None)
+                vm = self._quarantined_vms.pop(uid, None)
                 self._quarantined_uids.pop(uid, None)
-                self._sweep_pins_locked(self._dirty_pins.pop(uid, frozenset()))
+                pins = self._dirty_pins.pop(uid, frozenset())
+                if vm is not None and not vm.teardown_clean:
+                    # The UID is safe, but the pool still owes the jail a cleanup retry.
+                    self._cleanup_pending.add(vm)
+                    if vm.pinned_cpu is not None and vm.pinned_cpu in pins:
+                        self._pending_cleanup_pins[vm] = vm.pinned_cpu
+                self._sweep_pins_locked(pins)  # Withholds pins that are now pending.
 
     def allocate_private_restore(
         self, template: FirecrackerInteractiveSession
