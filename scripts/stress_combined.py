@@ -8,12 +8,14 @@ import argparse
 import json
 import math
 import os
+import secrets
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,11 +38,13 @@ class Evidence:
 def graduate(first: Evidence | None = None, confirmation: Evidence | None = None) -> bool:
     """Only independently reviewed, measured target runs qualify, in order."""
     return (
-        first is not None
-        and confirmation is not None
-        and first.run_id != confirmation.run_id
+        isinstance(first, Evidence)
+        and isinstance(confirmation, Evidence)
         and all(
-            bool(r.run_id.strip())
+            type(r.run_id) is str
+            and bool(r.run_id.strip())
+            and r.run_id == r.run_id.strip()
+            and type(r.sessions) is int
             and r.sessions == 1000
             and r.passed is True
             and r.simulated is False
@@ -49,6 +53,7 @@ def graduate(first: Evidence | None = None, confirmation: Evidence | None = None
             and r.steady_seconds >= minimum
             for r, minimum in ((first, 21600), (confirmation, 86400))
         )
+        and first.run_id != confirmation.run_id
     )
 
 
@@ -57,6 +62,36 @@ def approval_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(fields) != len(pairs):
         raise ValueError("duplicate approval field")
     return fields
+
+
+MAX_APPROVAL_BYTES = 64 * 1024
+
+
+def reject_constant(_: str) -> None:
+    raise ValueError
+
+
+def read_approval(path: Path) -> object:
+    try:
+        with sb.output_directory(path) as directory:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_APPROVAL_BYTES:
+                    raise ValueError
+                data = stream.read(MAX_APPROVAL_BYTES + 1)
+                if len(data) > MAX_APPROVAL_BYTES:
+                    raise ValueError
+        return json.loads(
+            data.decode("utf-8"),
+            parse_float=Decimal,
+            parse_constant=reject_constant,
+            object_pairs_hook=approval_fields,
+        )
+    except (OSError, ValueError, InvalidOperation, RecursionError):
+        # ValueError includes UnicodeDecodeError and JSONDecodeError. Drop the context.
+        pass
+    raise ValueError("invalid approval")
 
 
 class Campaign:
@@ -78,11 +113,19 @@ class Campaign:
     ):
         if not (
             allow_live is True
+            and type(max_live_usd) is Decimal
             and max_live_usd.is_finite()
             and 0 < max_live_usd <= 5
             and type(max_live_requests) is int
             and 0 < max_live_requests <= 300
-            and approval_receipt
+            and isinstance(approval_receipt, Path)
+            and type(policy.budget_cap_usd) is Decimal
+            and policy.budget_cap_usd.is_finite()
+            and type(policy.max_calls_per_provider) is int
+            and type(policy.retries) is int
+            and type(policy.max_input_tokens) is int
+            and type(policy.max_output_tokens) is int
+            and type(policy.max_inflight_per_seat) is int
             and policy.budget_cap_usd == max_live_usd
             and policy.max_calls_per_provider == max_live_requests
             and len(policy.target_models) == 1
@@ -90,9 +133,7 @@ class Campaign:
         ):
             raise ValueError("live disabled")
         self.provider, self.model = policy.target_models[0]
-        raw: object = json.loads(
-            approval_receipt.read_bytes(), parse_float=Decimal, object_pairs_hook=approval_fields
-        )
+        raw = read_approval(approval_receipt)
         if type(raw) is not dict:
             raise ValueError("invalid approval")
         doc = cast(dict[str, Any], raw)
@@ -149,7 +190,13 @@ class Campaign:
                 completion_tokens=completion,
                 telemetry_present=prompt is not None and completion is not None,
             )
-            if self.guard.halted or status != 200 or prompt is None or completion is None:
+            if (
+                self.guard.halted
+                or type(status) is not int
+                or status != 200
+                or prompt is None
+                or completion is None
+            ):
                 raise ValueError("campaign halted")
             self.stopped = False
 
@@ -189,11 +236,13 @@ class Control:
             and self.oracle_passed
             and (self.pending_status, self.conflict_status, self.evicted_status) == (425, 409, 410)
             and not (self.extra_calls or self.double_charged or self.leaked_permits)
-            and self.p95_upper_ms <= 100
+            and self.target > 0
+            and 0 < self.p95_upper_ms <= 100
             and self.fd_before > 0
             and self.fd_after <= 1.05 * self.fd_before
             and self.rss_delta <= 2 << 30
-            and (len(peaks) < 2 or peaks[-1] * 100 < 105 * peaks[-2])
+            and all(type(p) is int and p > 0 for p in peaks)
+            and (len(peaks) < 2 or max(peaks) * 100 < 105 * peaks[0])
         )
 
 
@@ -208,6 +257,8 @@ def control(target: int, seconds: float) -> Control:
     peaks: dict[int, int] = {}
 
     def observe(ms: float) -> None:
+        if type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0:
+            raise ValueError("invalid latency")
         bucket = next(i for i, b in enumerate(BOUNDS) if ms <= b)
         result.histogram_ms[bucket] += 1
         window = int((time.monotonic() - start) // 300)
@@ -247,7 +298,7 @@ def control(target: int, seconds: float) -> Control:
 
 
 def soak(seconds: float = 0) -> sb.Request:
-    if not math.isfinite(seconds) or seconds < 0:
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
         raise ValueError("invalid duration")
     controls: list[sb.Request] = []
 
@@ -303,7 +354,7 @@ def canonical(receipt: sb.Request) -> bytes:
     def check(value: object) -> None:
         if type(value) is dict:
             for key, item in cast(dict[str, object], value).items():
-                if key not in _KEYS:
+                if type(key) is not str or key not in _KEYS:
                     raise ValueError
                 check(item)
         elif type(value) is list:
@@ -313,6 +364,8 @@ def canonical(receipt: sb.Request) -> bytes:
             raise ValueError
 
     try:
+        if type(receipt) is not dict:
+            raise ValueError
         assert_public_safe(receipt)
         check(receipt)
         return json.dumps(receipt, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
@@ -322,8 +375,28 @@ def canonical(receipt: sb.Request) -> bytes:
 
 def write_receipt(path: Path, receipt: sb.Request) -> None:
     data = canonical(receipt)
-    with path.open("xb") as stream:
-        stream.write(data)
+    if len(data) > sb.LIMIT:
+        raise ValueError("invalid receipt output")
+    with sb.output_directory(path) as directory:
+        temp = secrets.token_hex(16)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temp, flags, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+            os.link(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            os.unlink(temp, dir_fd=directory)
+        os.fsync(directory)
+
+
+def parse_usd(value: str) -> Decimal:
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("invalid decimal") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -331,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seconds", type=float, default=0)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--allow-live", action="store_true")
-    parser.add_argument("--max-live-usd", type=Decimal, default=Decimal(0))
+    parser.add_argument("--max-live-usd", type=parse_usd, default=Decimal(0))
     parser.add_argument("--max-live-requests", type=int, default=0)
     parser.add_argument("--approval-receipt", type=Path)
     args = parser.parse_args(argv)

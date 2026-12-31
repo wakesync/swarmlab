@@ -2145,7 +2145,13 @@ def offline_control(
     The pending probe is deliberately blocked and excluded from overhead samples.
     Each measured cycle uses fresh keys. No external URL or account is accepted.
     """
-    if clients < 1 or seconds < 0 or not math.isfinite(seconds):
+    if (
+        type(clients) is not int
+        or clients < 1
+        or type(seconds) not in (int, float)
+        or seconds < 0
+        or not math.isfinite(seconds)
+    ):
         raise ValueError("invalid control limits")
     mock = _load_mock_upstream_module()
     started, release = threading.Event(), threading.Event()
@@ -2162,7 +2168,7 @@ def offline_control(
                 bind_host="127.0.0.1",
                 bind_port=0,
                 upstream_base_url=upstream.url,
-                max_tracked_slots=1024,
+                max_tracked_slots=max(1024, clients + 32),
                 default_token_budget=10_000_000,
             ),
             upstream_api_key="mock-offline-upstream-key-not-real",

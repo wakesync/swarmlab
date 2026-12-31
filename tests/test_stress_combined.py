@@ -1,5 +1,8 @@
 import json
+import os
 import sys
+import traceback
+from dataclasses import replace
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -72,6 +75,13 @@ def test_timeout() -> None:
     "bad",
     [
         dict(warmed_peaks=[100, 105]),
+        dict(warmed_peaks=[100, 104, 108]),
+        dict(warmed_peaks=[100, 300, 301]),
+        dict(warmed_peaks=[True]),
+        dict(warmed_peaks=[0]),
+        dict(warmed_peaks=[1.0]),
+        dict(target=0),
+        dict(p95_upper_ms=0),
         dict(rss_delta=(2 << 30) + 1),
         dict(extra_calls=1),
         dict(leaked_permits=1),
@@ -108,6 +118,11 @@ def test_graduation() -> None:
     assert sc.graduate(first, second)
     assert not sc.graduate(first) and not sc.graduate(second, second)
     for bad in (
+        object(),
+        replace(second, run_id="first "),
+        replace(second, run_id=" other"),
+        replace(second, run_id=1),
+        replace(second, sessions=1000.0),
         sc.Evidence(1000, 21599, True, False, True, "other"),
         sc.Evidence(1000, 86400, False, False, True, "other"),
         sc.Evidence(1000, 86400, True, True, True, "other"),
@@ -165,6 +180,7 @@ def campaign(path: Path, *, price: bool = True, quota: bool = True, **kwargs: An
     opts: dict[str, Any] = dict(
         allow_live=True, max_live_usd=Decimal(1), max_live_requests=1, approval_receipt=path
     )
+    policy = replace(policy, **kwargs.pop("overrides", {}))
     return sc.Campaign(policy, **(opts | kwargs))
 
 
@@ -191,6 +207,10 @@ def approval(tmp_path: Path) -> Path:
     "kwargs",
     [
         dict(allow_live=False),
+        dict(max_live_usd=True),
+        dict(max_live_usd=1.0),
+        dict(max_live_requests=True),
+        dict(approval_receipt="file"),
         dict(max_live_usd=Decimal(0)),
         dict(max_live_usd=Decimal(6)),
         dict(max_live_requests=0),
@@ -268,3 +288,132 @@ def test_public_gate_precedes_open(tmp_path: Path) -> None:
     ):
         sc.write_receipt(path, {"passed": True})
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "leaf",
+        "parent",
+        "fifo",
+        "missing",
+        "oversize",
+        "duplicate",
+        "NaN",
+        "Infinity",
+        "utf8",
+        "json",
+    ],
+)
+def test_approval_boundary(approval: Path, kind: str) -> None:
+    path = approval.parent / "private-canary"
+    body = approval.read_bytes()
+    if kind == "leaf":
+        path.symlink_to(approval)
+    elif kind == "parent":
+        path.symlink_to(approval.parent)
+        path = path / approval.name
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "oversize":
+        path.write_bytes(body + b" " * sc.MAX_APPROVAL_BYTES)
+    elif kind == "duplicate":
+        path.write_bytes(b'{"automation":true,' + body[1:])
+    elif kind == "utf8":
+        path.write_bytes(b"private-canary\xff")
+    elif kind == "json":
+        path.write_text("private-canary")
+    elif kind != "missing":
+        path.write_text(kind)
+    with pytest.raises(ValueError, match=r"^invalid approval$") as err:
+        campaign(path)
+    assert err.value.__context__ is None
+    assert "private-canary" not in repr(err.value) + "".join(traceback.format_exception(err.value))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("budget_cap_usd", 1.0),
+        ("max_calls_per_provider", True),
+        ("retries", False),
+        ("max_input_tokens", 1024.0),
+        ("max_output_tokens", 128.0),
+        ("max_inflight_per_seat", True),
+    ],
+)
+def test_policy_types(approval: Path, key: str, value: object) -> None:
+    with pytest.raises(ValueError, match="live disabled"):
+        campaign(approval, overrides={key: value})
+
+
+@pytest.mark.parametrize("status", [True, 200.0])
+def test_status_type(approval: Path, status: float) -> None:
+    guard = campaign(approval)
+    with pytest.raises((ValueError, sc.gw.LiveInterlockError)):
+        guard.dispatch(lambda: (status, 1, 1))
+    assert guard.stopped
+
+
+def test_publish(tmp_path: Path) -> None:
+    path = tmp_path / "out"
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path)
+    with pytest.raises(OSError):
+        sc.write_receipt(alias / "out", {})
+    with patch.object(sc.sb, "LIMIT", 1), pytest.raises(ValueError):
+        sc.write_receipt(path, {})
+    with patch.object(os, "fsync", side_effect=OSError), pytest.raises(OSError):
+        sc.write_receipt(path, {})
+    assert list(tmp_path.iterdir()) == [alias]
+    with patch.object(os, "fsync", wraps=os.fsync) as sync:
+        sc.write_receipt(path, {})
+        assert sync.call_count == 2
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        sc.write_receipt(path, {"passed": True})
+    assert path.read_bytes() == b"{}" and set(tmp_path.iterdir()) == {alias, path}
+
+
+def test_decimal_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as err:
+        sc.main(["--max-live-usd", "private-canary"])
+    text = capsys.readouterr().err
+    assert (
+        err.value.code == 2
+        and "invalid decimal" in text
+        and "private-canary" not in text
+        and "Traceback" not in text
+    )
+
+
+@pytest.mark.parametrize("ms", [True, -1, float("nan"), float("inf")])
+def test_observe(ms: float) -> None:
+    with patch.object(sc.gw, "offline_control", return_value={}) as probe:
+        sc.control(1, 0)
+    observe = probe.call_args.args[2]
+    with pytest.raises(ValueError):
+        observe(ms)
+
+
+def test_limits() -> None:
+    with pytest.raises(ValueError):
+        sc.soak(True)
+    for clients, seconds in [(True, 0), (1.0, 0), (0, 0), (1, True)]:
+        with pytest.raises(ValueError):
+            sc.gw.offline_control(clients, seconds, Mock())
+    with (
+        patch.object(sc.gw, "InferenceGatewayConfig", side_effect=ValueError) as config,
+        pytest.raises(ValueError),
+    ):
+        sc.gw.offline_control(1200, 0, Mock())
+    assert config.call_args.kwargs["max_tracked_slots"] == 1232
+
+
+def test_canonical_types() -> None:
+    class Key(str):
+        pass
+
+    for value in ([1], 1, {"controls": [{Key("passed"): True}]}):
+        with pytest.raises(ValueError):
+            sc.canonical(value)
