@@ -397,7 +397,12 @@ def _read_replay(source: DvrSource) -> _Replay:
         verified = source.codec.load_and_verify_bundle(source.directory, source.run_id)
         artifacts = dict(cast(Mapping[str, bytes], verified.artifacts))
         manifest = cast(dict[str, Any], loads_strict(artifacts[DVR_MANIFEST]))
-        level = manifest["detail_level"]
+        level, digest, run_id = (
+            manifest[key] for key in ("detail_level", "manifest_sha256", "run_id")
+        )
+        # Never coerce: a number must not pass for the text that a caller expects.
+        if not (isinstance(level, str) and isinstance(digest, str) and isinstance(run_id, str)):
+            raise ValueError("expected a string")
         refs = [
             *_references(manifest["chunks"], _CHUNK_PATH_RE),
             *_references(manifest["keyframes"], _KEYFRAME_PATH_RE),
@@ -415,7 +420,6 @@ def _read_replay(source: DvrSource) -> _Replay:
         )
         events = [event.model_dump(mode="json") for event in verified.events]
         keyframes = [keyframe.model_dump(mode="json") for keyframe in verified.keyframes]
-        digest, run_id = str(manifest["manifest_sha256"]), str(manifest["run_id"])
         if not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
             raise ValueError("unsafe run_id")
         seqs = frozenset(int(event["seq"]) for event in events)

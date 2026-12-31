@@ -1434,7 +1434,8 @@ def _tampered_dvr(source: DvrSource, change: _Change) -> DvrSource:
         def load_and_verify_bundle(self, bundle_dir: Path | str, run_id: str) -> Any:
             return verified
 
-    return DvrSource(Codec(), source.directory, manifest["run_id"])
+    # str() lets a non-string run_id match what the caller asked for.
+    return DvrSource(Codec(), source.directory, str(manifest["run_id"]))
 
 
 def test_replay_from_a_lying_codec_is_refused(tmp_path: Path) -> None:
@@ -1476,6 +1477,36 @@ def test_replay_from_a_lying_codec_is_refused(tmp_path: Path) -> None:
         lying = _tampered_dvr(source, change)
         with pytest.raises(StaticExportError, match="DVR bundle"):
             export_public_exhibit(exhibit, tmp_path / "site" / "out", dvr=lying)
+    assert not (tmp_path / "site").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("run_id", 12345),
+        ("run_id", None),
+        ("run_id", True),
+        ("manifest_sha256", 123),
+        ("manifest_sha256", ["abc"]),
+        ("manifest_sha256", None),
+        ("detail_level", 1),
+        ("detail_level", ["summary_only"]),
+        ("detail_level", None),
+    ],
+)
+def test_replay_manifest_text_fields_are_never_coerced(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    run_id, manifest_sha, _ = _flush_dvr(tmp_path / "dvr")
+    exhibit = _sample_exhibit(dvr_manifest_sha256=manifest_sha, signature_check=UNVERIFIED)
+    lying = _tampered_dvr(
+        DvrSource(flusher, tmp_path / "dvr", run_id),
+        lambda manifest, artifacts: manifest.update({field: value}),
+    )
+    with pytest.raises(StaticExportError, match="the DVR bundle does not verify") as caught:
+        export_public_exhibit(exhibit, tmp_path / "site" / "out", dvr=lying)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
     assert not (tmp_path / "site").exists()
 
 
