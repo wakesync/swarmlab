@@ -31,6 +31,7 @@ WITNESS = "witness_attempt"
 EXECUTION = "sandbox_execution"
 RECOVERY = "durable_recovery"
 HANDOFF = "firecracker_thin_handoff"
+ADAPTER = "firecracker_hibernation_adapter"
 ADAPTER_SUBREAPER = "adapter_subreaper_lifecycle"
 COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
@@ -446,6 +447,10 @@ FIXED = {
             "terminalPaid",
         ),
     ),
+    ADAPTER: (
+        ("inv_isolated", "inv_verified", "inv_reclaimed", "inv_unique", "inv_safeRollback"),
+        ("ready", "retried", "quarantined", "resumed"),
+    ),
     HANDOFF: (
         (
             "inv_one_live_guest",
@@ -749,6 +754,11 @@ CONTROLS = (
             strict=True,
         )
     ),
+    (ADAPTER, "badTraffic", 35, "inv_isolated"),
+    (ADAPTER, "badProof", 35, "inv_verified"),
+    (ADAPTER, "badRelease", 35, "inv_reclaimed"),
+    (ADAPTER, "badWake", 35, "inv_unique"),
+    (ADAPTER, "badRollback", 35, "inv_safeRollback"),
     (HANDOFF, "buggyShareStep", 35, "inv_one_live_guest"),
     (HANDOFF, "buggyForceStep", 35, "inv_open_device_stays_mapped"),
     (HANDOFF, "buggyDeleteStep", 35, "inv_open_device_stays_mapped"),

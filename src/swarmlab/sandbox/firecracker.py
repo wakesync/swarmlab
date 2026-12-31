@@ -437,21 +437,21 @@ def _is_cgroup_empty(cgroup_dir: Path | None) -> bool:
     return procs is not None and len(procs) == 0
 
 
-def _remove_empty_cgroup(cgroup_dir: Path | None) -> bool:
+def _remove_empty_cgroup(cgroup_dir: Path | None, *, strict: bool = False) -> bool:
     """Confirm empty subtree (populated 0) and remove the cgroup directory before UID release."""
     if cgroup_dir is None:
-        return True
+        return not strict
     if cgroup_dir.is_symlink():
         return False
     if not cgroup_dir.exists():
-        return True
+        return not strict
     if not _is_cgroup_empty(cgroup_dir):
         return False
     try:
         os.rmdir(cgroup_dir)
         return True
     except FileNotFoundError:
-        return True
+        return not strict
     except OSError:
         return False
 
@@ -469,14 +469,20 @@ def _validate_vm_cgroup_path(
 
 
 def reclaim_vm(
-    cgroup_root: Path, parent_cgroup: str, vm_id: str, *, timeout: float = _CGROUP_DRAIN_TIMEOUT_S
+    cgroup_root: Path,
+    parent_cgroup: str,
+    vm_id: str,
+    *,
+    timeout: float = _CGROUP_DRAIN_TIMEOUT_S,
+    require_observed_empty: bool = False,
 ) -> bool:
     """Kill whatever is left in a VM's cgroup and remove it. True once nothing remains."""
     cgroup = cgroup_root / parent_cgroup / vm_id
     return (
         _validate_vm_cgroup_path(cgroup, cgroup_root, parent_cgroup, vm_id)
         and _kill_cgroup(cgroup, timeout=timeout)
-        and _remove_empty_cgroup(cgroup)
+        and (not require_observed_empty or _read_cgroup_populated(cgroup) is False)
+        and _remove_empty_cgroup(cgroup, strict=require_observed_empty)
     )
 
 
@@ -531,7 +537,7 @@ def _ensure_private_dir(path: Path, *, label: str) -> None:
         os.close(fd)
 
 
-def is_memory_backed_fs(path: Path) -> bool:
+def is_memory_backed_fs(path: Path, *, tmpfs_only: bool = False) -> bool:
     """Return True if path resides on a tmpfs or ramfs mount."""
     try:
         resolved = path.resolve()
@@ -560,7 +566,7 @@ def is_memory_backed_fs(path: Path) -> bool:
         if (resolved == mp_path or resolved.is_relative_to(mp_path)) and len(mountpoint) > best_len:
             best_len = len(mountpoint)
             best_fstype = fstype
-    return best_fstype in ("tmpfs", "ramfs")
+    return best_fstype == "tmpfs" or (not tmpfs_only and best_fstype == "ramfs")
 
 
 def _kill_cgroup(cgroup_dir: Path, *, timeout: float = _CGROUP_DRAIN_TIMEOUT_S) -> bool:
@@ -1357,6 +1363,10 @@ def _format_ext4(argv: list[str], *, pass_fds: tuple[int, ...] = ()) -> None:
             raise HostToolError(done.returncode, argv, stderr=tail)
 
 
+class FirecrackerAPIError(RuntimeError):
+    """Definite HTTP rejection, as distinct from an unknown transport outcome."""
+
+
 class FirecrackerInteractiveSession:
     """One jailed Firecracker VM. Device paths resolve inside the chroot root."""
 
@@ -1396,6 +1406,9 @@ class FirecrackerInteractiveSession:
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
+        self.guest_lock = threading.RLock()
+        self.guest_fenced = False
+        self.guest_sequence = 0
         self.thin_work = False
         self._thin_pool: DmThinPool | None = None
         self._thin = Handoff()
@@ -1453,6 +1466,15 @@ class FirecrackerInteractiveSession:
         self._bridge: _GatewayBridge | None = None
         self._closed = False
         self.teardown_clean = False
+        self.cgroup_reclaimed = False
+        self.pre_cgroup_exit = False
+        self._cleanup_lock = threading.Lock()
+        self._shutdown_clean = False
+        self.recover_uid: Callable[[], None] | None = None
+
+    @property
+    def spawned(self) -> bool:
+        return self._proc is not None
 
     @property
     def closed(self) -> bool:
@@ -1853,7 +1875,9 @@ class FirecrackerInteractiveSession:
             api.request(method, path, json.dumps(payload), {"Content-Type": "application/json"})
             with api.getresponse() as response:
                 if response.status != 204:
-                    raise RuntimeError(f"Firecracker {method} {path}: HTTP {response.status}")
+                    raise FirecrackerAPIError(
+                        f"Firecracker {method} {path}: HTTP {response.status}"
+                    )
 
     def vm_config(self) -> object:
         """Return the configuration the VMM reports, for isolation checks."""
@@ -1868,6 +1892,25 @@ class FirecrackerInteractiveSession:
         return config
 
     def _rpc(self, request: dict[str, object], timeout: float) -> bytes:
+        with self.guest_lock:
+            if self.guest_fenced:
+                raise GuestTransportError("guest fenced")
+            self.guest_sequence += 1
+            return self._exchange(request, timeout, control=False)
+
+    def vsock_exchange(self, request: dict[str, object], timeout: float, *, control: bool) -> bytes:
+        """One fresh connection for a barrier action, never an arbitrary command."""
+        allowed = (
+            ("idle_barrier", "hold_barrier", "set_clock", "barrier_clock", "reseed_crng", "rebind")
+            if control
+            else ("bridge_probe",)
+        )
+        if request.get("action") not in allowed:
+            raise ValueError("invalid hibernation action")
+        with self.guest_lock:
+            return self._exchange(request, timeout, control=control)
+
+    def _exchange(self, request: dict[str, object], timeout: float, *, control: bool) -> bytes:
         data = json.dumps(request).encode() + b"\n"
         if len(data) > 65536:
             raise ValueError("guest request too large")
@@ -1888,7 +1931,7 @@ class FirecrackerInteractiveSession:
                 timer.start()
                 try:
                     with sock.makefile("rb") as f:
-                        sock.sendall(b"CONNECT 5000\n")
+                        sock.sendall(b"CONNECT 5001\n" if control else b"CONNECT 5000\n")
                         handshake = f.readline(64)
                         if timed_out.is_set():
                             raise GuestTimeoutError("guest command timed out")
@@ -1985,6 +2028,8 @@ class FirecrackerInteractiveSession:
         # The longest socket path the host connects to. Check it before anything starts.
         validate_socket_path(self.run_dir / "vsock.sock")
         self._persist_record()
+        cg = self.cgroup_dir
+        seen = cg is not None and os.path.lexists(cg)
         if self._launcher is not None:
             self._proc = self._launcher(self)
         else:
@@ -1998,12 +2043,24 @@ class FirecrackerInteractiveSession:
             )
         end = time.monotonic() + 5
         while not (self.run_dir / "api.sock").is_socket():
-            if self._proc.poll() is not None:
+            status = self._proc.poll()
+            seen = seen or os.path.lexists(self.run_dir / "firecracker.pid")
+            if cg is not None:
+                try:
+                    cg.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    seen = True
+            if status is not None:
                 if self.jailed and self._proc.returncode == 0:
                     pid = self._read_vmm_pid()
                     if pid is not None and not self._is_alive():
                         raise RuntimeError("Firecracker API unavailable")
                 else:
+                    self.pre_cgroup_exit = bool(
+                        cg is not None and status != 0 and not seen and self._vmm_pid is None
+                    )
                     raise RuntimeError("Firecracker API unavailable")
             if time.monotonic() >= end:
                 raise RuntimeError("Firecracker API unavailable")
@@ -2116,16 +2173,36 @@ class FirecrackerInteractiveSession:
         if reseed or self.restored_from_snapshot:
             self.reseed_entropy()
 
+    @property
+    def has_gateway(self) -> bool:
+        return self._bridge is not None
+
     def bridge(self, port: int, destination: int) -> None:
-        uid = self.jailer_uid if self.jailed else None
-        gid = self.jailer_gid if self.jailed else None
-        self._bridge = _GatewayBridge(
-            self.run_dir / f"vsock.sock_{port}", destination, uid=uid, gid=gid
-        )
+        with self.guest_lock:
+            if self.guest_fenced or self.closed:
+                raise GuestTransportError("guest fenced")
+            uid = self.jailer_uid if self.jailed else None
+            gid = self.jailer_gid if self.jailed else None
+            self._bridge = _GatewayBridge(
+                self.run_dir / f"vsock.sock_{port}", destination, uid=uid, gid=gid
+            )
+
+    def _try_shutdown(self) -> bool:
+        if not self.guest_lock.acquire(blocking=False):
+            return False
+        try:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                self._exchange({"action": "shutdown"}, 0.5, control=False)
+            return True
+        finally:
+            self.guest_lock.release()
 
     def close(self) -> None:
         if self._closed:
+            if not self.teardown_clean and self.cleanup_ready():
+                self.finish_cleanup()
             return
+        self.guest_fenced = True
         self._closed = True
         clean = True
         try:
@@ -2135,9 +2212,11 @@ class FirecrackerInteractiveSession:
         finally:
             try:
                 if self.cgroup_dir is not None:
-                    if self.cgroup_dir.exists() and not _is_cgroup_empty(self.cgroup_dir):
-                        with contextlib.suppress(OSError, ValueError, RuntimeError):
-                            self._rpc({"action": "shutdown"}, 0.5)
+                    if (
+                        self.cgroup_dir.exists()
+                        and not _is_cgroup_empty(self.cgroup_dir)
+                        and self._try_shutdown()
+                    ):
                         deadline = time.monotonic() + 0.5
                         while not _is_cgroup_empty(self.cgroup_dir) and time.monotonic() < deadline:
                             time.sleep(0.02)
@@ -2155,9 +2234,7 @@ class FirecrackerInteractiveSession:
                             with contextlib.suppress(OSError, subprocess.SubprocessError):
                                 self._proc.poll()
                 else:
-                    if self._is_alive():
-                        with contextlib.suppress(OSError, ValueError, RuntimeError):
-                            self._rpc({"action": "shutdown"}, 0.5)
+                    if self._is_alive() and self._try_shutdown():
                         deadline = time.monotonic() + 0.5
                         while self._is_alive() and time.monotonic() < deadline:
                             time.sleep(0.02)
@@ -2181,24 +2258,69 @@ class FirecrackerInteractiveSession:
                 raise
             finally:
                 try:
-                    if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
-                        clean = False
+                    if self.cgroup_dir is not None:
+                        cg = self.cgroup_dir
+                        if (
+                            self.cgroup_reclaimed
+                            or self.pre_cgroup_exit
+                            or (self._proc is None and not cg.exists())
+                        ):
+                            clean = clean and not cg.exists()
+                        elif (
+                            # After an unclean stop, keep cg as evidence for the UID sweep.
+                            clean
+                            and _read_cgroup_populated(cg) is False
+                            and _remove_empty_cgroup(cg, strict=True)
+                            and not cg.exists()
+                        ):
+                            self.cgroup_reclaimed = True
+                        else:
+                            clean = False
                 except OSError:
                     clean = False
                 self._thin = advance(self._thin, "close" if clean else "abandon")
                 disk = retirement(self._thin)
                 if self._thin_pool is not None and disk is not None:
                     self._thin_pool.enqueue_retirement(disk)
-                self.teardown_clean = clean
                 if clean:
-                    with contextlib.suppress(OSError):
-                        self._unlink_staged()
-                    shutil.rmtree(self.jail_dir, ignore_errors=True)
-                    if self._record_path is not None:
-                        with contextlib.suppress(OSError):
-                            self._record_path.unlink()
-                if self._on_close is not None:
-                    self._on_close(clean)
+                    self._shutdown_clean = True
+                    self.finish_cleanup()
+                elif self._on_close is not None:
+                    release, self._on_close = self._on_close, None
+                    release(False)
+
+    def cleanup_ready(self) -> bool:
+        if self.cgroup_dir is None:
+            return self._shutdown_clean
+        return not self.cgroup_dir.exists() and (
+            self._shutdown_clean or self.cgroup_reclaimed or self.pre_cgroup_exit
+        )
+
+    def finish_cleanup(self) -> None:
+        """Release leases once safe, independently of retryable filesystem work."""
+        with self._cleanup_lock:
+            if self.teardown_clean:
+                return
+            if not self.cleanup_ready():
+                raise RuntimeError("unreclaimed jail")
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    self._unlink_staged()
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(self.jail_dir)
+                if self._record_path is not None:
+                    self._record_path.unlink(missing_ok=True)
+            except OSError:
+                # The pool retains failed work even when create() cannot return a VM.
+                pass
+            else:
+                self.teardown_clean = True
+            release, self._on_close = self._on_close, None
+            recover, self.recover_uid = self.recover_uid, None
+            if release is not None:
+                release(True)
+            elif recover is not None:
+                recover()
 
     def _unlink_staged(self) -> None:
         directory = os.open(self.run_dir, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
@@ -2299,6 +2421,9 @@ class FirecrackerSnapshotPool:
         self.owner_id = uuid.uuid4().hex
         self.lock = threading.Lock()
         self._used_uids: set[int] = set()
+        self._quarantined_vms: dict[int, FirecrackerInteractiveSession] = {}
+        self._cleanup_pending: set[FirecrackerInteractiveSession] = set()
+        self._pending_cleanup_pins: dict[FirecrackerInteractiveSession, int] = {}
         self._quarantined_uids: dict[int, Path | None] = {}
         self._dirty_pins: dict[int, frozenset[int]] = {}
         self._swept_pins: set[int] = set()
@@ -2525,16 +2650,47 @@ class FirecrackerSnapshotPool:
         self.artifact_cache.close()
         self.release_namespace_lock()
 
+    def _sweep_pins_locked(self, released: frozenset[int]) -> None:
+        """Publish released pins that no other dirty or pending VM still holds."""
+        self._swept_pins.update(
+            released.difference(self._pending_cleanup_pins.values(), *self._dirty_pins.values())
+        )
+
     def reclaim_quarantined_uids(self) -> int:
         """Release quarantined UIDs whose dedicated cgroup subtrees are confirmed empty and removed."""
         reclaimed = 0
         with self.lock:
             for uid, cg in list(self._quarantined_uids.items()):
-                if cg is not None and _remove_empty_cgroup(cg):
+                if (
+                    cg is not None
+                    and cg == self.cgroup_root / self.parent_cgroup / cg.name
+                    and cg.is_dir()
+                    and _is_cgroup_empty(cg)
+                    and reclaim_vm(
+                        self.cgroup_root,
+                        self.parent_cgroup,
+                        cg.name,
+                        timeout=0.0,  # Never drain under the pool lock; the next sweep retries.
+                        require_observed_empty=True,
+                    )
+                ):
+                    vm = self._quarantined_vms.pop(uid, None)
+                    if vm is not None:
+                        vm.cgroup_reclaimed = True
+                        self._cleanup_pending.add(vm)
                     del self._quarantined_uids[uid]
-                    released = self._dirty_pins.pop(uid, frozenset())
-                    self._swept_pins.update(released.difference(*self._dirty_pins.values()))
+                    self._sweep_pins_locked(self._dirty_pins.pop(uid, frozenset()))
                     reclaimed += 1
+            pending = list(self._cleanup_pending)
+        # Cleanup can call back into the pool. Never hold the pool lock here.
+        for vm in pending:
+            vm.finish_cleanup()
+            if vm.teardown_clean:
+                with self.lock:
+                    self._cleanup_pending.discard(vm)
+                    pin = self._pending_cleanup_pins.pop(vm, None)
+                    if pin is not None:
+                        self._sweep_pins_locked(frozenset({pin}))
         return reclaimed
 
     @property
@@ -2542,7 +2698,7 @@ class FirecrackerSnapshotPool:
         with self.lock:
             return frozenset(self._quarantined_uids)
 
-    def _alloc_uid_gid(self) -> tuple[int, int]:
+    def _alloc_uid_gid(self, *, exclude: int | None = None) -> tuple[int, int]:
         self.acquire_namespace_lock()
         euid = os.geteuid()
         with self.lock:
@@ -2553,6 +2709,7 @@ class FirecrackerSnapshotPool:
                     uid > 0
                     and gid > 0
                     and uid != euid
+                    and uid != exclude
                     and uid not in self._used_uids
                     and uid not in self._quarantined_uids
                 ):
@@ -2596,8 +2753,16 @@ class FirecrackerSnapshotPool:
         clean: bool = True,
         cgroup_dir: Path | None = None,
         pinned_cpu: int | None = None,
+        vm: FirecrackerInteractiveSession | None = None,
     ) -> None:
         with self.lock:
+            if vm is not None:
+                if not clean:
+                    self._quarantined_vms[uid] = vm
+                elif vm.closed and vm.cleanup_ready() and not vm.teardown_clean:
+                    self._cleanup_pending.add(vm)
+                    if pinned_cpu is not None:
+                        self._pending_cleanup_pins[vm] = pinned_cpu
             self._used_uids.discard(uid)
             if clean:
                 self._quarantined_uids.pop(uid, None)
@@ -2651,6 +2816,87 @@ class FirecrackerSnapshotPool:
 
     def _unpin_artifacts(self, digest: str) -> None:
         self.artifact_cache.unpin(digest)
+
+    def _recover_quarantine(self, uid: int, cg: Path | None) -> None:
+        with self.lock:
+            if cg is not None and self._quarantined_uids.get(uid) == cg:
+                vm = self._quarantined_vms.pop(uid, None)
+                self._quarantined_uids.pop(uid, None)
+                pins = self._dirty_pins.pop(uid, frozenset())
+                if vm is not None and not vm.teardown_clean:
+                    # The UID is safe, but the pool still owes the jail a cleanup retry.
+                    self._cleanup_pending.add(vm)
+                    if vm.pinned_cpu is not None and vm.pinned_cpu in pins:
+                        self._pending_cleanup_pins[vm] = vm.pinned_cpu
+                self._sweep_pins_locked(pins)  # Withholds pins that are now pending.
+
+    def allocate_private_restore(
+        self, template: FirecrackerInteractiveSession
+    ) -> FirecrackerInteractiveSession:
+        """Reserve the ordinary pool leases without launching or booting a VM."""
+        if (
+            template.thin_work
+            or template.pinned_cpu is not None
+            or template.stage_mib
+            or not template.jailed
+        ):
+            raise RuntimeError("unsupported restore template")
+        self.acquire_namespace_lock()
+        (self.ramdisk / "run").mkdir(mode=0o755, parents=True, exist_ok=True)
+        _ensure_private_dir(self.records, label="records directory")
+        art = self._pin_artifacts()
+        vm_id = f"vm-{uuid.uuid4().hex[:16]}"
+        try:
+            if art.digest != template.artifact_digest or "jailer" not in art.files:
+                raise RuntimeError("private restore generation unavailable")
+            uid, gid = self._alloc_uid_gid(exclude=template.jailer_uid)
+        except BaseException:
+            self._unpin_artifacts(art.digest)
+            raise
+        self._claim_vm(vm_id)
+        cg = self.cgroup_root / self.parent_cgroup / vm_id
+
+        vm: FirecrackerInteractiveSession | None = None
+
+        def release(clean: bool) -> None:
+            self._release_uid(uid, clean=clean, cgroup_dir=cg, vm=vm)
+            self._unclaim_vm(vm_id)
+            self._unpin_artifacts(art.digest)
+
+        try:
+            vm = FirecrackerInteractiveSession(
+                vm_id,
+                self.ramdisk / "run",
+                art.files["firecracker"],
+                art.files["kernel"],
+                art.files["rootfs"],
+                template.vcpus,
+                template.mem_mib,
+                template.base_sha,
+                work_mib=template.work_mib,
+                jailer=art.files["jailer"],
+                jailer_uid=uid,
+                jailer_gid=gid,
+                parent_cgroup=self.parent_cgroup,
+                cgroup_root=self.cgroup_root,
+                on_close=release,
+                record_path=self.records / f"{vm_id}.json",
+                owner_id=self.owner_id,
+                namespace_root=self.ramdisk,
+                artifact_digest=art.digest,
+                snapshot_memory=True,
+                exec_grace_seconds=self._exec_grace_seconds,
+            )
+            if os.path.lexists(cg) or os.path.lexists(vm.jail_dir):
+                raise RuntimeError("restore namespace already occupied")
+            vm.recover_uid = lambda: self._recover_quarantine(uid, cg)
+            vm.verified_files = self.artifact_cache.verified
+            return vm
+        except BaseException:
+            # An unreturned VM never owned the colliding paths, so never clean them up.
+            vm = None
+            release(True)
+            raise
 
     def _current_generation_id_locked(self, key: str) -> str | None:
         key_dir = self.snapshots / key
@@ -3303,7 +3549,11 @@ class FirecrackerSnapshotPool:
                         released = True
                         cg = holder[0].cgroup_dir if holder else None
                         self._release_uid(
-                            allocated, clean=clean, cgroup_dir=cg, pinned_cpu=pinned_cpu
+                            allocated,
+                            clean=clean,
+                            cgroup_dir=cg,
+                            pinned_cpu=pinned_cpu,
+                            vm=holder[0] if holder else None,
                         )
                         self._unclaim_vm(owned)
 
@@ -3327,6 +3577,11 @@ class FirecrackerSnapshotPool:
                     if pinned_cpu is not None:
                         with self.lock:
                             self._swept_pins.discard(pinned_cpu)
+                            # The new owner supersedes sweep evidence from earlier VMs.
+                            for old in [
+                                v for v, p in self._pending_cleanup_pins.items() if p == pinned_cpu
+                            ]:
+                                del self._pending_cleanup_pins[old]
                     vm = FirecrackerInteractiveSession(
                         vm_id,
                         runs,
@@ -3353,6 +3608,9 @@ class FirecrackerSnapshotPool:
                         snapshot_memory=attempt in ("cache", "restore"),
                     )
                     vm.pinned_cpu = pinned_cpu
+                    vm.recover_uid = lambda uid=vm.jailer_uid, cg=vm.cgroup_dir: (
+                        self._recover_quarantine(uid, cg)
+                    )
                     vm.verified_files = self.artifact_cache.verified
                     vm_ref.append(vm)
                     art_transferred = True
