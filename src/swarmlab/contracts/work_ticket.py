@@ -85,6 +85,7 @@ FROZEN_PATHS: tuple[str, ...] = (
     "shadow-stack.toml",
     "src/swarmlab/adapters/_flashprove_verifier.py",
     "src/swarmlab/cli.py",
+    "src/swarmlab/cluster/_ticket_bounded.py",
     "src/swarmlab/cluster/live_gate.py",
     "src/swarmlab/cluster/ticket_agent.py",
     "src/swarmlab/cluster/ticket_batch.py",
@@ -114,6 +115,7 @@ FROZEN_PATHS: tuple[str, ...] = (
     "src/swarmlab/sandbox/ticket_checker.py",
     "src/swarmlab/sandbox/ticket_verifier.py",
     "src/swarmlab/sandbox/witness.py",
+    "src/swarmlab/telemetry/_support_bounded.py",
     "src/swarmlab/telemetry/scrubber.py",
     "uv.lock",
 )

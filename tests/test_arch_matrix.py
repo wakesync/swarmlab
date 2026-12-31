@@ -401,6 +401,23 @@ def test_sim_purity(tmp_path: Path, statement: str) -> None:
     assert check_layer_imports(tmp_path)
 
 
+def test_every_layer_with_bounded_helpers_uses_common() -> None:
+    users = {layer for layer, allowed in MATRIX.items() if "swarmlab.common" in allowed}
+    assert users == {
+        "adapters",
+        "cluster",
+        "contracts",
+        "dashboard",
+        "harness",
+        "mcp",
+        "rlvr",
+        "rsi",
+        "sandbox",
+        "science",
+        "telemetry",
+    }
+
+
 def test_common_stdlib_only(tmp_path: Path) -> None:
     _write(
         tmp_path,

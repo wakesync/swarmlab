@@ -1,33 +1,16 @@
 """Bounded POSIX I/O for sandbox support modules."""
 
 import contextlib
-import json
-import math
 import os
-import secrets
 import selectors
 import signal
-import stat
 import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-
-def _number(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite number")
-    return value
-
-
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
-
+from swarmlab.common import bounded_io as io
 
 MAX_JSON_BYTES = 16 << 20
 MAX_JSON_DEPTH = 64
@@ -44,57 +27,31 @@ READ = os.O_RDONLY | SAFE_FLAGS
 def loads(text: str | bytes) -> Any:
     if len(text) > MAX_JSON_BYTES:
         raise ValueError("oversized JSON")
-    if isinstance(text, bytes):
-        text = text.decode()
-    if len(text.encode()) > MAX_JSON_BYTES:
-        raise ValueError("oversized JSON")
-    depth = 0
-    quoted = escape = False
-    for char in text:
-        if escape:
-            escape = False
-        elif quoted and char == "\\":
-            escape = True
-        elif char == '"':
-            quoted = not quoted
-        elif not quoted:
-            depth += int(char in "[{") - int(char in "]}")
-            if depth > MAX_JSON_DEPTH:
-                raise ValueError("JSON depth exceeded")
-    return json.loads(text, parse_float=_number, parse_constant=_number, object_pairs_hook=_unique)
+    # Encoding here keeps UnicodeEncodeError for lone surrogates.
+    raw = text.encode() if isinstance(text, str) else text
+    return io.loads_strict_json(
+        raw, max_bytes=MAX_JSON_BYTES, max_depth=MAX_JSON_DEPTH, pre_scan_depth=True
+    )
 
 
 def directory(path: Path, *, root: Path | None = None, search_only: bool = False) -> int:
+    """Open a directory without following symlinks below ``root``. The caller owns the result."""
     if len(path.parts) > MAX_DEPTH or ".." in path.parts:
         raise ValueError("unsafe directory")
     base = root if root is not None else Path(path.anchor or ".")
-    parts = path.relative_to(base).parts
+    relative = path.relative_to(base)
     # Resolve trusted ancestors only. Even the base leaf must not be a link.
     anchor = Path(os.path.realpath(base.parent)) / base.name
-    search = DIR | getattr(os, "O_PATH", os.O_RDONLY)
-    leaf = search if search_only else DIR
-    fd = os.open(anchor, search if parts else leaf)
-    try:
-        for i, part in enumerate(parts):
-            child = os.open(part, leaf if i + 1 == len(parts) else search, dir_fd=fd)
-            prev, fd = fd, child
-            os.close(prev)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    with io.open_directory_walk(
+        anchor, relative, readable=not search_only, max_depth=MAX_DEPTH
+    ) as fd:
+        return os.dup(fd)
 
 
 def entries(path: Path, *, root: Path | None = None) -> list[Path]:
     fd = directory(path, root=root)
     try:
-        result: list[Path] = []
-        with os.scandir(fd) as scan:
-            for entry in scan:
-                if len(result) >= MAX_ENTRIES:
-                    raise ValueError("entry limit exceeded")
-                result.append(path / entry.name)
-        return result
+        return [path / entry.name for entry in io.scan_dir_fd(fd, max_entries=MAX_ENTRIES)]
     finally:
         os.close(fd)
 
@@ -110,14 +67,7 @@ def open_file(path: Path, flags: int = os.O_RDONLY, *, root: Path | None = None)
 
 
 def read_fd(fd: int, limit: int) -> bytes:
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-        raise ValueError("unsafe or oversized input")
-    with os.fdopen(fd, "rb", closefd=False) as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("oversized input")
-    return data
+    return io.read_regular_fd(fd, max_bytes=limit, max_bytes_ceiling=None)
 
 
 def read(path: Path, limit: int = MAX_JSON_BYTES, *, root: Path | None = None) -> bytes:
@@ -135,32 +85,20 @@ def publish(
         raise ValueError("unsafe path")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("oversized file")
-    tmp = ".pending-" + secrets.token_hex(16)
+    # A durable write needs a readable parent, so an unsyncable one fails before staging.
     parent = directory(path.parent, root=root, search_only=not durable)
     try:
-        fd = os.open(
-            tmp,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=parent,
+        # SnapshotStore removes stale files with this prefix.
+        io.atomic_write_at_fd(
+            parent,
+            path.name,
+            data,
+            mode=mode,
+            mode_policy="force",
+            exclusive=True,
+            durable=durable,
+            temp_prefix=".pending-",
         )
-        try:
-            try:
-                with os.fdopen(fd, "wb", closefd=False) as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fchmod(fd, mode)
-                    if durable:
-                        os.fsync(fd)
-            finally:
-                os.close(fd)
-            # Preserve exclusive creation, including against racing symlinks.
-            os.link(tmp, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-        finally:
-            os.unlink(tmp, dir_fd=parent)
-        if durable:
-            with suppress(OSError):
-                os.fsync(parent)
     finally:
         os.close(parent)
 

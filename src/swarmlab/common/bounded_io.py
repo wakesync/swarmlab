@@ -71,6 +71,10 @@ class JSONNestingError(BoundedIOError):
     """JSON input exceeded recursion or container nesting depth."""
 
 
+class JSONNodeLimitError(BoundedIOError):
+    """JSON input exceeded its explicit element budget."""
+
+
 # ---------------------------------------------------------------------------
 # Scalar & text validators
 # ---------------------------------------------------------------------------
@@ -831,6 +835,11 @@ def atomic_write_at_fd(
     - ``exclusive=True``: stages to a unique temp file, then publishes via
       ``os.link(..., follow_symlinks=False)`` and unlinks the staging name so readers never see
       partial bytes and late winners lose cleanly with ``FileExistsError``.
+    - ``best_effort_dir_sync=True`` suppresses every ``OSError`` (even ``EIO``) from the directory
+      sync, because the file is already committed and an error would read as a failed write. This
+      is broader than ``sync_directory_fd(best_effort=True)``, which ignores only the errnos of
+      filesystems without directory fsync and never ``EIO``. With ``False``, an unsyncable
+      directory is refused before staging and a later sync error is raised after the commit.
     """
     validate_leaf_name(name)
     if max_bytes is not None:
@@ -921,8 +930,9 @@ def atomic_write_at_fd(
             renamed = True
     finally:
         # Linking publishes a second name; only replacement consumes the staging name.
+        # So this runs after a commit or while unwinding, and must not mask either outcome.
         if not renamed:
-            with suppress(FileNotFoundError):
+            with suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
 
     if durable:
@@ -1018,9 +1028,14 @@ def write_new_at_fd(
     fd = os.open(name, CREATE_FILE_FLAGS, open_mode, dir_fd=dir_fd)
     try:
         try:
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                stream.write(data)
-                stream.flush()
+            # Unbuffered os.write calls, so that a write without progress is an error.
+            with os.fdopen(fd, "wb", buffering=0, closefd=False) as stream:
+                view = memoryview(data)
+                while view:
+                    written = os.write(stream.fileno(), view)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "write made no progress")
+                    view = view[written:]
             if mode_policy == "force":
                 os.fchmod(fd, mode)
             if durable:
@@ -1090,7 +1105,7 @@ def scan_json_shape(
         if level > max_depth:
             raise JSONNestingError("JSON nesting too deep")
         if max_nodes is not None and count > max_nodes:
-            raise BoundedIOError("JSON element limit exceeded")
+            raise JSONNodeLimitError("JSON element limit exceeded")
 
 
 def check_json_tree(
@@ -1161,7 +1176,7 @@ def check_json_tree(
         if depth > max_depth:
             raise JSONNestingError("JSON tree depth limit exceeded")
         if max_nodes is not None and nodes > max_nodes:
-            raise BoundedIOError("JSON tree node limit exceeded")
+            raise JSONNodeLimitError("JSON tree node limit exceeded")
 
         if unwrap_node is not None:
             unwrapped, next_value = unwrap_node(current)
@@ -1186,7 +1201,7 @@ def check_json_tree(
                 raise BoundedIOError("JSON object exceeds key limit")
             children = len(mapping) * (2 if count_mapping_keys else 1)
             if max_nodes is not None and nodes + len(stack) + children > max_nodes:
-                raise BoundedIOError("JSON tree node limit exceeded")
+                raise JSONNodeLimitError("JSON tree node limit exceeded")
             for key, item in mapping.items():
                 if count_mapping_keys:
                     stack.append((item, next_depth))
@@ -1201,7 +1216,7 @@ def check_json_tree(
             if not zero_based and next_depth > max_depth:
                 raise JSONNestingError("JSON nesting too deep")
             if max_nodes is not None and nodes + len(stack) + len(items) > max_nodes:
-                raise BoundedIOError("JSON tree node limit exceeded")
+                raise JSONNodeLimitError("JSON tree node limit exceeded")
             stack.extend((item, next_depth) for item in items)
 
 

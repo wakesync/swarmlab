@@ -6,6 +6,7 @@ refuse symlinked parents check them separately.
 
 from __future__ import annotations
 
+import errno
 import os
 from collections.abc import Generator, Sized
 from contextlib import contextmanager
@@ -64,6 +65,9 @@ def write_new(path: Path, data: bytes, *, durable: bool) -> None:
 
     A failed write removes the file it created.
     """
-    parent = path.parent.resolve(strict=True)
+    try:
+        parent = path.parent.resolve(strict=True)
+    except RuntimeError as exc:  # Python 3.12 reports a symlink loop this way.
+        raise OSError(errno.ELOOP, "symlink loop in parent directory", str(path.parent)) from exc
     with io.open_directory_nofollow(parent, readable=False) as fd:
         io.write_new_at_fd(fd, path.name, data, durable=durable)
