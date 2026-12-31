@@ -576,7 +576,7 @@ def test_boot_reservation_counts_once_at_every_watermark(
         with d.lock:
             direct = d._projected_mount_used_pct_locked()
         assert direct is not None and sampled == direct
-        assert health(rig)["pressure"]["ramdisk_projected_used_pct"] == pytest.approx(direct)
+        assert abs(health(rig)["pressure"]["ramdisk_projected_used_pct"] - direct) < 1e-9
         return direct
 
     boot = d._reserve_resources(0, 400, include_snapshot_cache=False)
