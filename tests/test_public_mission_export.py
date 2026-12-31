@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1022,3 +1023,70 @@ def test_canary_secrets_blocked_in_vocabulary_and_exhibit_without_echo(
     with pytest.raises(StaticExportLeakError) as exhibit_exc:
         build_public_exhibit(dirty_exhibit)
     assert canary not in str(exhibit_exc.value)
+
+
+def test_public_exhibit_tamper_is_refused_with_a_resealed_manifest(tmp_path: Path) -> None:
+    """A changed byte is refused in every file, also when the outer manifest was updated."""
+    dvr_src = tmp_path / "dvr-src"
+    run_id, manifest_sha, vocab = _flush_dvr(dvr_src)
+    exhibit = _sample_exhibit(dvr_manifest_sha256=manifest_sha, signature_check=UNVERIFIED)
+    out = tmp_path / "exhibit-resealed"
+    bundle = export_public_exhibit(
+        exhibit, out, dvr=DvrSource(flusher, dvr_src, run_id), vocabulary=vocab
+    )
+    clean_manifest = bundle.files[MANIFEST_FILE]
+    rels = [rel for rel in bundle.files if rel != MANIFEST_FILE]
+    assert len(rels) == 7  # exhibit, vocabulary, DVR manifest, two chunks, two keyframes
+    for rel in rels:
+        _flip_byte(out / rel)
+        data = (out / rel).read_bytes()
+        manifest = json.loads(clean_manifest)
+        manifest["files"][rel] = {"bytes": len(data), "sha256": _sha256_bytes(data)}
+        (out / MANIFEST_FILE).write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+        with pytest.raises(StaticExportError):
+            load_public_exhibit(out, flusher)
+        (out / rel).write_bytes(bundle.files[rel])
+    (out / MANIFEST_FILE).write_bytes(clean_manifest)
+    assert load_public_exhibit(out, flusher) == bundle
+
+
+@pytest.mark.parametrize(("label", "canary"), CANARIES)
+@pytest.mark.parametrize("field", ["source_pin", "shows", "does_not_show", "stages"])
+def test_canary_in_any_exhibit_text_field_is_refused_before_writing(
+    tmp_path: Path, field: str, label: str, canary: str
+) -> None:
+    text = f"{label}: {canary}"
+    value: object = (text,)
+    if field == "source_pin":
+        value = text
+    elif field == "stages":
+        value = (ExhibitStage(kind="rerun", title=text),)
+    dirty = _sample_exhibit(
+        dvr_manifest_sha256=None, signature_check=UNVERIFIED, with_seq=False
+    ).model_copy(update={field: value})
+    out = tmp_path / "exhibit-canary"
+    with pytest.raises(StaticExportLeakError) as exc_info:
+        export_public_exhibit(dirty, out)
+    assert not out.exists()
+    assert canary not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_refused_loss_curve_never_prints_inbox_text(tmp_path: Path) -> None:
+    src = _export_loss_curve(tmp_path)
+    path = src / "dashboard.json"
+    payload = json.loads(path.read_bytes())
+    payload["dashboard"]["inbox"]["items"][0]["command"] = ["launch_rlvr.py"]
+    path.write_text(json.dumps(payload))
+    with pytest.raises(StaticExportError) as exc_info:
+        export_public_loss_curve(loss_curve_inbox, src, tmp_path / "public")
+    shown = "".join(traceback.format_exception(exc_info.value))
+    for private in ("launch_rlvr.py", "robot-swarm-4", "dec-v1e06-spend"):
+        assert private not in shown
+
+
+def test_public_export_files_have_no_em_dash() -> None:
+    package = Path(__file__).resolve().parents[1] / "src" / "swarmlab"
+    names = ("__init__", "loss_curve", "public_bundle", "public_exhibit", "static_export")
+    files = [package / "dashboard" / f"{name}.py" for name in names]
+    for path in (*files, package / "contracts" / "mission_control.py", Path(__file__)):
+        assert chr(0x2014) not in path.read_text(encoding="utf-8"), path.name
