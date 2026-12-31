@@ -15,6 +15,7 @@ MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
 internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
 LOWER_THAN_RLVR = (
+    "common",
     "sim",
     "core",
     "contracts",
@@ -398,3 +399,31 @@ def test_dispatch_reader_rebinding(binding: str) -> None:
 def test_sim_purity(tmp_path: Path, statement: str) -> None:
     _write(tmp_path, "src/swarmlab/sim/x.py", statement)
     assert check_layer_imports(tmp_path)
+
+
+def test_every_layer_with_bounded_helpers_uses_common() -> None:
+    users = {layer for layer, allowed in MATRIX.items() if "swarmlab.common" in allowed}
+    assert users == {
+        "adapters",
+        "cluster",
+        "contracts",
+        "dashboard",
+        "harness",
+        "mcp",
+        "rlvr",
+        "rsi",
+        "sandbox",
+        "science",
+        "telemetry",
+    }
+
+
+def test_common_stdlib_only(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/common/example.py",
+        'import pathlib\nimport external_lib\n__import__("x")\n',
+    )
+    violations = check_layer_imports(tmp_path)
+    assert any("cannot import external_lib" in v for v in violations)
+    assert any("cannot call __import__" in v for v in violations)

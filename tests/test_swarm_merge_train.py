@@ -1,13 +1,19 @@
 """Real Git integration tests for the local merge queue."""
 
 import errno
+import gc
 import importlib
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
+import warnings
+import weakref
+from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -490,6 +496,385 @@ def test_failed_module_restore(
         train.load_metal()
     assert (name in sys.modules) == present
     assert sys.modules.get(name) is None
+
+
+class FakeGit:
+    """Stands in for Popen: canned stdout and exit status over pipes, without a child."""
+
+    pid = -1
+    returncode: int | None = None
+
+    def __init__(self, output: bytes, code: int) -> None:
+        self.output = output
+        self.code = code
+        self.commands: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], **_: Any) -> "FakeGit":
+        self.commands.append(cmd)
+        self.returncode = None
+        pipes: list[Any] = []
+        for data in (self.output, b""):
+            reader, writer = os.pipe()
+            os.write(writer, data)
+            os.close(writer)
+            pipes.append(os.fdopen(reader, "rb"))
+        self.stdout, self.stderr = pipes
+        return self
+
+    def __enter__(self) -> "FakeGit":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stdout.close()
+        self.stderr.close()
+
+    def waitpid(self, pid: int, options: int) -> tuple[int, int]:
+        assert (pid, options) == (self.pid, os.WNOHANG)
+        return pid, self.code << 8
+
+
+def fake_git(
+    monkeypatch: pytest.MonkeyPatch, disposition: object, output: bytes, code: int
+) -> FakeGit:
+    fake = FakeGit(output, code)
+
+    def getsignal(signum: int) -> object:
+        assert signum == signal.SIGCHLD
+        return disposition
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("changed a signal disposition or sent a signal")
+
+    monkeypatch.setattr(train.subprocess, "Popen", fake)
+    monkeypatch.setattr(train.signal, "getsignal", getsignal)
+    monkeypatch.setattr(train.signal, "signal", forbidden)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    monkeypatch.setattr(train.os, "waitpid", fake.waitpid)
+    return fake
+
+
+def simulation(tmp_path: Path) -> Any:
+    sim = object.__new__(train.Simulation)
+    sim.tmp = tmp_path
+    sim.objects = str(tmp_path / "objects")
+    return sim
+
+
+@pytest.mark.parametrize(
+    "disposition",
+    [signal.SIG_IGN, None, signal.default_int_handler],
+    ids=["ignored", "unknown", "custom"],
+)
+def test_nondefault_sigchld_refuses_before_launch(
+    disposition: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = fake_git(monkeypatch, disposition, b"a" * 40 + b"\n", 0)
+    with pytest.raises(ValueError, match="SIGCHLD must be SIG_DFL"):
+        simulation(tmp_path).merge("a", "b")
+    args = ["plan", "--repo", str(tmp_path), "--base", "start", "--candidate", "a=a"]
+    assert train.main(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: SIGCHLD must be SIG_DFL" in captured.err
+    assert fake.commands == []
+
+
+def test_real_sigchld_reaper_is_preserved() -> None:
+    # Install a real reaper only in a separate interpreter, never in pytest.
+    code = """
+import os
+import signal
+from pathlib import Path
+from scripts import swarm_merge_train as train
+
+def reap(*_):
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+signal.signal(signal.SIGCHLD, reap)
+try:
+    train.git(Path.cwd(), "--version")
+except ValueError as exc:
+    assert "SIGCHLD must be SIG_DFL" in str(exc)
+else:
+    raise AssertionError("Git ran with a custom child reaper")
+assert signal.getsignal(signal.SIGCHLD) is reap
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        timeout=10,
+    )
+
+
+def test_default_sigchld_reports_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = fake_git(monkeypatch, signal.SIG_DFL, b"a" * 40 + b"\n", 1)
+    assert simulation(tmp_path).merge("a", "b") is None
+    assert len(fake.commands) == 1
+    assert "merge-tree" in fake.commands[0]
+    with pytest.raises(ValueError, match="git merge-tree exited 1"):
+        train.git(tmp_path, "merge-tree")
+
+
+def lose_status(proc: subprocess.Popen[bytes]) -> None:
+    """Discard the exit status, with SIGCHLD back at its old disposition on return."""
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        # Raises if the kernel reaped the child, returns if it had already exited.
+        with suppress(ChildProcessError):
+            os.waitpid(proc.pid, 0)
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@pytest.mark.parametrize("lose", [False, True], ids=["control", "lost"])
+def test_transient_sigchld_ignore_never_hides_conflict(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], lose: bool
+) -> None:
+    popen: Any = subprocess.Popen
+    merges: list[subprocess.Popen[bytes]] = []
+
+    def spawn(cmd: list[str], **kwargs: Any) -> Any:
+        proc = popen(cmd, **kwargs)
+        if "merge-tree" in cmd:
+            merges.append(proc)
+            # Lose only the a/c conflict. The base merges before it are clean.
+            if lose and len(merges) == 3:
+                lose_status(proc)
+        return proc
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    if lose:
+        run(repo, "ac", code=1)
+        assert "error: git merge-tree exit status was lost" in capsys.readouterr().err
+        assert len(merges) == 3
+        assert merges[2].returncode == train.LOST_STATUS
+    else:
+        report = run(repo, "ac")
+        assert report["pairwise"][0]["conflict"]
+        assert report["batches"] == [["a"], ["c"]]
+        assert merges[2].returncode == 1
+    assert signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL
+    assert all(p.stdout and p.stdout.closed and p.stderr and p.stderr.closed for p in merges)
+
+
+@pytest.mark.parametrize("lose", [False, True], ids=["control", "lost"])
+@pytest.mark.parametrize("code", [0, 1])
+def test_status_lost_between_polls(monkeypatch: pytest.MonkeyPatch, code: int, lose: bool) -> None:
+    sleep = train.time.sleep
+    polls: list[float] = []
+    script = f"import sys; sys.stdin.read(); sys.exit({code})"
+    with subprocess.Popen([sys.executable, "-B", "-c", script], stdin=subprocess.PIPE) as proc:
+
+        def pause(delay: float) -> None:
+            # The first poll saw a live child. Only now let it exit.
+            if not polls:
+                assert proc.stdin
+                proc.stdin.close()
+                if lose:
+                    lose_status(proc)
+            polls.append(delay)
+            sleep(delay)
+
+        monkeypatch.setattr(train.time, "sleep", pause)
+        assert train.wait_status(proc, 10) == (None if lose else code)
+    assert polls
+    assert proc.returncode == (train.LOST_STATUS if lose else code)
+
+
+def test_lost_status_is_never_waited_for_or_signaled_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen: Any = subprocess.Popen
+    waitpid = os.waitpid
+    spawned: list[weakref.ref[subprocess.Popen[bytes]]] = []
+    waits: list[tuple[int, int]] = []
+    pids: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        waits.append((pid, options))
+        return waitpid(pid, options)
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a PID whose status was lost")
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        proc = popen([sys.executable, "-B", "-c", ""], **kwargs)
+        lose_status(proc)
+        spawned.append(weakref.ref(proc))
+        pids.append(proc.pid)
+        monkeypatch.setattr(train.os, "waitpid", record)
+        return proc
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="git status exit status was lost"):
+            train.git(tmp_path, "status")
+        gc.collect()
+        assert [ref() for ref in spawned] == [None]
+    # Popen.__del__ warns before it polls, so no warning also means no wait there.
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
+    assert waits == [(pids[0], os.WNOHANG)]
+
+
+@pytest.mark.parametrize("code", [0, 1, -signal.SIGKILL, None])
+def test_wait_status_keeps_a_known_result(
+    monkeypatch: pytest.MonkeyPatch, code: int | None
+) -> None:
+    def forbidden(*_: object) -> None:
+        pytest.fail("waited again for a finished child")
+
+    monkeypatch.setattr(train.os, "waitpid", forbidden)
+    proc = SimpleNamespace(pid=-1, returncode=train.LOST_STATUS if code is None else code)
+    assert train.wait_status(proc, 0) == code
+    assert train.wait_status(proc, 0) == code
+
+
+def test_signaled_child_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+    popen: Any = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(ValueError, match="git status exited -9"):
+        train.git(tmp_path, "status", conflict=True)
+    assert [proc.returncode for proc in spawned] == [-signal.SIGKILL]
+
+
+def test_interrupt_after_reaping_sends_no_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wait_status = train.wait_status
+
+    def interrupted(proc: subprocess.Popen[bytes], timeout: float) -> None:
+        assert wait_status(proc, timeout) == 0
+        raise KeyboardInterrupt
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a reaped PID")
+
+    monkeypatch.setattr(train, "wait_status", interrupted)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    with pytest.raises(KeyboardInterrupt):
+        train.git(tmp_path, "--version")
+
+
+def test_interrupt_during_status_conversion_never_touches_reaped_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen: Any = subprocess.Popen
+    waitpid = os.waitpid
+    spawned: list[subprocess.Popen[bytes]] = []
+    reaped: list[int] = []
+    conversions: list[int] = []
+
+    def record(pid: int, options: int) -> tuple[int, int]:
+        assert not reaped, "waited again for a reaped PID"
+        result = waitpid(pid, options)
+        if result[0]:
+            reaped.append(result[0])
+        return result
+
+    def interrupted(status: int) -> int:
+        conversions.append(status)
+        raise KeyboardInterrupt
+
+    def forbidden(*_: object) -> None:
+        pytest.fail("signaled a reaped PID")
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", ""], **kwargs))
+        monkeypatch.setattr(train.os, "waitpid", record)
+        return spawned[-1]
+
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    monkeypatch.setattr(train.os, "waitstatus_to_exitcode", interrupted)
+    monkeypatch.setattr(train.os, "killpg", forbidden)
+    gc.collect()  # Leave no garbage from other tests to warn below.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(KeyboardInterrupt):
+            train.git(tmp_path, "status")
+        assert reaped == [proc.pid for proc in spawned]
+        assert conversions == [0]
+        assert [proc.returncode for proc in spawned] == [train.LOST_STATUS]
+        ref = weakref.ref(spawned.pop())
+        gc.collect()
+        assert ref() is None
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
+
+
+def test_denied_kill_still_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The child outlives the deadline, then exits by itself shortly after the denied kill.
+    script = (
+        "import os, time; os.close(1); os.close(2); os.read(0, 1); time.sleep(0.2); os._exit(7)"
+    )
+    popen: Any = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+    kills: list[tuple[int, int]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        kwargs["stdin"] = subprocess.PIPE
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    def denied(pgid: int, signum: int) -> None:
+        kills.append((pgid, signum))
+        stdin = spawned[0].stdin
+        assert stdin
+        stdin.close()
+        raise PermissionError  # Must not replace the timeout.
+
+    monkeypatch.setattr(train.os, "killpg", denied)
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(subprocess.TimeoutExpired):
+        train.git(tmp_path, "status", timeout=2)
+    assert kills == [(spawned[0].pid, signal.SIGKILL)]
+    # Its own exit code, not -SIGKILL: the cleanup wait reaped a child nobody killed.
+    assert [proc.returncode for proc in spawned] == [7]
+
+
+@pytest.mark.parametrize("error", [None, ProcessLookupError])
+def test_wait_timeout_kills_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError] | None
+) -> None:
+    # The child closes its pipes, so the deadline expires in the wait, not in the read loop.
+    script = "import os, time; os.close(1); os.close(2); time.sleep(60)"
+    popen: Any = subprocess.Popen
+    killpg = os.killpg
+    spawned: list[subprocess.Popen[bytes]] = []
+    kills: list[tuple[int, int]] = []
+
+    def spawn(_: list[str], **kwargs: Any) -> Any:
+        spawned.append(popen([sys.executable, "-B", "-c", script], **kwargs))
+        return spawned[-1]
+
+    def kill(pgid: int, signum: int) -> None:
+        kills.append((pgid, signum))
+        killpg(pgid, signum)
+        if error:
+            raise error  # Must not replace the timeout.
+
+    monkeypatch.setattr(train.os, "killpg", kill)
+    monkeypatch.setattr(train.subprocess, "Popen", spawn)
+    with pytest.raises(subprocess.TimeoutExpired):
+        train.git(tmp_path, "status", timeout=2)
+    assert kills == [(spawned[0].pid, signal.SIGKILL)]
+    assert [proc.returncode for proc in spawned] == [-signal.SIGKILL]
 
 
 def test_symmetric_base_conflict(repo: Path) -> None:

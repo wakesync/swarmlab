@@ -958,3 +958,39 @@ def test_cli_from_root_directory(tmp_path: Path) -> None:
     assert package("broken").returncode == 4
     invalid = cli("--unknown", HOME)
     assert invalid.returncode == 4 and HOME not in invalid.stderr
+
+
+def add_event(folder: Path, arm: str, kind: str, payload: Json) -> None:
+    with TelemetryStore(folder / arm / "telemetry.sqlite") as store:
+        store.append(f"run-{arm}", kind=kind, tick=201, ts_ms=(START + 201) * 1000, payload=payload)
+
+
+def test_only_a_finish_in_the_last_row_completes_an_arm(tmp_path: Path) -> None:
+    folder = experiment(tmp_path)
+    assert build(folder).verdict == "SWARM_WINS"
+    add_event(folder, p.SOLO, "metric.sample", {"phase": "finished"})
+    assert build(folder).arms[p.SOLO].incomplete_reasons == ("no_finish_event",)
+    add_event(folder, p.SOLO, "run.lifecycle", {"phase": "finished"})
+    assert build(folder).verdict == "SWARM_WINS"
+    for phase in ("started", "started", "finished"):
+        add_event(folder, p.SOLO, "run.lifecycle", {"phase": phase})
+    summary = build(folder)
+    assert summary.arms[p.SOLO].incomplete_reasons == ("restarted_without_finish",)
+    assert summary.verdict == "INCOMPLETE" and summary.exit_code != 0
+
+
+def test_arms_without_gap_tracking_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = TelemetryStore.append
+
+    def append(self: TelemetryStore, run: str, *, payload: Json, **fields: Any) -> Any:
+        if payload.get("phase") == "started" and run != f"run-{p.SOLO}":
+            payload = payload | {"gap_tracking": 1}
+        return real(self, run, payload=payload, **fields)
+
+    monkeypatch.setattr(TelemetryStore, "append", append)
+    limits = build(experiment(tmp_path)).limits
+    assert limits[: len(p.LIMITS)] == p.LIMITS
+    (warning,) = limits[len(p.LIMITS) :]
+    assert warning.startswith(f"{p.SOLO}: ") and "gap tracking" in warning

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -22,6 +23,11 @@ Split = Literal["train", "held_out"]
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_SUBMISSION_BYTES = 1024 * 1024
 _MAX_REPORT_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 65_536
+_REAP_TIMEOUT_S = 5.0
+# ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
+_LOST_STATUS = sys.maxsize
 _TASK_FILES = frozenset({".task", "test_public.py", "target.py"})
 
 
@@ -62,12 +68,16 @@ _FAILURES = (
 )
 
 
+# The Witness guest mounts this file alone and imports it as a top-level module, so it cannot
+# share helpers with the other packs.
 def _read_regular(path: Path, limit: int = _MAX_FILE_BYTES) -> bytes:
-    """Read one regular file without following a final symlink, up to ``limit`` bytes."""
+    """Read one single-link regular file, not a final symlink, up to ``limit`` bytes."""
+    if type(limit) is not int or not 0 <= limit <= _MAX_FILE_BYTES:
+        raise ValueError("invalid file limit")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file")
         if info.st_size > limit:
             raise ValueError("oversize file")
@@ -101,12 +111,35 @@ def _finite_float(text: str) -> float:
 
 
 def _strict_json(raw: str | bytes) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_unique_pairs,
-        parse_constant=_reject_constant,
-        parse_float=_finite_float,
-    )
+    """Parse JSON with byte, node and depth limits, unique keys and finite numbers."""
+    data = raw.encode() if isinstance(raw, str) else raw
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("oversize JSON")
+    remaining = _MAX_JSON_NODES
+
+    def visit(item: object, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON structure limit")
+        if isinstance(item, dict):
+            for value in cast(dict[str, object], item).values():
+                visit(value, depth + 1)
+        elif isinstance(item, list):
+            for child in cast(list[object], item):
+                visit(child, depth + 1)
+
+    try:
+        parsed = json.loads(
+            data.decode(),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON structure limit") from exc
+    visit(parsed, 0)
+    return parsed
 
 
 def _manifest() -> dict[str, Any]:
@@ -143,13 +176,17 @@ def load_task(task_id: str) -> Task:
 def materialize_task(task_id: str, dest_dir: Path, *, allow_held_out: bool = False) -> Path:
     if load_task(task_id).never_train and allow_held_out is not True:
         raise ValueError("held out")
+    if dest_dir.is_symlink():
+        raise ValueError("symlink destination")
     dest_dir.mkdir(parents=True, exist_ok=True)
     with os.scandir(dest_dir) as entries:
         if next(entries, None) is not None:
             raise ValueError("expected empty destination")
     for name in ("target.py", "test_public.py"):
-        (dest_dir / name).write_bytes(_read_regular(PACK / task_id / name))
-    (dest_dir / ".task").write_text(task_id)
+        with (dest_dir / name).open("xb") as handle:
+            handle.write(_read_regular(PACK / task_id / name))
+    with (dest_dir / ".task").open("x") as handle:
+        handle.write(task_id)
     return dest_dir
 
 
@@ -203,6 +240,131 @@ class _OutputLimit(subprocess.SubprocessError):
     """The child wrote more than its output cap."""
 
 
+class _CleanupError(subprocess.SubprocessError):
+    """The child or its group could not be safely started, verified, killed or reaped."""
+
+
+def _exclusive_reaping() -> bool:
+    """True if ``SIGCHLD`` has its default action, so an exited child stays ours until we reap it.
+
+    An ignored signal makes the kernel reap children, and a handler may reap them. Either frees
+    the PID and group ID before our kill. ``getsignal`` gives None for a handler that Python did
+    not install, which is refused too.
+
+    Python cannot see everything. We assume that no other thread waits for any child, such as
+    with ``waitpid(-1)``, and that no native code changes the action of ``SIGCHLD`` or sets
+    ``SA_NOCLDWAIT`` after the interpreter starts. A child lost that way fails the call when we
+    notice it, but a PID reused between a check and its signal would go unnoticed.
+    """
+    return signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+
+
+def _require_exclusive_reaping() -> None:
+    """Refuse to start a child that something else could reap."""
+    if not _exclusive_reaping():
+        raise _CleanupError("SIGCHLD does not have its default action")
+
+
+def _owns_child(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child, so the PID cannot have been recycled."""
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except OSError:
+        return False
+    return True
+
+
+def _owns_group(pid: int) -> bool:
+    """True only if ``pid`` is our unreaped child and leads a group other than ours.
+
+    ``killpg(1)`` signals every process we may signal and ``killpg(0)`` signals our own group.
+    The action of ``SIGCHLD`` is checked again, because it may have changed since the spawn.
+    """
+    try:
+        return (
+            _exclusive_reaping()
+            and _owns_child(pid)
+            and os.getpgid(pid) == pid
+            and os.getpgrp() != pid
+        )
+    except OSError:
+        return False
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> str | None:
+    """Reap our child within ``_REAP_TIMEOUT_S`` and return what went wrong, if anything.
+
+    ``Popen.wait`` reports status 0 for a child that something else reaped. This does not. It
+    records ``_LOST_STATUS``, because ``Popen.__del__`` waits again while there is no return code,
+    and the PID may belong to another child by then.
+    """
+    deadline = time.monotonic() + _REAP_TIMEOUT_S
+    while proc.returncode is None:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except OSError:
+            proc.returncode = _LOST_STATUS
+            return "child exit status was lost"
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        elif time.monotonic() >= deadline:
+            return "child could not be reaped"
+        else:
+            time.sleep(0.001)
+    return None
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> str | None:
+    """Kill the verified group, then reap its leader. Return the first failure, if any.
+
+    Without a verified group, or if its kill fails, only our own unreaped child is killed.
+    ``Popen.kill`` polls first. It may reap the child, or record status 0 for a lost one, so
+    ``error`` is kept whatever the return code says.
+    """
+    error = None
+    if _owns_group(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError as exc:
+            error = f"group kill failed: {type(exc).__name__}"
+    else:
+        error = "unverified child process group"
+    if error and _owns_child(proc.pid):
+        with contextlib.suppress(OSError):
+            proc.kill()
+    for stream in (proc.stdin, proc.stdout):
+        if stream:
+            with contextlib.suppress(OSError):
+                stream.close()
+    unreaped = _reap(proc)
+    return error or unreaped
+
+
+@contextlib.contextmanager
+def _supervised(proc: subprocess.Popen[bytes]) -> Generator[None]:
+    """Leave no child behind, in bounded time. ``Popen.__exit__`` would wait without limit.
+
+    A failed cleanup replaces the result and any ordinary error, because a surviving process
+    is a verifier failure and not a property of the submission.
+    """
+    # Checked before any wait or signal: ``waitpid(-1)`` would reap an unrelated child.
+    if type(proc.pid) is not int or proc.pid <= 1:
+        raise ValueError("invalid child process group")
+    try:
+        yield
+    except Exception as exc:
+        if error := _terminate(proc):
+            raise _CleanupError(error) from exc
+        raise
+    except BaseException:
+        _terminate(proc)
+        raise
+    if error := _terminate(proc):
+        raise _CleanupError(error)
+
+
 def _run_bounded(
     command: list[str],
     data: bytes,
@@ -214,16 +376,24 @@ def _run_bounded(
 ) -> bytes:
     """Run a child in its own process group and return at most ``limit`` bytes of stdout.
 
-    The group is killed before its leader is reaped, so no process outlives the call and
-    the group id cannot have been reused. The selector exists before the child does, so its
-    failure cannot leave a child outside the deadline and the cleanup.
+    The group is killed before its leader is reaped, so the group id cannot have been
+    reused. If that cleanup fails, the call raises instead of returning output. The
+    selector exists before the child does, so its failure cannot leave a child outside the
+    deadline and the cleanup.
     """
+    if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 600:
+        raise ValueError("invalid timeout")
+    if type(limit) is not int or not 1 <= limit <= _MAX_REPORT_BYTES:
+        raise ValueError("invalid output limit")
+    # A patched source is at most the submission plus the pinned base.
+    if len(data) > _MAX_SUBMISSION_BYTES + _MAX_FILE_BYTES:
+        raise ValueError("oversize input")
     deadline = time.monotonic() + timeout_s
     out = bytearray()
     pending = memoryview(data)
-    with (
-        selectors.DefaultSelector() as selector,
-        subprocess.Popen(
+    with selectors.DefaultSelector() as selector:
+        _require_exclusive_reaping()
+        proc = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -231,9 +401,8 @@ def _run_bounded(
             cwd=cwd,
             env=env,
             start_new_session=True,
-        ) as proc,
-    ):
-        try:
+        )
+        with _supervised(proc):
             assert proc.stdin and proc.stdout
             os.set_blocking(proc.stdin.fileno(), False)
             os.set_blocking(proc.stdout.fileno(), False)
@@ -268,9 +437,6 @@ def _run_bounded(
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, timeout_s)
                 time.sleep(0.001)
-        finally:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, command)
     return bytes(out)
@@ -313,7 +479,7 @@ def _bench(root: Path, source: str, reps: int) -> Result:
             or any(
                 type(row) is not list
                 or len(row) != 4
-                or any(type(x) is not int or x <= 0 for x in row)
+                or any(type(x) is not int or not 0 < x < 2**63 for x in row)
                 or min(row[0], row[3]) < 100_000
                 for row in rows
             )
@@ -337,6 +503,8 @@ def _has_only_task_files(task_dir: Path) -> bool:
         for entry in entries:
             if entry.name not in _TASK_FILES or not entry.is_file(follow_symlinks=False):
                 return False
+            if entry.stat(follow_symlinks=False).st_nlink != 1:
+                return False
             seen.add(entry.name)
     return len(seen) == len(_TASK_FILES)
 
@@ -349,7 +517,14 @@ def verify_candidate(
     *,
     expected_task_id: str | None = None,
 ) -> Result:
-    """Verify one submission. ``infra_error`` marks a verifier failure, not a wrong answer."""
+    """Verify one submission. ``infra_error`` marks a verifier failure, not a wrong answer.
+
+    The calling process must reap its children exclusively during the call: ``SIGCHLD`` keeps its
+    default action, no other thread waits for arbitrary children, such as with ``waitpid(-1)``,
+    and no native code sets ``SA_NOCLDWAIT``. Waiting for another child by its own PID is safe.
+    Any other ``SIGCHLD`` action that Python can see is reported as ``infra_error``.
+    Python cannot detect the other violations, so the caller must rule them out.
+    """
     try:
         if type(candidate_code_or_patch) is not str or not candidate_code_or_patch.strip():
             raise _Rejected("empty submission")
@@ -365,6 +540,9 @@ def verify_candidate(
             raise _Rejected("oversize submission")
         if paired is not True or type(reps) is not int or not 1 <= reps <= 20:
             raise ValueError("configuration")
+        if len(candidate_code_or_patch.splitlines()) > 65536 or task_dir.is_symlink():
+            raise _Rejected("invalid workspace or source")
+        task_dir = task_dir.resolve()
         if not _has_only_task_files(task_dir):
             raise _Rejected("unexpected files")
         task = load_task(_read_regular(task_dir / ".task").decode())

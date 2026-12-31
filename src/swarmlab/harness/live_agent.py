@@ -4527,10 +4527,16 @@ def verify_with_remote_witness(
         and not allow_same_node_witness
         and not same_host_fallback
     )
+    bind_primary = primary is not None and attested
+    signed = (
+        bind_primary
+        and primary is not None
+        and primary.signature_hex is not None
+        and primary.signer_pubkey_hex is not None
+        and primary.request_nonce is not None
+    )
     evidence = max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance)
-    if evidence is EvidenceLevel.VERIFIED_ORACLE and (
-        not hostile or primary is None or primary.signature_hex is None
-    ):
+    if evidence is EvidenceLevel.VERIFIED_ORACLE and not (signed and hostile):
         evidence = EvidenceLevel.LIMITED
     failure_text = _scrubbed(failure, 4096) if failure else None
     if primary is None:
@@ -4548,14 +4554,6 @@ def verify_with_remote_witness(
         and problem.problem_id in FP2_IDS
     ):
         timing_samples_s, warmup_samples_s = fp2_extract_timing_samples(primary.stdout)
-    bind_primary = primary is not None and attested
-    signed = (
-        bind_primary
-        and primary is not None
-        and primary.signature_hex is not None
-        and primary.signer_pubkey_hex is not None
-        and primary.request_nonce is not None
-    )
     draft = VerificationReceipt(
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
@@ -4721,7 +4719,13 @@ def compute_trusted_frontier(
     floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
 ) -> FrontierSnapshot:
     """Frontier replay restricted to security-accepted receipts at or above ``floor``."""
-    return compute_frontier(problem, attempts, eligible_receipts(receipts, floor))
+    return compute_frontier(
+        problem,
+        attempts,
+        eligible_receipts(receipts, floor),
+        require_security_acceptance=True,
+        min_evidence_level=floor,
+    )
 
 
 # ---------------------------------------------------------------------------

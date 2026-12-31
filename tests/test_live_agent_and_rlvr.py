@@ -2196,6 +2196,27 @@ def test_verified_receipt_persists_daemon_environment_digest(
     assert outcome.session_daemon_id == workers[0].daemon_id
 
 
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("challenged", [False, True])
+def test_oracle_level_needs_a_signature_and_a_challenge(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    signed: bool,
+    challenged: bool,
+) -> None:
+    workers[1].signed = signed
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(REJECT,) if challenged else ()))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and receipt.verdict is Verdict.PASS and receipt.security_acceptance
+    proven = signed and challenged
+    assert receipt.evidence_level is (
+        EvidenceLevel.VERIFIED_ORACLE if proven else EvidenceLevel.LIMITED
+    )
+    assert (receipt.signature_hex is not None) is signed
+    assert (receipt.hostile_attestations is not None) is proven
+
+
 def test_witness_identity_same_daemon_fails_closed(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:

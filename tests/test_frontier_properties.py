@@ -198,7 +198,8 @@ def test_filtered_frontier_matches_prefiltered_permutations(
         r
         for r in receipts
         if (not secure or r.security_acceptance)
-        and (minimum is None or r.evidence_level >= minimum)
+        # None of these is signed, so none counts as more than LIMITED.
+        and (minimum is None or min(r.evidence_level, EvidenceLevel.LIMITED) >= minimum)
     ]
     expected = compute_frontier(problem, attempts, eligible)
     assert (

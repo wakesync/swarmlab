@@ -36,6 +36,15 @@ Security and quality invariants:
 - All text fields (``patch_diff``, ``tool_trace``, ``model_id``,
   ``witness_meta``) pass through deterministic, idempotent secret redaction. A
   credential, or a credential tag left by ``scrub_text``, blanks its whole field.
+- A stored evidence level is only a claim. Above ``LIMITED`` it needs a valid Witness
+  signature with current hostile proof, for this patch and verifier command. An
+  unsigned higher level counts as ``LIMITED``. A broken signature, or one that names
+  another patch, command or an already counted run, refuses the attempt. Each trace
+  carries its receipts in ``witness_receipts``, so that a later stage can check them.
+  A patch or receipt changed by redaction cannot be checked: the trace then carries no
+  receipts and has at most ``LIMITED``.
+- ``witness_key_check`` says whether the signers were pinned. Without
+  ``--witness-pubkey`` a signature shows that a receipt is intact, not who signed it.
 - Output files refuse symlinks and write atomically via temp file + fsync +
   ``os.replace`` with cross-run incremental deduplication keyed on
   ``(attempt_id, receipt_id)``.
@@ -61,19 +70,36 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Final, Literal, NamedTuple, cast
 
-from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.contracts import (
+    EvidenceLevel,
+    MetricDirection,
+    Verdict,
+    VerificationReceipt,
+    receipt_id_matches_content,
+    sha256_text,
+)
+from swarmlab.contracts.ledger import LedgerError, LedgerIntegrityError, UnsafeRecordIdError
+from swarmlab.contracts.ledger_db import (
+    LedgerDatabaseError,
+    LedgerUnavailableError,
+    SnapshotLockTimeoutError,
+)
 from swarmlab.contracts.ledger_import import file_view
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.open_weight import is_closed_model, open_identity
+from swarmlab.contracts.telemetry_stream import StreamCheck
 from swarmlab.core.relay import witnessed_median
 from swarmlab.harness.reasoning import safe_reasoning
 from swarmlab.rlvr._bounded import (
@@ -204,6 +230,7 @@ _NEGATIVE_REWARDS: Final[dict[str, float]] = {
 _RECORD_ID_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _MAX_READ_FILE_BYTES: Final[int] = 64 * 1024 * 1024
 _PATCH_REDACT_MARGIN_BYTES: Final[int] = 4096
+_MAX_RECORD_BYTES: Final[int] = 2 * 1024 * 1024
 
 
 def _redact_obj(
@@ -276,6 +303,699 @@ def compute_record_id(attempt_id: str, receipt_id: str | None) -> str:
         ensure_ascii=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+type KeyCheck = Literal["unsigned", "unpinned", "pinned"]
+# Weakest first. A summary shows the weakest value among its positive records.
+KEY_CHECKS: Final[tuple[KeyCheck, ...]] = ("unsigned", "unpinned", "pinned")
+KEY_CHECK_NOTES: Final[dict[KeyCheck, str]] = {
+    "unsigned": "Some positive records carry no Witness signature that a reader can check. "
+    "Their evidence is at most LIMITED. This is not trusted oracle proof.",
+    "unpinned": "Signatures were checked without pinned Witness keys. They show that a receipt "
+    "is intact, not who signed it. This is not trusted oracle proof.",
+    "pinned": "Every positive record is signed by a pinned Witness key.",
+}
+_WITNESS_KEY_RE = re.compile(r"[0-9a-f]{64}")
+_PROOF_FIELDS = (
+    "patch_sha256",
+    "command_sha256",
+    "run_id",
+    "request_nonce",
+    "signature_hex",
+    "signer_pubkey_hex",
+    "hostile_set_sha256",
+    "hostile_attestations",
+)
+
+
+def require_witness_keys(keys: object) -> None:
+    if not isinstance(keys, tuple) or not all(
+        isinstance(key, str) and _WITNESS_KEY_RE.fullmatch(key)
+        for key in cast(tuple[object, ...], keys)
+    ):
+        raise ValueError("a Witness public key must be 64 lowercase hex characters")
+
+
+def weakest_key_check(checks: Iterable[KeyCheck]) -> KeyCheck:
+    present = set(checks)
+    for check in KEY_CHECKS:
+        if check in present:
+            return check
+    return "unsigned"
+
+
+def _support(
+    receipt: VerificationReceipt, trusted_keys: tuple[str, ...]
+) -> tuple[int, KeyCheck] | None:
+    """The level that ``receipt`` proves and how its signer was checked. None if broken."""
+    signed = receipt.signature_hex is not None
+    level = receipt.evidence_level
+    # The level itself is not signed. Without proof for it, the rest can still be intact.
+    for candidate in dict.fromkeys((level, min(level, EvidenceLevel.LIMITED))):
+        claim = receipt.model_copy(update={"evidence_level": candidate})
+        if (
+            signed
+            and trusted_keys
+            and receipt_evidence_supported(claim, trusted_pubkeys=trusted_keys)
+        ):
+            return int(candidate), "pinned"
+        if receipt_evidence_supported(claim):
+            return int(candidate), "unpinned" if signed else "unsigned"
+    return None
+
+
+def _infer_direction_and_ratio(
+    *,
+    metric: float | None,
+    baseline_metric: float | None,
+    delta_pct: float | None,
+    explicit_direction: DirectionKind | None,
+) -> tuple[DirectionKind | None, float | None, bool]:
+    """Return ``(direction, improvement_ratio, is_consistent)`` without silent minimize defaults."""
+    if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
+        min_ratio = (baseline_metric - metric) / abs(baseline_metric)
+        max_ratio = (metric - baseline_metric) / abs(baseline_metric)
+        if not (math.isfinite(min_ratio) and math.isfinite(max_ratio)):
+            return explicit_direction, None, False
+        if delta_pct is not None:
+            from_delta = delta_pct / 100.0
+            tol = 1e-4 * max(1.0, abs(min_ratio), abs(max_ratio))
+            min_match = abs(from_delta - min_ratio) <= tol
+            max_match = abs(from_delta - max_ratio) <= tol
+            if explicit_direction == MetricDirection.MINIMIZE.value:
+                if not min_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if explicit_direction == MetricDirection.MAXIMIZE.value:
+                if not max_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and not max_match:
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if max_match and not min_match:
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and max_match:
+                return None, 0.0, True
+            return None, None, False
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            return MetricDirection.MAXIMIZE.value, max_ratio, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            return MetricDirection.MINIMIZE.value, min_ratio, True
+        return None, None, True
+
+    if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            raw = metric - baseline_metric
+            return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            raw = baseline_metric - metric
+            return MetricDirection.MINIMIZE.value, raw if math.isfinite(raw) else None, True
+        # Zero baseline without authoritative direction is ambiguous: fail closed.
+        return None, None, True
+
+    if delta_pct is not None:
+        ratio = delta_pct / 100.0
+        return explicit_direction, ratio if math.isfinite(ratio) else None, math.isfinite(ratio)
+
+    return explicit_direction, None, True
+
+
+PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
+# Optional fields that a row can state at the top level, in witness_meta, or in both.
+METADATA_KEYS = (*PROVENANCE_KEYS, "tools", "tool_manifest")
+
+
+def merge_metadata(
+    meta: dict[str, object], other: Mapping[str, object], keys: tuple[str, ...]
+) -> None:
+    """Merge ``keys`` of ``other`` into ``meta``. Refuse invalid and contradictory values."""
+    for key in keys:
+        selected: object = None
+        for value in (meta.pop(key, None), other.get(key)):
+            if value is None:
+                continue
+            if key in PROVENANCE_KEYS:
+                if not isinstance(value, str):
+                    raise ValueError(f"invalid {key}")
+                value = value.strip()
+                if not value:
+                    if key == "served_model" and meta.get("provider_model"):
+                        continue
+                    raise ValueError(f"invalid {key}")
+            if selected is not None and selected != value:
+                raise ValueError(f"contradictory {key}")
+            selected = value
+        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
+            meta[key] = selected
+
+
+def check_trace_row(
+    row: Mapping[str, object], *, strict: bool = False, lost: Collection[str] = ()
+) -> None:
+    """Refuse a stored row whose fields a reader cannot use. The one check for all readers.
+
+    ``lost`` is only for an append, which keeps some damaged rows without counting them. It
+    can name ``attempt_id``, so that ``record_id`` cannot be compared, and ``tool_trace``.
+    """
+    schema_version = row.get("schema_version")
+    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
+        raise ValueError("unsupported or missing schema_version")
+    names = (
+        "record_id",
+        "run_id",
+        "problem_id",
+        *(() if "attempt_id" in lost else ("attempt_id",)),
+    )
+    if any(_as_nonempty_str(row.get(name)) is None for name in names):
+        raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
+    for name in ("receipt_id", "parent_attempt_id", "root_attempt_id", "base_sha"):
+        if row.get(name) is not None and _as_nonempty_str(row[name]) is None:
+            raise ValueError(f"invalid {name}")
+    if "attempt_id" not in lost and row["record_id"] != compute_record_id(
+        cast(str, row["attempt_id"]), cast(str | None, row.get("receipt_id"))
+    ):
+        raise ValueError("canonical record_id mismatch")
+    lineage = row.get("lineage_attempt_ids")
+    if lineage is not None:
+        ancestors = _as_list(lineage)
+        if ancestors is None:
+            raise ValueError("invalid lineage_attempt_ids")
+        if any(_as_nonempty_str(ancestor) is None for ancestor in ancestors):
+            raise ValueError("invalid lineage_attempt_ids entry")
+    if not isinstance(row.get("model_id"), str | None):
+        raise ValueError("invalid model_id")
+    if row.get("split") not in tuple(_VALID_SPLITS):
+        raise ValueError("invalid split")
+    if row.get("verdict") not in (*_VALID_VERDICTS, "screen_rejected"):
+        raise ValueError("invalid verdict")
+    level, replicates = _as_int(row.get("evidence_level")), _as_int(row.get("replicates"))
+    if level is None or not 0 <= level <= 4:
+        raise ValueError("invalid evidence_level")
+    if replicates is None or replicates < 0:
+        raise ValueError("invalid replicates")
+    if type(row.get("promoted")) is not bool:
+        raise ValueError("invalid promoted")
+    for name in ("metric", "baseline_metric", "delta_pct"):
+        if row.get(name) is not None and not _is_finite_float(row[name]):
+            raise ValueError(f"{name} must be finite or null")
+    reward = _as_finite_float(row.get("reward"))
+    if reward is None:
+        raise ValueError("reward must be finite")
+    if not -1.0 <= reward <= 1.0:
+        raise ValueError("reward must be in [-1.0, 1.0]")
+    if not isinstance(row.get("patch_diff"), str):
+        raise ValueError("patch_diff must be a string")
+    steps = [] if "tool_trace" in lost else _as_list(row.get("tool_trace"))
+    if steps is None:
+        raise ValueError("tool_trace must be a list of JSON objects")
+    for step in steps:
+        entry = _as_dict(step)
+        if entry is None:
+            raise ValueError("each tool_trace entry must be a JSON object")
+        if (
+            entry.get("source") == "trajectory"
+            and entry.get("tool") == "prompt"
+            and "prompt_split_index" in entry
+        ):
+            index, text = entry["prompt_split_index"], entry.get("input_summary")
+            if (
+                type(index) is not int
+                or not isinstance(text, str)
+                or not 0 <= index <= len(text) - 2
+                or text[index : index + 2] != "\n\n"
+                or (strict and entry.get("prompt_complete") is not True)
+            ):
+                raise ValueError("invalid prompt_split_index")
+    meta = _as_dict(row.get("witness_meta"))
+    if meta is None:
+        raise ValueError("witness_meta must be a JSON object")
+    if "security_acceptance" not in meta:
+        raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
+    accepted = meta["security_acceptance"]
+    if type(accepted) is not bool:
+        raise ValueError("witness_meta.security_acceptance must be bool")
+    if "security_acceptance" in row and row["security_acceptance"] is not accepted:
+        raise ValueError("contradictory or invalid top-level security_acceptance vs witness_meta")
+    merge_metadata(dict(meta), row, METADATA_KEYS)
+
+
+def _check_positive_fields(row: Mapping[str, object]) -> None:
+    """What every positive record needs, whether it is new or stored."""
+    split, patch = row.get("split"), row.get("patch_diff")
+    if not isinstance(patch, str) or not patch.strip():
+        raise ValueError(f"vacuous patch_diff is forbidden in split {split!r}")
+    if row.get("receipt_id") is None:
+        raise ValueError(f"receipt_id is required in split {split!r}")
+    if row.get("verdict") != Verdict.PASS.value:
+        raise ValueError(f"verdict must be 'pass' in split {split!r}")
+    if (_as_dict(row.get("witness_meta")) or {}).get("security_acceptance") is not True:
+        raise ValueError(f"security_acceptance must be True in split {split!r}")
+    if row.get("metric") is None or not row.get("replicates"):
+        raise ValueError(f"metric and replicates are required in split {split!r}")
+
+
+def _load_receipt(raw: object) -> VerificationReceipt:
+    """Parse a stored receipt. The model would turn ``true`` or ``"1.0"`` into a metric."""
+    fields = _as_dict(raw) or {}
+    measured = list((_as_dict(fields.get("metrics")) or {}).values())
+    if fields.get("metric_value") is not None:
+        measured.append(fields["metric_value"])
+    if not all(is_finite_number(value) for value in measured):
+        raise ValueError("a stored metric must be a finite number")
+    return VerificationReceipt.model_validate_json(json.dumps(raw))
+
+
+class TraceEvidence(NamedTuple):
+    level: int
+    key_check: KeyCheck
+    # The directions for which the metric can be the worse middle replicate.
+    fits: frozenset[DirectionKind]
+    # What the row itself says about its direction and improvement.
+    direction: DirectionKind | None
+    improvement_ratio: float | None
+
+
+def _can_be_median(
+    metric: float, single: list[float], free: list[float], replicates: int, *, minimize: bool
+) -> bool:
+    """Whether ``metric`` can be the worse middle one of ``replicates`` values.
+
+    Each value counts once. The other replicates repeat values in ``free``, in any split.
+    """
+    values = [*single, *free]
+    if metric not in values:
+        return False
+    extra = replicates - len(values)
+    middle = replicates // 2 if minimize else (replicates - 1) // 2
+    below = middle - sum(value < metric for value in values)
+    above = replicates - 1 - middle - sum(value > metric for value in values)
+    if below < 0 or above < 0:
+        return False
+    if extra == 0 or metric in free:
+        return True
+    # All extra replicates must go to the sides that have a value to repeat.
+    lower, higher = min(free) < metric, max(free) > metric
+    return (lower and higher) or extra <= (below if lower else above)
+
+
+def trace_evidence(
+    row: Mapping[str, object],
+    trusted_keys: tuple[str, ...] = (),
+    direction: DirectionKind | None = None,
+) -> TraceEvidence:
+    """Check whether a stored row matches its own receipts. The one rule for all readers.
+
+    The row is not signed, so its own ``evidence_level`` is only an upper limit, and the
+    value of its ``witness_key_check`` is left to the caller. Without receipts the level is at
+    most ``LIMITED``. Receipts that contradict the row, also its patch text, or carry a broken
+    signature raise ``ValueError``. The verifier command is not
+    in the row, so here the receipts only have to agree on it. ``check_trace_row`` comes
+    first: it checks the other fields and ``record_id``.
+
+    The metric must fit the direction that the row shows and ``direction``, if known. An
+    even quorum has two middle values, so a caller that learns the direction later must
+    look it up in ``fits``.
+    """
+    if ("witness_receipts" in row) != ("witness_key_check" in row):
+        raise ValueError("witness_receipts and witness_key_check belong together")
+    label = _as_int(row.get("evidence_level"))
+    if label is None or not 0 <= label <= 4:
+        raise ValueError("invalid evidence_level")
+    numbers: list[float | None] = []
+    for key in ("metric", "baseline_metric", "delta_pct"):
+        numbers.append(_as_finite_float(row.get(key)))
+        if numbers[-1] is None and row.get(key) is not None:
+            raise ValueError(f"{key} must be finite or null")
+    metric, baseline, delta_pct = numbers
+    meta = _as_dict(row.get("witness_meta")) or {}
+    stated: DirectionKind | None = None  # Rows from before state none.
+    for value in (row.get("direction"), meta.get("direction")):
+        if value is None:
+            continue
+        if value not in ("minimize", "maximize"):
+            raise ValueError("invalid direction")
+        if stated is not None and stated != value:
+            raise ValueError("contradictory direction")
+        stated = value
+    shown, ratio, consistent = _infer_direction_and_ratio(
+        metric=metric,
+        baseline_metric=baseline,
+        delta_pct=delta_pct,
+        explicit_direction=stated,
+    )
+    if not consistent:
+        raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
+    fits: frozenset[DirectionKind] = frozenset(("minimize", "maximize"))
+    capped = TraceEvidence(min(label, int(EvidenceLevel.LIMITED)), "unsigned", fits, shown, ratio)
+    raw = row.get("witness_receipts")
+    if "witness_receipts" not in row or raw == []:
+        return capped
+    items = _as_list(raw)
+    if items is None or len(items) > MAX_CONFIG_REPLICATES:
+        raise ValueError("invalid witness_receipts")
+    try:
+        receipts = [_load_receipt(item) for item in items]
+        intact = all(receipt_id_matches_content(r) for r in receipts)
+    except (ValueError, OverflowError):
+        raise ValueError("invalid witness_receipts") from None
+    replicates = _as_int(row.get("replicates")) or 0
+    # A receipt that names its run is one replay. Only an older one can stand for several.
+    single = [r.metric_value for r in receipts if r.run_id or r.request_nonce]
+    free = [r.metric_value for r in receipts if not (r.run_id or r.request_nonce)]
+    if (
+        not intact
+        or row.get("receipt_id") not in {r.receipt_id for r in receipts}
+        or any(
+            (r.problem_id, r.attempt_id, r.verdict.value, r.replayed_from_base_sha)
+            != tuple(row.get(key) for key in ("problem_id", "attempt_id", "verdict", "base_sha"))
+            for r in receipts
+        )
+        or (
+            meta.get("security_acceptance") is True
+            and not all(r.security_acceptance for r in receipts)
+        )
+        or len({r.environment_digest for r in receipts}) != 1
+        or len({r.command_sha256 for r in receipts} - {None}) > 1
+        or not len(receipts) <= replicates <= MAX_CONFIG_REPLICATES
+        or (replicates != len(receipts) and not free)
+        or _repeats(r.receipt_id for r in receipts)
+        or _repeats(r.run_id for r in receipts)
+        or _repeats(r.request_nonce for r in receipts)
+    ):
+        raise ValueError("witness_receipts contradict the record")
+    if row.get("verdict") == Verdict.PASS.value and metric is not None:
+        once = [value for value in single if value is not None]
+        often = [value for value in free if value is not None]
+        fits = frozenset(
+            kind
+            for kind in fits
+            if _can_be_median(metric, once, often, replicates, minimize=kind == "minimize")
+        )
+    elif metric not in (*single, *free):
+        fits = frozenset()
+    for known in (shown, direction):
+        if not fits or (known is not None and known not in fits):
+            raise ValueError(f"witness_receipts contradict the metric ({known or 'any direction'})")
+    found = [_support(r, trusted_keys) for r in receipts]
+    proofs = [proof for proof in found if proof is not None]
+    if len(proofs) != len(found):
+        raise ValueError("witness_receipts have no valid Witness signature")
+    patch = row.get("patch_diff")
+    digest = sha256_text(patch) if isinstance(patch, str) else None
+    if any(r.patch_sha256 not in (None, digest) for r in receipts):
+        # A harvest that shortens or redacts the patch writes no receipts.
+        raise ValueError("witness_receipts contradict patch_diff")
+    level = min(label, *(level for level, _ in proofs))
+    return capped._replace(
+        level=level, key_check=weakest_key_check(check for _, check in proofs), fits=fits
+    )
+
+
+def _numbers(value: object) -> Iterator[int | float]:
+    if isinstance(value, Mapping):
+        value = list(cast(Mapping[str, object], value).values())
+    if isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            yield from _numbers(item)
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        yield value
+
+
+def _is_secret_number(value: int | float, extra_secrets: Sequence[str]) -> bool:
+    """Whether the text of ``value`` holds a secret, or a secret is the same number.
+
+    As in ``redact_secrets``, a secret matches anywhere in the text, however short it is.
+    The sign, an exponent and trailing zeros make no other number.
+    """
+    text = json.dumps(value)
+    if redact_secrets(text, extra_secrets) != text:
+        return True
+    number = Decimal(text)
+    plain = format(number, "f")
+    for secret in extra_secrets:
+        if secret.strip() and secret in plain:
+            return True
+        try:
+            same = Decimal(secret)
+        except InvalidOperation:
+            continue
+        if same.is_finite() and same.copy_abs() == number.copy_abs():
+            return True
+    return False
+
+
+def _separated(name: str) -> str:
+    """``name`` with ``_`` for spaces, ``-`` and ``=``, and without outer whitespace."""
+    return re.sub(r"[\s=-]+", "_", name.strip())
+
+
+def _snake(name: str) -> str:
+    """``name`` in snake_case, from any case and from camelCase."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", _separated(name)).lower()
+
+
+# The fields that a journal step can have. A line without any of them is copied whole. Every step
+# from telemetry or a trajectory has one of them as well, in all versions of this file.
+_JOURNAL_KEYS = (
+    "event",
+    "kind",
+    "turn",
+    "call_id",
+    "tool",
+    "command_sha256",
+    "executed",
+    "exit_code",
+    "action",
+    "stop",
+    "gate",
+    "confidence",
+    "reason",
+    "passed",
+    "escalated",
+    "metric",
+    "ts",
+    "detail",
+)
+
+# Names of fields that hold a score or the value it is compared with.
+_SCORE_NAME_RE = re.compile(
+    r"(?:.*_)?(?:metrics?|metric_value|scores?|reference|baseline|median|best|delta_pct)|value"
+)
+# Other names for a score in this repository. Exact, because not every name in ``_s`` is one.
+_SCORE_ALIASES = frozenset(
+    {
+        "baseline_median_s",
+        "baseline_s",
+        "best_so_far",
+        "best_unverified_s",
+        "best_verified_s",
+        "current_median_s",
+        "median_s",
+    }
+)
+
+
+def _is_score_name(name: str) -> bool:
+    """Whether a field holds a score. A name that a redaction masked can have been one."""
+    words = _snake(name)
+    return bool(_SCORE_NAME_RE.fullmatch(words)) or words in _SCORE_ALIASES or "[REDACTED" in name
+
+
+def load_secret_files(paths: Sequence[Path | str]) -> tuple[str, ...]:
+    """Load the secrets files. Errors number a file and keep no path, text or cause.
+
+    A secret that was not loaded cannot be redacted, and its file can be named after it.
+    """
+    found: list[str] = []
+    for number, path in enumerate(paths, 1):
+        try:
+            found += load_secrets_from_files([path])
+            continue
+        except UnicodeError:
+            reason = "unusable path"
+        except ValueError as exc:
+            reason = str(exc)
+        except OSError as exc:
+            reason = exc.strerror or "unreadable"
+        raise ValueError(f"secrets file {number}: {reason}")
+    return tuple(found)
+
+
+# How ledger errors begin. A value from the database is often escaped in them, and redaction
+# cannot find a secret then, so only these reasons are shown.
+_LEDGER_REASONS = (
+    "unknown record kind",
+    "corrupt batch of problem",
+    "record id must be non-empty",
+    "record id contains a path separator",
+    "record id contains a parent reference",
+    "record id has unsafe characters",
+    "ledger database busy",
+    "ledger database unavailable",
+    "invalid ledger database",
+)
+# These hold only a path or a limit, never a value from the database.
+_LEDGER_PLAIN = (
+    "unsupported ledger schema in ",
+    "unexpected journal mode in ",
+    "ledger database must not be a symlink: ",
+    "ledger path is not a directory: ",
+    "exported ledger files exceed ",
+    "timed out after ",
+)
+_SQLITE_REASONS = (
+    "Could not decode to UTF-8",
+    "attempt to write a readonly database",
+    "database disk image is malformed",
+    "database is locked",
+    "database or disk is full",
+    "disk I/O error",
+    "file is not a database",
+    "malformed database schema",
+    "no such column",
+    "no such table",
+    "unable to open database file",
+)
+
+
+def _ledger_reason(text: str, secrets: Sequence[str]) -> str:
+    if text.startswith(_LEDGER_PLAIN):
+        return redact_secrets(text, secrets)
+    if text.endswith(" is not stored as bytes"):
+        return "a record or niche archive is not stored as bytes"
+    for reason in _LEDGER_REASONS:
+        if text.startswith(reason):
+            detail = text.removeprefix(f"{reason}: ")
+            return ": ".join(
+                [reason, *(known for known in _SQLITE_REASONS if detail.startswith(known))]
+            )
+    return "damaged or unreadable ledger"
+
+
+def _safe_error(
+    exc: Exception, secrets: Sequence[str], path_names: Collection[str] | None
+) -> Exception:
+    """A new error without cause or context.
+
+    The text of a ledger error without an errno becomes a fixed reason, in some cases with a
+    path. In paths and in all other texts, configured secrets are masked as ``redact_secrets``
+    finds them, so not in an escaped or changed form.
+
+    It keeps the errno, and the type if that is a built-in ``OSError`` or one of the types
+    listed here, the most specific first. Any other type becomes the base that is listed.
+    """
+    if isinstance(exc, OSError):
+        kind = type(exc) if type(exc).__module__ == "builtins" else OSError
+        for known in (SnapshotLockTimeoutError, LedgerUnavailableError):
+            if isinstance(exc, known):
+                kind = known
+                break
+        if exc.errno is None and isinstance(exc, LedgerUnavailableError):
+            return kind(_ledger_reason(str(exc), secrets))
+        if exc.errno is None:
+            return kind(redact_secrets(str(exc), secrets))
+        reason, path = redact_secrets(exc.strerror or "os error", secrets), exc.filename
+        if path is None:
+            return kind(exc.errno, reason)
+        text = os.fsdecode(path) if isinstance(path, bytes) else str(path)
+        if path_names is None:
+            return kind(exc.errno, reason, redact_secrets(text, secrets))
+        name = Path(text).name
+        return kind(exc.errno, reason, name if name in path_names else "<path>")
+    if isinstance(exc, UnicodeError):  # It holds the whole text.
+        return ValueError("invalid Unicode")
+    kinds = (
+        *(UnsafeRecordIdError, LedgerIntegrityError, LedgerError, LedgerDatabaseError),
+        *(QuarantineLimitError, _DuplicateField, JSONNestingError, RecursionError, RuntimeError),
+    )
+    kind = next((known for known in kinds if isinstance(exc, known)), ValueError)
+    if isinstance(exc, LedgerError | LedgerDatabaseError):
+        return kind(_ledger_reason(str(exc), secrets))
+    if str(exc).startswith("invalid literal for int()"):  # The position of a ledger stop.
+        return kind("a stored number is not an integer")
+    return kind(redact_secrets(str(exc), secrets))
+
+
+def call_with_safe_errors[T](
+    run: Callable[[], T], secrets: Sequence[str], path_names: Collection[str] | None = None
+) -> T:
+    """Run a reader. Replace its errors as in ``_safe_error``.
+
+    ``secrets`` is read when an error occurs, so ``run`` can add to it. Until all secrets are
+    known, a path can hold one: with ``path_names`` only these file names are shown.
+    Other types, such as ``TypeError``, pass unchanged. No reader is known to raise one with
+    input data in its text.
+    """
+    try:
+        return run()
+    except (ValueError, OSError, RuntimeError, LedgerError) as exc:
+        error = _safe_error(exc, secrets, path_names).with_traceback(exc.__traceback__)
+    raise error  # Outside of the handler, so that the original is not its context.
+
+
+class SecretScoreError(ValueError):
+    """A score is a configured secret, so its row must stay out."""
+
+
+def require_publishable_score(row: Mapping[str, object], extra_secrets: Sequence[str]) -> None:
+    """Refuse a row whose score is a configured secret. The one rule for all writers.
+
+    A score cannot be masked without changing the measurement, so the whole row stays out.
+    Only fields with the name of a score are checked, in the row and in each step. Values
+    calculated from a score, confidence, turn numbers, times, counters and exit codes are not.
+    A step without any known key is a journal line that was copied whole. Its names say nothing,
+    so there every number at the top level is checked, except a turn number and an exit code.
+    The message names the field, never the value.
+    """
+    steps = [_as_dict(step) or {} for step in _as_list(row.get("tool_trace")) or []]
+    for place, fields in (("", row), *(("tool_trace[].", step) for step in steps)):
+        copied_whole = bool(place) and not any(key in fields for key in _JOURNAL_KEYS)
+        for name, value in fields.items():
+            if not _is_score_name(name) and not (
+                copied_whole
+                and isinstance(value, int | float)
+                and _snake(name) not in ("turn", "exit_code")
+            ):
+                continue
+            if any(_is_secret_number(number, extra_secrets) for number in _numbers(value)):
+                safe_name = redact_secrets(name, extra_secrets)[:80]
+                raise SecretScoreError(f"its {place}{safe_name} holds a configured secret")
+
+
+class RedactedRow(NamedTuple):
+    witness_meta: dict[str, object]
+    patch_diff: str
+    evidence: TraceEvidence
+
+
+def redact_trace_row(
+    row: Mapping[str, object], evidence: TraceEvidence, extra_secrets: Sequence[str]
+) -> RedactedRow:
+    """What is left of a checked row after redaction. The one rule for all readers.
+
+    ``check_trace_row`` compared the raw values, but redaction can change or drop one of them.
+    Raise ``ValueError`` if the metadata is then invalid. If the patch changes, the receipts
+    are for a text that the reader does not have, so they prove nothing about it.
+    """
+    require_publishable_score(row, extra_secrets)
+
+    def redact(value: object) -> object:
+        return _redact_obj(value, extra_secrets, max_str_chars=sys.maxsize)
+
+    raw_meta = cast(dict[str, object], row["witness_meta"])
+    meta = cast(dict[str, object], redact(raw_meta))
+    merge_metadata(meta, {k: redact(row[k]) for k in METADATA_KEYS if k in row}, METADATA_KEYS)
+    meta["security_acceptance"] = raw_meta["security_acceptance"]
+    patch = redact_secrets(cast(str, row["patch_diff"]), extra_secrets)
+    if patch != row["patch_diff"]:
+        level = min(evidence.level, int(EvidenceLevel.LIMITED))
+        evidence = evidence._replace(level=level, key_check="unsigned")
+    return RedactedRow(meta, patch, evidence)
+
+
+def _repeats(values: Iterable[str | None]) -> bool:
+    known = [value for value in values if value is not None]
+    return len(set(known)) != len(known)
 
 
 def _is_finite_float(value: object) -> bool:
@@ -991,8 +1711,11 @@ class HarvestConfig:
     max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES
     max_trace_events: int = DEFAULT_MAX_TRACE_EVENTS
     max_trace_field_chars: int = DEFAULT_MAX_TRACE_FIELD_CHARS
+    # With keys, every positive record must be signed by one of them.
+    trusted_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        require_witness_keys(self.trusted_keys)
         if self.baseline_metric is not None and not _is_finite_float(self.baseline_metric):
             raise ValueError(f"baseline_metric must be finite, got {self.baseline_metric!r}")
         if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
@@ -1070,8 +1793,17 @@ class HarvestedTrace:
     trajectory_steps_dropped: bool = False
     provenance_incomplete: bool = False
     ancestor_evidence_incomplete: bool = False
+    # The counted receipts, unchanged except for host telemetry, which no ID or signature covers.
+    witness_receipts: tuple[dict[str, object], ...] = ()
+    witness_key_check: KeyCheck = "unsigned"
+    # The direction that chose the metric, or None if neither problem nor config stated one.
+    direction: DirectionKind | None = None
 
     def __post_init__(self) -> None:
+        if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
+            raise ValueError("invalid direction")
+        if self.witness_key_check not in KEY_CHECKS:
+            raise ValueError("invalid witness_key_check")
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported schema_version: {self.schema_version!r}")
         if not self.record_id or not self.run_id or not self.problem_id or not self.attempt_id:
@@ -1108,14 +1840,7 @@ class HarvestedTrace:
         if not _is_finite_float(self.reward) or not (-1.0 <= self.reward <= 1.0):
             raise ValueError(f"reward must be finite and in [-1.0, 1.0], got {self.reward!r}")
         if self.split in ("sft_positive", "rlvr_positive"):
-            if not self.patch_diff.strip():
-                raise ValueError(f"vacuous patch_diff is forbidden in split {self.split!r}")
-            if self.receipt_id is None:
-                raise ValueError(f"receipt_id is required in split {self.split!r}")
-            if self.verdict != Verdict.PASS.value:
-                raise ValueError(f"verdict must be 'pass' in split {self.split!r}")
-            if self.witness_meta.get("security_acceptance") is not True:
-                raise ValueError(f"security_acceptance must be True in split {self.split!r}")
+            _check_positive_fields(vars(self))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1138,6 +1863,7 @@ class HarvestedTrace:
             "metric": self.metric,
             "baseline_metric": self.baseline_metric,
             "delta_pct": self.delta_pct,
+            "direction": self.direction,
             "reward": self.reward,
             "patch_diff": self.patch_diff,
             "tool_trace": [dict(entry) for entry in self.tool_trace],
@@ -1145,10 +1871,23 @@ class HarvestedTrace:
             "provenance_incomplete": self.provenance_incomplete,
             "ancestor_evidence_incomplete": self.ancestor_evidence_incomplete,
             "witness_meta": dict(self.witness_meta),
+            "witness_receipts": [dict(receipt) for receipt in self.witness_receipts],
+            "witness_key_check": self.witness_key_check,
         }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False)
+
+
+def key_check_summary(counts: Mapping[KeyCheck, int]) -> dict[str, object]:
+    """The weakest key check among positive records, what it means, and the counts."""
+    present: list[KeyCheck] = [check for check in KEY_CHECKS if counts.get(check)]
+    weakest = present[0] if present else None
+    return {
+        "witness_key_check": weakest,
+        "witness_key_check_note": KEY_CHECK_NOTES[weakest] if weakest else "No positive records.",
+        "witness_key_checks": {check: counts.get(check, 0) for check in KEY_CHECKS},
+    }
 
 
 @dataclass(frozen=True)
@@ -1161,9 +1900,12 @@ class HarvestReport:
     or prior row among these inputs. It is not an exclusion count. Use this
     figure to check ledger coverage: a failed parent may be known here yet
     absent from the bridge because the parent was not exported.
+    ``witness_key_checks`` counts the positive records of the output, including
+    those kept from an earlier harvest, by how their signers were checked now.
     """
 
     runs_scanned: int = 0
+    runs_without_gap_tracking: int = 0
     records_written: int = 0
     sft_positive: int = 0
     rlvr_positive: int = 0
@@ -1178,11 +1920,14 @@ class HarvestReport:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
+    witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
 
     def to_dict(self) -> dict[str, object]:
         return {
+            **key_check_summary(self.witness_key_checks),
             "schema_version": self.schema_version,
             "runs_scanned": self.runs_scanned,
+            "runs_without_gap_tracking": self.runs_without_gap_tracking,
             "quarantined": self.quarantined,
             "quarantined_descendants": self.quarantined_descendants,
             "unknown_parents": self.unknown_parents,
@@ -1206,6 +1951,7 @@ class _MutableCounters:
     sft_positive: int = 0
     rlvr_positive: int = 0
     rlvr_negative: int = 0
+    runs_without_gap_tracking: int = 0
     duplicates_skipped: Counter[str] = field(default_factory=Counter[str])
     rejected_vacuous: Counter[str] = field(default_factory=Counter[str])
     rejected_unverified: Counter[str] = field(default_factory=Counter[str])
@@ -1217,6 +1963,9 @@ class _MutableCounters:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=dict[str, int])
+    key_checks: Counter[KeyCheck] = field(default_factory=Counter[KeyCheck])
+    # What the problem records of the input state, by the problem_id as it is exported.
+    directions: dict[str, set[DirectionKind]] = field(default_factory=dict[str, set[DirectionKind]])
 
     def freeze(self) -> HarvestReport:
         # A restriction discovered in a later run supersedes earlier gate
@@ -1230,6 +1979,7 @@ class _MutableCounters:
 
         return HarvestReport(
             runs_scanned=self.runs_scanned,
+            runs_without_gap_tracking=self.runs_without_gap_tracking,
             quarantined=self.quarantined,
             quarantined_descendants=self.quarantined_descendants,
             unknown_parents=self.unknown_parents,
@@ -1243,6 +1993,7 @@ class _MutableCounters:
             rejected_unverified=remaining(self.rejected_unverified),
             skipped_corrupt=self.skipped_corrupt,
             unverified_transcripts=self.unverified_transcripts,
+            witness_key_checks=dict(self.key_checks),
         )
 
 
@@ -1261,9 +2012,29 @@ class _ParsedReceipt:
     environment_digest: str | None
 
     provenance: dict[str, set[str]]
+    # The stored proof fields as they are, and the whole record if it is intact.
+    proof: dict[str, object]
+    receipt: VerificationReceipt | None
+
+    def support(self, trusted_keys: tuple[str, ...]) -> tuple[int, KeyCheck] | None:
+        """What this record proves, or None if it carries proof that does not hold."""
+        if self.receipt is not None:
+            return _support(self.receipt, trusted_keys)
+        malformed = any(not isinstance(self.proof[key], str | None) for key in _PROOF_FIELDS[:4])
+        if malformed or any(self.proof[key] is not None for key in _PROOF_FIELDS[4:]):
+            return None
+        return min(self.evidence_level, int(EvidenceLevel.LIMITED)), "unsigned"
+
+    @property
+    def plain(self) -> bool:
+        """An unsigned development record, without any proof field or higher claim."""
+        return self.evidence_level <= EvidenceLevel.LIMITED and all(
+            self.proof[key] is None for key in _PROOF_FIELDS[4:]
+        )
 
     def evidence_signature(self) -> tuple[object, ...]:
         return (
+            json.dumps(self.proof, sort_keys=True),
             self.attempt_id,
             self.problem_id,
             self.verdict,
@@ -1300,6 +2071,8 @@ class _ProblemMeta:
     direction: DirectionKind
     baseline_metric: float | None
     base_sha: str | None
+    command_sha256: str | None
+    direction_stated: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1339,6 +2112,7 @@ class _TelemetryIndex:
     def __init__(self) -> None:
         self.run_id: str | None = None
         self.has_multiple_runs: bool = False
+        self.tracked: bool = False
         self.attempt_to_rollout: dict[str, str] = {}
         self.rollout_to_attempt: dict[str, str] = {}
         self.ambiguous_rollouts: set[str] = set()
@@ -1354,6 +2128,12 @@ class _TelemetryIndex:
         self.model_by_rollout: dict[str, str] = {}
         self.trace_by_rollout: dict[str, list[_TaggedTraceEntry]] = {}
         self.trace_by_attempt: dict[str, list[_TaggedTraceEntry]] = {}
+
+
+def _decode_line(raw: bytes, source: str) -> str:
+    with contextlib.suppress(UnicodeDecodeError):  # That error holds the whole line.
+        return raw.decode("utf-8").strip()
+    raise ValueError(f"{source}: invalid UTF-8")
 
 
 def _read_text_nofollow(path: Path, *, max_bytes: int = _MAX_READ_FILE_BYTES) -> str:
@@ -1464,11 +2244,22 @@ def _load_problems(
                 continue
 
         base_sha = _as_nonempty_str(obj.get("base_sha"))
+        if base_sha is None and "base_sha" in obj:  # Blank or null is not absent.
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
+        words = _as_list(verifier.get("command")) if verifier is not None else None
+        command = [word for word in words or () if isinstance(word, str)]
         meta = _ProblemMeta(
             problem_id=problem_id,
             direction=direction,
             baseline_metric=baseline,
             base_sha=base_sha,
+            command_sha256=sha256_text(shlex.join(command))
+            if words and len(command) == len(words)
+            else None,
+            direction_stated=raw_dir is not None,
         )
         if problem_id in corrupt_problems:
             continue
@@ -1522,6 +2313,9 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             counters.skipped_corrupt += 1
             continue
         base_sha = _as_nonempty_str(obj.get("base_sha"))
+        if base_sha is None and "base_sha" in obj:  # Blank or null is not absent.
+            counters.skipped_corrupt += 1
+            continue
         model_obj = _as_dict(obj.get("model"))
         model_id = _as_nonempty_str(model_obj.get("model_name")) if model_obj else None
         raw_meta = _as_dict(obj.get("metadata")) or {}
@@ -1579,6 +2373,15 @@ def _resolve_attempt_lineage(
     return direct_parent, root, tuple(ancestors)
 
 
+def _intact_receipt(obj: Mapping[str, object]) -> VerificationReceipt | None:
+    """The complete record, if its content matches its ID. Older ledgers hold partial ones."""
+    try:
+        receipt = _load_receipt(obj)
+        return receipt if receipt_id_matches_content(receipt) else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
     index = _ReceiptIndex()
     receipts_dir = ledger_dir / "receipts"
@@ -1618,7 +2421,7 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
         replayed_from_base_sha = (
             _as_nonempty_str(raw_replayed) if raw_replayed is not None else None
         )
-        replayed_invalid = raw_replayed is not None and replayed_from_base_sha is None
+        replayed_invalid = "replayed_from_base_sha" in obj and replayed_from_base_sha is None
 
         raw_env = obj.get("environment_digest")
         environment_digest = _as_nonempty_str(raw_env) if raw_env is not None else None
@@ -1664,6 +2467,8 @@ def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptInde
             replayed_from_base_sha=replayed_from_base_sha,
             environment_digest=environment_digest,
             provenance=_provenance(obj),
+            proof={key: obj.get(key) for key in _PROOF_FIELDS},
+            receipt=_intact_receipt(obj),
         )
 
         existing = index.by_id.get(receipt_id)
@@ -1998,7 +2803,7 @@ def _load_trajectory_steps(
             max_lines=MAX_JSONL_LINES,
             refuse_ancestor_symlinks=False,
         ):
-            line = raw_line.decode("utf-8").strip()
+            line = _decode_line(raw_line, f"{entry.name}:{line_no}")
             if not line:
                 continue
             try:
@@ -2381,6 +3186,7 @@ def _load_telemetry(
     attempt_run_ids: dict[str, set[str]] = {}
     model_candidates: dict[str, set[str]] = {}
     seen_event_run_ids: set[str] = set()
+    checks: dict[str | None, StreamCheck] = {}
     total_event_bytes = 0
 
     try:
@@ -2591,6 +3397,10 @@ def _load_telemetry(
 
                         row_run_id = _as_nonempty_str(row_run_raw)
                         ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
+                        # The column first: the store numbers events by it. None is one stream.
+                        checks.setdefault(row_run_id or ev_run_id, StreamCheck()).add(
+                            seq, kind_raw, payload
+                        )
                         if (
                             row_run_id is not None
                             and ev_run_id is not None
@@ -2699,6 +3509,17 @@ def _load_telemetry(
         raise ValueError(f"{db_path.name}: telemetry value exceeds maximum byte limit") from exc
     except sqlite3.DatabaseError as exc:
         raise ValueError("unreadable telemetry database") from exc
+
+    streams = [
+        check
+        for stream_id, check in checks.items()
+        if stream_id is None or expected_run_id in (None, stream_id)
+    ]
+    for check in streams:
+        # A lost event may have named a model that must not be trained on.
+        if check.gap or (check.lifecycle and check.fault()):
+            raise ValueError(f"{db_path.name}: {check.fault()}")
+    index.tracked = bool(streams) and all(check.tracked for check in streams)
 
     if index.run_id is None and not index.has_multiple_runs:
         if len(seen_event_run_ids) == 1:
@@ -2835,26 +3656,7 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
                 entry_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
 
                 normalized: dict[str, object] = {"source": "journal"}
-                for key in (
-                    "event",
-                    "kind",
-                    "turn",
-                    "call_id",
-                    "tool",
-                    "command_sha256",
-                    "executed",
-                    "exit_code",
-                    "action",
-                    "stop",
-                    "gate",
-                    "confidence",
-                    "reason",
-                    "passed",
-                    "escalated",
-                    "metric",
-                    "ts",
-                    "detail",
-                ):
+                for key in _JOURNAL_KEYS:
                     if key in obj:
                         normalized[key] = obj[key]
                 if len(normalized) == 1:
@@ -3067,6 +3869,9 @@ def _build_tool_trace(
             step["observation_complete"] = False
             step["observation_error"] = "transcript_mismatch"
 
+    # Check the original names of what is exported. Redaction can mask the name of a score.
+    selected = (steps + raw_entries)[: config.max_trace_events]
+    require_publishable_score({"tool_trace": selected}, effective_extras)
     return _redact_trace_entries(steps, raw_entries, config, effective_extras)
 
 
@@ -3231,7 +4036,7 @@ def _parse_positive_replicates(
     if payload is None or "replicates" not in payload or payload["replicates"] is None:
         return None, False
     val = _as_int(payload["replicates"])
-    if val is None or val < 1:
+    if val is None or not 1 <= val <= MAX_CONFIG_REPLICATES:
         return None, True
     return val, False
 
@@ -3311,7 +4116,7 @@ def _resolve_relay_batch_for_attempt(
     ``attempt`` references a missing, corrupt, or mismatched receipt, returns
     ``(None, True)``.
     """
-    touching_batches: list[list[str]] = []
+    touching_batches: list[Sequence[str]] = []
     for batch in problem_batches:
         touches = False
         for rid in batch:
@@ -3323,7 +4128,9 @@ def _resolve_relay_batch_for_attempt(
                 touches = True
                 break
         if touches:
-            touching_batches.append(list(batch))
+            if len(batch) > MAX_CONFIG_REPLICATES:
+                return None, True
+            touching_batches.append(batch)
 
     if not touching_batches:
         return None, False
@@ -3364,23 +4171,108 @@ def _resolve_relay_batch_for_attempt(
 
 
 def _check_batch_provenance_consistency(
-    samples: Sequence[_ParsedReceipt],
-    attempt: _ParsedAttempt,
+    samples: Sequence[_ParsedReceipt], attempt_base: str | None, problem_base: str | None
 ) -> bool:
-    """Verify ``replayed_from_base_sha`` and ``environment_digest`` consistency."""
+    """Verify ``replayed_from_base_sha`` and ``environment_digest`` consistency.
+
+    A receipt with a signature, any part of one or a level above ``LIMITED`` needs the same
+    base in the receipt, the attempt and the problem. Only for a plain development record
+    can one that is absent stay unknown.
+    """
+    if not all(r.plain for r in samples) and (attempt_base is None or problem_base is None):
+        return False
+    base_sha = attempt_base or problem_base
     replayed_shas = {r.replayed_from_base_sha for r in samples}
     if len(replayed_shas) > 1:
         return False
     sole_replayed = next(iter(replayed_shas))
-    if (
-        sole_replayed is not None
-        and attempt.base_sha is not None
-        and sole_replayed != attempt.base_sha
-    ):
+    if sole_replayed is None and not all(r.plain for r in samples):
+        return False
+    if sole_replayed is not None and base_sha is not None and sole_replayed != base_sha:
         return False
 
     env_digests = {r.environment_digest for r in samples}
     return len(env_digests) <= 1
+
+
+def _receipts_fit(
+    samples: Sequence[_ParsedReceipt], attempt: _ParsedAttempt, problem: _ProblemMeta | None
+) -> bool:
+    """Whether the receipts name this patch, one command, and each replay only once.
+
+    ``attempt_id`` is not signed, so a valid proof could be moved to another attempt.
+    """
+    patch = sha256_text(attempt.patch_diff)
+    # Stored values can have any JSON type, so compare their text.
+    commands = {json.dumps(r.proof["command_sha256"]) for r in samples}
+    commands.add(json.dumps(problem.command_sha256 if problem is not None else None))
+    return (
+        all(r.proof["patch_sha256"] in (None, patch) for r in samples)
+        and len(commands - {"null"}) <= 1
+        and not any(
+            _repeats(None if r.proof[key] is None else json.dumps(r.proof[key]) for r in samples)
+            for key in ("run_id", "request_nonce")
+        )
+    )
+
+
+# Measurements whose names ``credential_key`` takes for a credential. Exact names only, in the
+# spellings that ``_snake`` reads. Every other name that it flags withholds the receipt.
+_SAFE_METRIC_NAMES = frozenset(
+    {
+        "completion_tokens",
+        "cost_per_token",
+        "ms_per_token",
+        "tests_pass",
+        "token_throughput",
+        "tokens_per_second",
+        "total_tokens",
+        "verified_pass",
+    }
+)
+# ``credential_key`` does not split words that are written together.
+_JOINED_TOKEN_RE = re.compile(
+    r"(?:access|api|auth|bearer|client|discord|npm|oauth|refresh|session|user)token(?!s?iz)"
+)
+
+
+def _is_credential_metric(name: str) -> bool:
+    """Whether a metric name is a credential field, such as ``password`` or ``access tokens``."""
+    words = _snake(name)
+    if _JOINED_TOKEN_RE.search(words):
+        return True
+    return credential_key(_separated(name)) and words not in _SAFE_METRIC_NAMES
+
+
+def _is_withheld(receipt: Mapping[str, object], extra_secrets: Sequence[str]) -> bool:
+    """Whether a receipt holds a value that must not be published. The one rule for all rows.
+
+    Signed values cannot be masked, so the receipt is published as it is or not at all.
+    Metric names are free text, so they follow ``_is_credential_metric`` and not the rule
+    for field names.
+    """
+    metrics = _as_dict(receipt.get("metrics")) or {}
+    rest = {key: value for key, value in receipt.items() if key != "metrics"}
+    return (
+        any(redact_secrets(n, extra_secrets) != n or _is_credential_metric(n) for n in metrics)
+        or any(_is_secret_number(number, extra_secrets) for number in _numbers(receipt))
+        or _redact_obj(rest, extra_secrets, max_str_chars=MAX_CONFIG_TRACE_FIELD_CHARS) != rest
+    )
+
+
+def _portable_receipts(
+    samples: Sequence[_ParsedReceipt], extra_secrets: Sequence[str]
+) -> tuple[dict[str, object], ...]:
+    """The receipts as JSON, or none if one is incomplete or holds a secret."""
+    out: list[dict[str, object]] = []
+    for sample in samples:
+        if sample.receipt is None:
+            return ()
+        data = sample.receipt.model_copy(update={"host_telemetry": None}).model_dump(mode="json")
+        if _is_withheld(data, extra_secrets):
+            return ()
+        out.append(data)
+    return tuple(out)
 
 
 def _oracle_matches_receipt(
@@ -3430,6 +4322,7 @@ def _harvest_single_run(
     counters.quarantine.run = f"run:{counters.runs_scanned}"
     status = _load_status_metadata(run_dir, counters)
     telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
+    counters.runs_without_gap_tracking += not telemetry.tracked
     journals = _load_journals(run_dir, counters)
 
     ledger_root = run_dir / "ledger"
@@ -3437,6 +4330,10 @@ def _harvest_single_run(
         raise ValueError("symlinked ledger")
     with file_view(ledger_root) as ledger_dir:
         problems, corrupt_problems = _load_problems(ledger_dir, counters)
+        for problem_id, problem_meta in problems.items():
+            if problem_meta.direction_stated:
+                exported = redact_secrets(problem_id, effective_extras)
+                counters.directions.setdefault(exported, set()).add(problem_meta.direction)
         attempts = _load_attempts(ledger_dir, counters)
         receipt_index = _load_receipts(ledger_dir, counters)
         relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
@@ -3487,6 +4384,12 @@ def _harvest_single_run(
             continue
 
         problem_meta = problems.get(attempt.problem_id)
+        # An attempt on another base than its problem has no valid baseline or proof here.
+        problem_base = problem_meta.base_sha if problem_meta is not None else None
+        if None not in (problem_base, attempt.base_sha) and problem_base != attempt.base_sha:
+            counters.rejected_unverified[attempt_id] += 1
+            continue
+        base_sha = attempt.base_sha or problem_base
         direction: DirectionKind = (
             config.direction
             if config.direction is not None
@@ -3495,6 +4398,10 @@ def _harvest_single_run(
                 if problem_meta is not None
                 else MetricDirection.MINIMIZE.value
             )
+        )
+        # The fallback is a guess. Never pass it on as something that the ledger states.
+        direction_known = config.direction is not None or (
+            problem_meta is not None and problem_meta.direction_stated
         )
         baseline_metric = (
             config.baseline_metric
@@ -3639,7 +4546,9 @@ def _harvest_single_run(
                 telemetry_replicates > 1
                 and sole.verdict == Verdict.PASS.value
                 and sole.security_acceptance
-                and sole.evidence_level >= config.min_evidence_level
+                # A receipt that names its run is one replay, so refuse it before it is copied.
+                and sole.proof["run_id"] is None
+                and sole.proof["request_nonce"] is None
                 and sole.metric_value is not None
                 and not is_ambiguous_attempt
             ):
@@ -3658,6 +4567,9 @@ def _harvest_single_run(
                 and telemetry_replicates is not None
                 and telemetry_replicates != len(attempt_receipts)
             ):
+                counters.rejected_unverified[attempt_id] += 1
+                continue
+            if len(attempt_receipts) > MAX_CONFIG_REPLICATES:
                 counters.rejected_unverified[attempt_id] += 1
                 continue
             samples = list(attempt_receipts)
@@ -3710,7 +4622,6 @@ def _harvest_single_run(
         model_id = (
             redact_secrets(raw_model_id, effective_extras) if raw_model_id is not None else None
         )
-        base_sha = attempt.base_sha or (problem_meta.base_sha if problem_meta is not None else None)
 
         split: SplitKind | None = None
         final_verdict: str
@@ -3722,6 +4633,8 @@ def _harvest_single_run(
         final_delta_pct: float | None = None
         final_reward: float
         final_security_acceptance: bool
+        receipts_out: tuple[dict[str, object], ...] = ()
+        key_check: KeyCheck = "unsigned"
 
         if is_screen_rejected:
             if not config.include_negatives:
@@ -3764,9 +4677,33 @@ def _harvest_single_run(
                 counters.rejected_unverified[attempt_id] += 1
                 continue
 
-            if not _check_batch_provenance_consistency(samples, attempt):
+            # Compare first. A signature is expensive, and one record can stand for many replays.
+            if not _check_batch_provenance_consistency(
+                samples, attempt.base_sha, problem_base
+            ) or not _receipts_fit(samples, attempt, problem_meta):
                 counters.rejected_unverified[attempt_id] += 1
                 continue
+
+            distinct = list({r.receipt_id: r for r in samples}.values())
+            supports = [r.support(config.trusted_keys) for r in distinct]
+            proofs = [proof for proof in supports if proof is not None]
+            if len(proofs) != len(distinct):
+                counters.rejected_unverified[attempt_id] += 1
+                continue
+            # Later stages can check a proof only for the exact patch, base, command and direction.
+            if (
+                redacted_patch == raw_patch
+                and direction_known
+                and problem_meta is not None
+                and problem_meta.command_sha256 is not None
+                and all(r.replayed_from_base_sha == base_sha for r in distinct)
+            ):
+                receipts_out = _portable_receipts(distinct, effective_extras)
+            proven_level = min(level for level, _ in proofs)
+            if receipts_out:
+                key_check = weakest_key_check(check for _, check in proofs)
+            else:
+                proven_level = min(proven_level, int(EvidenceLevel.LIMITED))
 
             sole_verdict = next(iter(distinct_verdicts))
 
@@ -3804,7 +4741,7 @@ def _harvest_single_run(
                 split = "rlvr_negative"
                 final_verdict = Verdict.REJECTED_HOSTILE.value
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
@@ -3824,7 +4761,7 @@ def _harvest_single_run(
                 split = "rlvr_negative"
                 final_verdict = sole_verdict
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
@@ -3844,10 +4781,12 @@ def _harvest_single_run(
                 # Every replicate in the set must qualify; never drop bad replicates to pass quorum.
                 all_qualify = all(
                     r.security_acceptance
-                    and r.evidence_level >= config.min_evidence_level
+                    and proven_level >= config.min_evidence_level
                     and r.metric_value is not None
                     for r in samples
                 )
+                if config.trusted_keys and key_check != "pinned":
+                    all_qualify = False
                 if not all_qualify or len(samples) < config.min_replicates:
                     counters.rejected_unverified[attempt_id] += 1
                     continue
@@ -3857,7 +4796,7 @@ def _harvest_single_run(
                 )
                 final_verdict = Verdict.PASS.value
                 final_receipt_id = canonical.receipt_id
-                final_evidence_level = min(r.evidence_level for r in samples)
+                final_evidence_level = proven_level
                 final_replicates = len(samples)
                 final_metric = median_metric
                 final_security_acceptance = True
@@ -3932,21 +4871,32 @@ def _harvest_single_run(
         safe_base_sha = redact_secrets(base_sha, effective_extras) if base_sha is not None else None
         record_id = compute_record_id(safe_attempt_id, safe_receipt_id)
         verified_receipt_ids = frozenset(r.receipt_id for r in samples)
-        tool_trace = _build_tool_trace(
-            run_id=run_id,
-            attempt_id=attempt_id,
-            problem_id=attempt.problem_id,
-            rollout_id=rollout_id,
-            is_ambiguous_attempt=is_ambiguous_attempt,
-            ambiguous_rollouts=ambiguous_rollouts,
-            journals=journals,
-            telemetry=telemetry,
-            trajectory_steps=trajectory_steps,
-            verified_receipt_ids=verified_receipt_ids,
-            extra_secrets=effective_extras,
-            config=config,
-            counters=counters,
-        )
+        try:
+            tool_trace = _build_tool_trace(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                problem_id=attempt.problem_id,
+                rollout_id=rollout_id,
+                is_ambiguous_attempt=is_ambiguous_attempt,
+                ambiguous_rollouts=ambiguous_rollouts,
+                journals=journals,
+                telemetry=telemetry,
+                trajectory_steps=trajectory_steps,
+                verified_receipt_ids=verified_receipt_ids,
+                extra_secrets=effective_extras,
+                config=config,
+                counters=counters,
+            )
+            published = {
+                "metric": final_metric,
+                "baseline_metric": baseline_metric,
+                "delta_pct": final_delta_pct,
+                "tool_trace": list(tool_trace),
+            }
+            require_publishable_score(published, effective_extras)
+        except SecretScoreError:
+            counters.rejected_unverified[attempt_id] += 1
+            continue
         id_only = record_id in seen_record_ids and record_id not in counters.quarantine.traced_ids
         if id_only and _has_closed_turn(trajectory_steps.get((attempt_id, attempt.problem_id), ())):
             # The ID hashes the attempt and receipt, not the trajectory. A
@@ -4022,7 +4972,23 @@ def _harvest_single_run(
             parent_attempt_id=safe_parent_id,
             root_attempt_id=safe_root_id,
             lineage_attempt_ids=safe_lineage_ids,
+            witness_receipts=receipts_out,
+            witness_key_check=key_check,
+            direction=direction if direction_known else None,
         )
+        if (
+            receipts_out
+            and not config.trusted_keys
+            and config.min_evidence_level <= EvidenceLevel.LIMITED
+            and len(trace.to_json().encode()) > _MAX_RECORD_BYTES
+        ):
+            # Receipts must not push a record over the line limit that it met without them.
+            trace = replace(
+                trace,
+                witness_receipts=(),
+                witness_key_check="unsigned",
+                evidence_level=min(final_evidence_level, int(EvidenceLevel.LIMITED)),
+            )
 
         seen_record_ids.add(record_id)
         counters.quarantine.traced_ids.add(record_id)
@@ -4033,10 +4999,13 @@ def _harvest_single_run(
     return traces
 
 
-def _resolve_effective_extras(config: HarvestConfig) -> tuple[str, ...]:
-    if not config.extra_secrets_files:
-        return config.extra_secrets
-    return (*config.extra_secrets, *load_secrets_from_files(config.extra_secrets_files))
+def _with_secrets_loaded(config: HarvestConfig | None) -> HarvestConfig:
+    """Read the secrets files once and first, so that every later step and error knows them."""
+    cfg = config or HarvestConfig()
+    if not cfg.extra_secrets_files:
+        return cfg
+    secrets = (*cfg.extra_secrets, *load_secret_files(cfg.extra_secrets_files))
+    return replace(cfg, extra_secrets=secrets, extra_secrets_files=())
 
 
 def _finish_harvest(
@@ -4100,6 +5069,8 @@ def _finish_harvest(
             )
         )
         counters.records_written += 1
+        if trace.split != "rlvr_negative":
+            counters.key_checks[trace.witness_key_check] += 1
         if trace.split == "sft_positive":
             counters.sft_positive += 1
         elif trace.split == "rlvr_positive":
@@ -4116,14 +5087,12 @@ def harvest_run(
     seen_record_ids: set[str] | None = None,
 ) -> tuple[list[HarvestedTrace], HarvestReport]:
     """Harvest verified traces from a single completed SwarmLab run directory."""
-    cfg = config or HarvestConfig()
-    effective_extras = _resolve_effective_extras(cfg)
+    cfg = _with_secrets_loaded(config)
     seen = set(seen_record_ids or ())
     counters = _MutableCounters()
-    traces = _harvest_single_run(
-        Path(run_dir), cfg, seen, counters, effective_extras=effective_extras
+    kept = call_with_safe_errors(
+        lambda: _collect_runs([run_dir], cfg, seen, counters), cfg.extra_secrets
     )
-    kept = _finish_harvest(traces, counters, effective_extras)
     if seen_record_ids is not None:
         seen_record_ids.update(trace.record_id for trace in kept)
     return kept, counters.freeze()
@@ -4138,7 +5107,10 @@ def harvest_runs(
     """Harvest verified traces across multiple run directories with deduplication."""
     counters = _MutableCounters()
     seen = {rid for rid in existing_record_ids if rid}
-    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen, counters)
+    cfg = _with_secrets_loaded(config)
+    traces = call_with_safe_errors(
+        lambda: _collect_runs(run_dirs, cfg, seen, counters), cfg.extra_secrets
+    )
     return traces, counters.freeze()
 
 
@@ -4147,14 +5119,13 @@ def _collect_runs(
 ) -> list[HarvestedTrace]:
     if len(run_dirs) > MAX_RUN_DIRS:
         raise ValueError(f"too many run directories ({len(run_dirs)} > {MAX_RUN_DIRS})")
-    effective_extras = _resolve_effective_extras(cfg)
     all_traces: list[HarvestedTrace] = []
     for raw_dir in run_dirs:
         traces = _harvest_single_run(
-            Path(raw_dir), cfg, seen, counters, effective_extras=effective_extras
+            Path(raw_dir), cfg, seen, counters, effective_extras=cfg.extra_secrets
         )
         all_traces.extend(traces)
-    return _finish_harvest(all_traces, counters, effective_extras)
+    return _finish_harvest(all_traces, counters, cfg.extra_secrets)
 
 
 def _load_record_index_file(
@@ -4177,7 +5148,7 @@ def _load_record_index_file(
         max_lines=MAX_JSONL_LINES,
         refuse_ancestor_symlinks=False,
     ):
-        line = raw_line.decode("utf-8").strip()
+        line = _decode_line(raw_line, f"{path.name}:{line_no}")
         if not line:
             continue
         if line.startswith("{"):
@@ -4253,6 +5224,92 @@ def _atomic_write_text(target: Path, payload: str) -> None:
     write_file_atomic(target, payload.encode("utf-8"), mode=0o644, refuse_ancestor_symlinks=True)
 
 
+def _check_retained_row(
+    row: Mapping[str, object], cfg: HarvestConfig, directions: Mapping[str, set[DirectionKind]]
+) -> KeyCheck | None:
+    """Check a row that an append keeps. Return its key check if it counts as positive.
+
+    Rows are never rewritten. A row must be valid and confirm what it says under the current
+    keys, direction and redaction, as in the bridge. Otherwise the append is refused. The direction is
+    that of the config, else the one that the input states for the problem. Three kinds stay
+    without counting if the bridge cannot use them: a row from before ``witness_receipts``
+    and ``witness_key_check``, with neither, a row without receipts whose ``attempt_id`` was
+    lost or masked, and a row that lost its ``tool_trace``, which is marked as a loss. With
+    pinned keys every positive row must be pinned and complete.
+    """
+    # A record ID is a hash, but it can contain a short secret.
+    record = f"existing record {redact_secrets(str(row.get('record_id')), cfg.extra_secrets)}"
+    try:  # For every kept row, also one that does not count.
+        require_publishable_score(row, cfg.extra_secrets)
+    except ValueError as exc:
+        raise ValueError(
+            f"{record} cannot be kept: {exc}; harvest all runs into a new file"
+        ) from exc
+    positive = row.get("split") in ("sft_positive", "rlvr_positive")
+    old = "witness_receipts" not in row and "witness_key_check" not in row
+    owner = row.get("attempt_id")
+    lost = {name for name in ("attempt_id", "tool_trace") if name not in row}
+    if (
+        isinstance(owner, str)
+        and _REDACTED in owner
+        and row.get("record_id") != compute_record_id(owner, _as_str(row.get("receipt_id")))
+    ):
+        lost.add("attempt_id")
+    known: set[DirectionKind] = directions.get(_as_str(row.get("problem_id")) or "", set())
+    if cfg.direction is not None:
+        known = {cfg.direction}
+    direction: DirectionKind | None = next(iter(known)) if len(known) == 1 else None
+    key_check: KeyCheck = "unsigned"
+    counts = positive and not lost
+    try:
+        check_trace_row(row, lost=lost)
+        if positive:
+            _check_positive_fields(row)
+        found = trace_evidence(row, cfg.trusted_keys, direction)
+        if found.direction is not None and known - {found.direction}:
+            raise ValueError(f"its direction {found.direction} contradicts that of the problem")
+        if redact_trace_row(row, found, cfg.extra_secrets).evidence != found:
+            raise ValueError("the current redaction changes its patch, so its proof is lost")
+        receipts = cast(list[Mapping[str, object]], row.get("witness_receipts") or [])
+        if any(_is_withheld(receipt, cfg.extra_secrets) for receipt in receipts):
+            raise ValueError(
+                "its receipts hold a value that the current redaction withholds; "
+                "harvest all runs into a new file"
+            )
+    except ValueError as exc:
+        if not old:
+            raise ValueError(f"{record} cannot be kept: {exc}") from exc
+        counts = False
+    else:
+        key_check = found.key_check
+        if not old:
+            if not positive and row.get("verdict") == Verdict.PASS.value:
+                raise ValueError(f"{record} has a split that contradicts its verdict")
+            if (
+                found.level > EvidenceLevel.LIMITED
+                and found.direction is direction is None
+                and len(found.fits) == 1
+            ):
+                raise ValueError(
+                    f"{record} has a metric that fits one direction only; set --direction"
+                )
+            if row.get("witness_key_check") == key_check and row["evidence_level"] != found.level:
+                raise ValueError(f"{record} has an evidence_level that its receipts do not prove")
+    if row.get("witness_key_check", "unsigned") != key_check or (
+        positive and cfg.trusted_keys and key_check != "pinned"
+    ):
+        raise ValueError(
+            f"{record} does not fit the current Witness key check ({key_check}); append with the "
+            "same --witness-pubkey values as before, or harvest all runs into a new file"
+        )
+    if positive and cfg.trusted_keys and lost:
+        raise ValueError(
+            f"{record} has lost its {', '.join(sorted(lost))} and cannot count as pinned; "
+            "harvest all runs into a new file"
+        )
+    return key_check if counts else None
+
+
 def harvest_to_jsonl(
     run_dirs: Sequence[Path | str],
     out_path: Path | str,
@@ -4291,7 +5348,24 @@ def harvest_to_jsonl(
     Reharvest rows from before 4c91d9f: their missing witness model names can
     make turn provenance incomplete on append.
     """
-    target = Path(out_path)
+    cfg = _with_secrets_loaded(config)
+
+    def run() -> HarvestReport:
+        return _harvest_to_jsonl(
+            run_dirs, Path(out_path), cfg, existing_index, append_dedup, report_json
+        )
+
+    return call_with_safe_errors(run, cfg.extra_secrets)
+
+
+def _harvest_to_jsonl(
+    run_dirs: Sequence[Path | str],
+    target: Path,
+    cfg: HarvestConfig,
+    existing_index: Path | str | None,
+    append_dedup: bool,
+    report_json: Path | str | None,
+) -> HarvestReport:
     _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
@@ -4320,7 +5394,7 @@ def harvest_to_jsonl(
         )
         seen_ids.update(out_ids)
 
-    traces = _collect_runs(run_dirs, config or HarvestConfig(), seen_ids, counters)
+    traces = _collect_runs(run_dirs, cfg, seen_ids, counters)
     retained: list[str] = []
     for rid, line in zip(quarantine.prior_ids, preserved_lines, strict=True):
         if ("record", rid) in quarantine.blocked:
@@ -4328,6 +5402,9 @@ def harvest_to_jsonl(
         # Record known losses even on legacy rows, but never backfill false.
         prior = cast(dict[str, object], loads_strict_json(line, object_pairs_hook=_unique_fields))
         aid = (_as_str(prior.get("attempt_id")) or "").strip()
+        key_check = _check_retained_row(prior, cfg, counters.directions)
+        if key_check is not None:
+            counters.key_checks[key_check] += 1
         evidence = quarantine.evidence[("record", rid)]
         updates = {
             key: True
@@ -4356,7 +5433,7 @@ def harvest_to_jsonl(
     report = counters.freeze()
 
     output_lines = [*retained, *(trace.to_json() for trace in traces)]
-    if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):
+    if any(len(line.encode()) > _MAX_RECORD_BYTES for line in output_lines):
         raise ValueError("harvest record exceeds line limit")
     serialized = ("\n".join(output_lines) + "\n") if output_lines else ""
     _atomic_write_text(target, serialized)
@@ -4374,7 +5451,8 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for ``python3 -m swarmlab.rlvr.trace_harvester``."""
     parser = argparse.ArgumentParser(
         prog="swarmlab.rlvr.trace_harvester",
-        description="Harvest verified, secret-redacted RLVR and SFT traces from SwarmLab run directories.",
+        description="Harvest secret-redacted RLVR and SFT traces from SwarmLab run directories. "
+        "The report says how the Witness signatures of positive records were checked.",
     )
     parser.add_argument(
         "--run-dir",
@@ -4436,7 +5514,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--append-dedup",
         action="store_true",
-        help="Load existing record_ids from --out and preserve existing records while appending new ones.",
+        help="Load existing record_ids from --out and preserve existing records while appending new "
+        "ones. Refused if an existing record does not match its own receipts under the current "
+        "--witness-pubkey and --direction values.",
     )
     parser.add_argument(
         "--extra-secret",
@@ -4471,6 +5551,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum character length for individual string fields inside tool_trace entries.",
     )
     parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        metavar="HEX",
+        help="Trusted Witness key, 64 lowercase hex (repeatable). Positive records must then be "
+        "signed by one of them. Without it: " + KEY_CHECK_NOTES["unpinned"],
+    )
+    parser.add_argument(
         "--report-json",
         default=None,
         help="Optional path to write the structured HarvestReport JSON.",
@@ -4496,6 +5584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_patch_bytes=cast(int, args.max_patch_bytes),
             max_trace_events=cast(int, args.max_trace_events),
             max_trace_field_chars=cast(int, args.max_trace_field_chars),
+            trusted_keys=tuple(cast(list[str], args.witness_pubkey)),
         )
         report = harvest_to_jsonl(
             run_dirs=cast(list[str], args.run_dirs),

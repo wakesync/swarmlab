@@ -30,9 +30,10 @@ from swarmlab.mcp.receipts import McpReceipt, load_receipt
 ClaimResult = Literal["started", "busy", "not_queued"]
 
 SCHEMA_VERSION = 2
-# Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, so a batch
-# stays near 24 MiB.
+# Rows that pending() loads at once. A 256 KiB patch can grow sixfold in JSON, and the replicates
+# of a timed result take up to MAX_QUORUM_BYTES, so a batch stays near 40 MiB.
 PENDING_BATCH = 16
+MAX_QUORUM_BYTES = 1024 * 1024
 _MAX_ROWID = 2**63 - 1
 _HOUR = 3600.0
 _SCHEMA = (
@@ -65,8 +66,10 @@ _WRITE_ACTIONS = frozenset(
     {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE}
 )
 _SUBMISSION_SQL = (
-    "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at, s.attempt_json,"
-    " l.pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
+    # As bytes: one text that is not UTF-8 would fail the query for all rows.
+    "SELECT s.submission_id, s.lease_id, s.patch_sha256, s.revealed_at,"
+    " CAST(s.attempt_json AS BLOB) AS attempt_json,"
+    " CAST(l.pending_json AS BLOB) AS pending_json, l.worker_id, l.heartbeat_at, l.expires_at, s.witness_attempts,"
     " l.bounty_id, l.contributor_id, l.state, c.commit_hash, c.rowid AS position,"
     " r.receipt_json"
     " FROM submissions s JOIN leases l USING (lease_id)"
@@ -122,6 +125,14 @@ class ArenaRow:
     security_accepted_advances: int
 
 
+def _json_text(raw: bytes) -> str:
+    """The stored JSON. Bytes that are not UTF-8 become an empty text, which no model accepts."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
 def _submission(row: sqlite3.Row) -> Submission:
     raw = row["receipt_json"]
     return Submission(
@@ -133,7 +144,7 @@ def _submission(row: sqlite3.Row) -> Submission:
         commit_hash=str(row["commit_hash"]),
         patch_sha256=str(row["patch_sha256"]),
         revealed_at=float(row["revealed_at"]),
-        attempt_json=None if row["attempt_json"] is None else str(row["attempt_json"]),
+        attempt_json=None if row["attempt_json"] is None else _json_text(row["attempt_json"]),
         witness_attempts=int(row["witness_attempts"]),
         worker_id=row["worker_id"],
         heartbeat_at=row["heartbeat_at"],
@@ -595,7 +606,10 @@ class McpStore:
                 " AND c.rowid <= ? ORDER BY c.rowid LIMIT ?) ORDER BY c.rowid",
                 (after, until, PENDING_BATCH),
             ).fetchall()
-            return [(int(r["position"]), _submission(r), str(r["pending_json"])) for r in rows]
+            return [
+                (int(r["position"]), _submission(r), _json_text(r["pending_json"] or b""))
+                for r in rows
+            ]
 
     def note_witness_failure(self, sub: Submission) -> int:
         with self._tx() as conn:

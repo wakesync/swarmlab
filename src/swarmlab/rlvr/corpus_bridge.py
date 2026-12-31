@@ -50,6 +50,12 @@ Security and quality invariants:
 - Positive traces require canonical ``witness_meta["security_acceptance"] is True``,
   a finite measured ``metric``, ``replicates >= min_replicates``,
   ``evidence_level >= min_evidence_level``, and ``verdict == "pass"``.
+- A trace is not signed, so its ``evidence_level`` is only an upper limit. Above
+  ``LIMITED`` it counts only if the trace carries valid ``witness_receipts`` for its exact
+  patch. Traces from before that field count as at most ``LIMITED``.
+- ``witness_key_check`` in the rows, manifest and report is computed here, never copied
+  from a trace. Without ``--witness-pubkey`` a signature shows that a receipt is intact,
+  not who signed it. The verifier command is not in a trace and is checked at harvest only.
 - Authoritative optimization direction is resolved strictly from gate-eligible
   records (and optional ``BridgeConfig.direction`` / ``--direction``); conflicting
   directions or ambiguous zero-baseline records without authoritative direction
@@ -81,6 +87,7 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -104,7 +111,6 @@ from swarmlab.rlvr._secret_guard import (
     classify_credential_key,
     detect_credential,
     detect_in_object,
-    load_secrets_from_files,
     redact_context_field,
     redact_secrets,
     split_and_redact_prompt,
@@ -116,13 +122,24 @@ from swarmlab.rlvr.trace_harvester import (
     DEFAULT_MIN_EVIDENCE_LEVEL,
     DEFAULT_MIN_REPLICATES,
     DEFAULT_NOISE_FLOOR_RATIO,
-    SCHEMA_VERSION,
+    KEY_CHECK_NOTES,
+    KEY_CHECKS,
+    PROVENANCE_KEYS,
     DirectionKind,
+    KeyCheck,
     QuarantineLimitError,
     QuarantineLineage,
     SplitKind,
-    compute_record_id,
+    call_with_safe_errors,
+    check_trace_row,
     is_gym_quarantined,
+    key_check_summary,
+    load_secret_files,
+    merge_metadata,
+    redact_trace_row,
+    require_witness_keys,
+    trace_evidence,
+    weakest_key_check,
 )
 
 __all__ = [
@@ -154,11 +171,9 @@ _DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = sys.maxsize
 
 type DatasetSplit = Literal["train", "val"]
 
-_VALID_SPLITS: Final[frozenset[str]] = frozenset({"sft_positive", "rlvr_positive", "rlvr_negative"})
 _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(
     {MetricDirection.MINIMIZE.value, MetricDirection.MAXIMIZE.value}
 )
-_VALID_VERDICTS: Final[frozenset[str]] = frozenset({*(v.value for v in Verdict), "screen_rejected"})
 _DISALLOWED_TRAINING_VERDICTS: Final[frozenset[str]] = frozenset(
     {Verdict.ERROR.value, Verdict.TIMEOUT.value}
 )
@@ -189,10 +204,6 @@ def _as_list(value: object) -> list[object] | None:
     if isinstance(value, list):
         return cast(list[object], value)
     return None
-
-
-def _as_nonempty_str(value: object) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
 
 
 def _reject_non_finite_constant(_token: str) -> object:
@@ -293,18 +304,49 @@ def _paths_collide(left: Path, right: Path) -> bool:
     return False
 
 
-def _open_input_stream_nofollow(path: Path, *, max_bytes: int) -> BinaryIO:
-    _refuse_symlinks_in_path(path)
+_OUTPUT_NAMES = (
+    "sft_train.jsonl",
+    "sft_val.jsonl",
+    "dpo_train.jsonl",
+    "dpo_val.jsonl",
+    "rlvr_tasks.jsonl",
+    "manifest.json",
+)
+
+
+def _refuse_symlinks(path: Path, label: str) -> None:
+    """Refuse a symlink in ``path``. The error names ``label``, not the path."""
+    with contextlib.suppress(ValueError):
+        _refuse_symlinks_in_path(path)
+        return
+    raise ValueError(f"refusing symlink in the path of the {label}")
+
+
+def _refuse_symlink_loop(path: Path, label: str) -> None:
+    with contextlib.suppress(RuntimeError):
+        path.resolve(strict=False)
+        return
+    raise ValueError(f"symlink loop in the {label}")
+
+
+def _open_input_stream_nofollow(path: Path, name: str, *, max_bytes: int) -> BinaryIO:
+    """Open an input. Errors show its redacted ``name`` and keep no cause with the path."""
+    _refuse_symlinks(path, f"input file {name}")
     try:
         return open_bounded_regular_stream(
             path, max_bytes=max_bytes, refuse_ancestor_symlinks=False
         )
     except OSError as exc:
-        raise ValueError(f"unable to open input file {path}: {exc}") from exc
+        reason = exc.strerror or "os error"
+    except ValueError as exc:
+        reason = str(exc).replace(path.name, name)
+    raise ValueError(f"unable to open input file {name}: {reason}")
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> str:
-    return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
+    with contextlib.suppress(ValueError):  # Only for an unusable path, which its text names.
+        return write_file_atomic(target, data, mode=0o644, refuse_ancestor_symlinks=True)
+    raise ValueError(f"unusable output path for {target.name}")
 
 
 @dataclass(frozen=True)
@@ -323,8 +365,11 @@ class BridgeConfig:
     include_dpo: bool = False
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
+    # With keys, every positive record must be signed by one of them.
+    trusted_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        require_witness_keys(self.trusted_keys)
         if not _is_finite_number(self.val_ratio) or not (0.0 <= self.val_ratio <= 0.5):
             raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {self.val_ratio!r}")
         if type(self.min_replicates) is not int or not (
@@ -373,6 +418,9 @@ class BridgeConfig:
             "extra_secrets_files_count": len(self.extra_secrets_files),
             "max_file_bytes": self.max_file_bytes,
             "max_line_bytes": self.max_line_bytes,
+            "trusted_witness_keys_sha256": sorted(
+                hashlib.sha256(bytes.fromhex(key)).hexdigest() for key in self.trusted_keys
+            ),
         }
 
 
@@ -397,7 +445,7 @@ class BridgeReport:
     rlvr_tasks_count: int
     counts_by_problem: dict[str, dict[str, int]]
     counts_by_model: dict[str, int]
-    manifest_path: str
+    manifest_path: str  # Redacted, only for display. The file is in the output directory.
     manifest_sha256: str
     chat_drops_by_reason: dict[str, int]
     chat_drops_by_source_split: dict[str, int]
@@ -418,9 +466,11 @@ class BridgeReport:
     quarantined_descendants: int = 0
     unknown_parents: int = 0
     quarantined_descendants_by_problem: dict[str, int] = field(default_factory=_empty_reason_counts)
+    witness_key_checks: dict[KeyCheck, int] = field(default_factory=dict[KeyCheck, int])
 
     def to_dict(self) -> dict[str, object]:
         return {
+            **key_check_summary(self.witness_key_checks),
             "schema_version": self.schema_version,
             "records_read": self.records_read,
             "records_valid": self.records_valid,
@@ -489,6 +539,8 @@ class _ParsedTrace:
     root_attempt_id: str | None = None
     lineage_attempt_ids: tuple[str, ...] = ()
     has_lineage: bool = False
+    key_check: KeyCheck = "unsigned"
+    fits: frozenset[DirectionKind] = frozenset(("minimize", "maximize"))
 
 
 def assign_dataset_split(
@@ -584,258 +636,53 @@ def _is_substantive_patch_diff(patch_diff: str) -> bool:
     return False
 
 
-def _infer_direction_and_ratio(
-    *,
-    metric: float | None,
-    baseline_metric: float | None,
-    delta_pct: float | None,
-    explicit_direction: DirectionKind | None,
-) -> tuple[DirectionKind | None, float | None, bool]:
-    """Return ``(direction, improvement_ratio, is_consistent)`` without silent minimize defaults."""
-    if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
-        min_ratio = (baseline_metric - metric) / abs(baseline_metric)
-        max_ratio = (metric - baseline_metric) / abs(baseline_metric)
-        if not (math.isfinite(min_ratio) and math.isfinite(max_ratio)):
-            return explicit_direction, None, False
-        if delta_pct is not None:
-            from_delta = delta_pct / 100.0
-            tol = 1e-4 * max(1.0, abs(min_ratio), abs(max_ratio))
-            min_match = abs(from_delta - min_ratio) <= tol
-            max_match = abs(from_delta - max_ratio) <= tol
-            if explicit_direction == MetricDirection.MINIMIZE.value:
-                if not min_match:
-                    return explicit_direction, None, False
-                return MetricDirection.MINIMIZE.value, min_ratio, True
-            if explicit_direction == MetricDirection.MAXIMIZE.value:
-                if not max_match:
-                    return explicit_direction, None, False
-                return MetricDirection.MAXIMIZE.value, max_ratio, True
-            if min_match and not max_match:
-                return MetricDirection.MINIMIZE.value, min_ratio, True
-            if max_match and not min_match:
-                return MetricDirection.MAXIMIZE.value, max_ratio, True
-            if min_match and max_match:
-                return None, 0.0, True
-            return None, None, False
-        if explicit_direction == MetricDirection.MAXIMIZE.value:
-            return MetricDirection.MAXIMIZE.value, max_ratio, True
-        if explicit_direction == MetricDirection.MINIMIZE.value:
-            return MetricDirection.MINIMIZE.value, min_ratio, True
-        return None, None, True
-
-    if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
-        if explicit_direction == MetricDirection.MAXIMIZE.value:
-            raw = metric - baseline_metric
-            return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
-        if explicit_direction == MetricDirection.MINIMIZE.value:
-            raw = baseline_metric - metric
-            return MetricDirection.MINIMIZE.value, raw if math.isfinite(raw) else None, True
-        # Zero baseline without authoritative direction is ambiguous: fail closed.
-        return None, None, True
-
-    if delta_pct is not None:
-        ratio = delta_pct / 100.0
-        return explicit_direction, ratio if math.isfinite(ratio) else None, math.isfinite(ratio)
-
-    return explicit_direction, None, True
-
-
-_PROVENANCE_KEYS = ("provider_model", "served_model", "rights_class", "provenance")
-
-
-def _merge_metadata(
-    meta: dict[str, object], other: dict[str, object], keys: tuple[str, ...]
-) -> None:
-    for key in keys:
-        selected: object = None
-        for value in (meta.pop(key, None), other.get(key)):
-            if value is None:
-                continue
-            if key in _PROVENANCE_KEYS:
-                if not isinstance(value, str):
-                    raise ValueError(f"invalid {key}")
-                value = value.strip()
-                if not value:
-                    if key == "served_model" and meta.get("provider_model"):
-                        continue
-                    raise ValueError(f"invalid {key}")
-            if selected is not None and selected != value:
-                raise ValueError(f"contradictory {key}")
-            selected = value
-        if selected is not None and not (isinstance(selected, str) and "[REDACTED" in selected):
-            meta[key] = selected
-
-
 def _parse_and_validate_record(
     raw_obj: object,
     *,
     extra_secrets: Sequence[str],
     strict: bool = False,
+    trusted_keys: tuple[str, ...] = (),
 ) -> _ParsedTrace:
     obj = _as_dict(raw_obj)
     if obj is None:
         raise ValueError("JSONL record must be a JSON object")
 
-    schema_version = obj.get("schema_version")
-    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
-        raise ValueError("unsupported or missing schema_version")
+    # Check the raw row: redaction may change the copies below.
+    check_trace_row(obj, strict=strict)
+    evidence = trace_evidence(obj, trusted_keys)
 
-    raw_record_id = _as_nonempty_str(obj.get("record_id"))
-    raw_run_id = _as_nonempty_str(obj.get("run_id"))
-    raw_problem_id = _as_nonempty_str(obj.get("problem_id"))
-    raw_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
-    if (
-        raw_record_id is None
-        or raw_run_id is None
-        or raw_problem_id is None
-        or raw_attempt_id is None
-    ):
-        raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
+    def opt_text(name: str) -> str | None:
+        value = cast(str | None, obj.get(name))
+        return None if value is None else _defensive_redact(value, extra_secrets)
 
-    raw_receipt = obj.get("receipt_id")
-    if raw_receipt is None:
-        raw_receipt_id: str | None = None
-    elif isinstance(raw_receipt, str) and raw_receipt.strip():
-        raw_receipt_id = raw_receipt
-    else:
-        raise ValueError("invalid receipt_id")
+    def opt_id(name: str) -> str | None:
+        value = cast(str | None, obj.get(name))
+        return None if value is None else _defensive_redact(value.strip(), extra_secrets)
 
-    # Enforce canonical record_id == compute_record_id(attempt_id, receipt_id).
-    expected_record_id = compute_record_id(raw_attempt_id, raw_receipt_id)
-    if raw_record_id != expected_record_id:
-        raise ValueError("canonical record_id mismatch")
+    def opt_float(name: str) -> float | None:
+        value = cast(int | float | None, obj.get(name))
+        return None if value is None else float(value)
 
     # Defensively redact/sanitize all exported identifiers.
-    record_id = _defensive_redact(raw_record_id, extra_secrets)
-    run_id = _defensive_redact(raw_run_id, extra_secrets)
-    problem_id = _defensive_redact(raw_problem_id, extra_secrets)
-    attempt_id = _defensive_redact(raw_attempt_id, extra_secrets)
-    receipt_id = (
-        _defensive_redact(raw_receipt_id, extra_secrets) if raw_receipt_id is not None else None
+    record_id, run_id, problem_id, attempt_id = (
+        _defensive_redact(cast(str, obj[name]), extra_secrets)
+        for name in ("record_id", "run_id", "problem_id", "attempt_id")
     )
-
-    raw_parent = obj.get("parent_attempt_id")
-    if raw_parent is None:
-        parent_attempt_id: str | None = None
-    elif isinstance(raw_parent, str) and raw_parent.strip():
-        parent_attempt_id = _defensive_redact(raw_parent.strip(), extra_secrets)
-    else:
-        raise ValueError("invalid parent_attempt_id")
-
-    raw_root = obj.get("root_attempt_id")
-    if raw_root is None:
-        root_attempt_id: str | None = None
-    elif isinstance(raw_root, str) and raw_root.strip():
-        root_attempt_id = _defensive_redact(raw_root.strip(), extra_secrets)
-    else:
-        raise ValueError("invalid root_attempt_id")
-
-    raw_lineage = obj.get("lineage_attempt_ids")
-    lineage_list: list[str] = []
-    if raw_lineage is None:
-        pass
-    elif isinstance(raw_lineage, list):
-        seen_anc: set[str] = set()
-        for item in cast(list[object], raw_lineage):
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError("invalid lineage_attempt_ids entry")
-            cleaned_anc = _defensive_redact(item.strip(), extra_secrets)
-            if cleaned_anc not in seen_anc:
-                seen_anc.add(cleaned_anc)
-                lineage_list.append(cleaned_anc)
-    else:
-        raise ValueError("invalid lineage_attempt_ids")
-    lineage_attempt_ids = tuple(lineage_list)
+    parent_attempt_id, root_attempt_id = opt_id("parent_attempt_id"), opt_id("root_attempt_id")
+    ancestors = cast(list[str], obj.get("lineage_attempt_ids") or [])
+    lineage_attempt_ids = tuple(
+        dict.fromkeys(_defensive_redact(item.strip(), extra_secrets) for item in ancestors)
+    )
     has_lineage = (
         root_attempt_id is not None or parent_attempt_id is not None or bool(lineage_attempt_ids)
     )
+    witness_meta, patch_diff, evidence = redact_trace_row(obj, evidence, extra_secrets)
 
-    raw_model = obj.get("model_id")
-    if raw_model is None:
-        model_id: str | None = None
-    elif isinstance(raw_model, str):
-        cleaned_model = _defensive_redact(raw_model, extra_secrets).strip()
-        model_id = cleaned_model or None
-    else:
-        raise ValueError("invalid model_id")
-
-    raw_base_sha = obj.get("base_sha")
-    if raw_base_sha is None:
-        base_sha: str | None = None
-    elif isinstance(raw_base_sha, str) and raw_base_sha.strip():
-        base_sha = _defensive_redact(raw_base_sha, extra_secrets)
-    else:
-        raise ValueError("invalid base_sha")
-
-    raw_split = obj.get("split")
-    if not isinstance(raw_split, str) or raw_split not in _VALID_SPLITS:
-        raise ValueError("invalid split")
-    split = cast(SplitKind, raw_split)
-
-    raw_verdict = obj.get("verdict")
-    if not isinstance(raw_verdict, str) or raw_verdict not in _VALID_VERDICTS:
-        raise ValueError("invalid verdict")
-    verdict = raw_verdict
-
-    evidence_level = obj.get("evidence_level")
-    if type(evidence_level) is not int or not (0 <= evidence_level <= 4):
-        raise ValueError("invalid evidence_level")
-
-    replicates = obj.get("replicates")
-    if type(replicates) is not int or replicates < 0:
-        raise ValueError("invalid replicates")
-
-    promoted = obj.get("promoted")
-    if type(promoted) is not bool:
-        raise ValueError("invalid promoted")
-
-    def _opt_finite(field_name: str) -> float | None:
-        val = obj.get(field_name)
-        if val is None:
-            return None
-        if not _is_finite_number(val):
-            raise ValueError(f"{field_name} must be finite or null")
-        return float(cast(int | float, val))
-
-    metric = _opt_finite("metric")
-    baseline_metric = _opt_finite("baseline_metric")
-    delta_pct = _opt_finite("delta_pct")
-
-    raw_reward = obj.get("reward")
-    if not _is_finite_number(raw_reward):
-        raise ValueError("reward must be finite")
-    reward = float(cast(int | float, raw_reward))
-    if not (-1.0 <= reward <= 1.0):
-        raise ValueError("reward must be in [-1.0, 1.0]")
-
-    raw_patch = obj.get("patch_diff")
-    if not isinstance(raw_patch, str):
-        raise ValueError("patch_diff must be a string")
-    patch_diff = _defensive_redact(raw_patch, extra_secrets)
-
-    raw_trace = _as_list(obj.get("tool_trace"))
-    if raw_trace is None:
-        raise ValueError("tool_trace must be a list of JSON objects")
     tool_trace_list: list[dict[str, object]] = []
-    for item in raw_trace:
-        entry = _as_dict(item)
-        if entry is None:
-            raise ValueError("each tool_trace entry must be a JSON object")
+    for entry in cast(list[dict[str, object]], obj["tool_trace"]):
         # Do not run credential regexes on serialized calls. Only replay emits
         # trajectory data, after strict decoding and target validation below.
         if entry.get("source") == "trajectory":
-            if entry.get("tool") == "prompt" and "prompt_split_index" in entry:
-                raw_idx = entry.get("prompt_split_index")
-                raw_sum = entry.get("input_summary")
-                if (
-                    type(raw_idx) is not int
-                    or not isinstance(raw_sum, str)
-                    or not (0 <= raw_idx <= len(raw_sum) - 2)
-                    or raw_sum[raw_idx : raw_idx + 2] != "\n\n"
-                ):
-                    raise ValueError("invalid prompt_split_index")
-                if strict and entry.get("prompt_complete") is not True:
-                    raise ValueError("invalid prompt_split_index")
             tool_trace_list.append(entry)
             continue
         entry = dict(entry)
@@ -848,69 +695,26 @@ def _parse_and_validate_record(
             cleaned_dict["reasoning_content"] = reasoning
         tool_trace_list.append(cleaned_dict)
 
-    raw_witness_meta = _as_dict(obj.get("witness_meta"))
-    if raw_witness_meta is None:
-        raise ValueError("witness_meta must be a JSON object")
-
-    # Enforce strict trace_harvester.py contract: canonical witness_meta['security_acceptance'].
-    if "security_acceptance" not in raw_witness_meta:
-        raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
-    meta_sec = raw_witness_meta.get("security_acceptance")
-    if type(meta_sec) is not bool:
-        raise ValueError("witness_meta.security_acceptance must be bool")
-    if "security_acceptance" in obj:
-        top_sec = obj.get("security_acceptance")
-        if type(top_sec) is not bool or top_sec != meta_sec:
-            raise ValueError(
-                "contradictory or invalid top-level security_acceptance vs witness_meta"
-            )
-    security_acceptance = meta_sec
-
-    cleaned_meta_obj = _defensive_redact_obj(raw_witness_meta, extra_secrets)
-    witness_meta = _as_dict(cleaned_meta_obj)
-    if witness_meta is None:
-        raise ValueError("redacted witness_meta is not a JSON object")
-    keys = (*_PROVENANCE_KEYS, "tools", "tool_manifest")
-    top = {key: _defensive_redact_obj(obj[key], extra_secrets) for key in keys if key in obj}
-    _merge_metadata(witness_meta, top, keys)
-    witness_meta["security_acceptance"] = security_acceptance
-
-    raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
-    explicit_direction: DirectionKind | None = None
-    if raw_direction is not None:
-        if not isinstance(raw_direction, str) or raw_direction not in _VALID_DIRECTIONS:
-            raise ValueError("invalid direction")
-        explicit_direction = cast(DirectionKind, raw_direction)
-
-    inferred_direction, improvement_ratio, consistent = _infer_direction_and_ratio(
-        metric=metric,
-        baseline_metric=baseline_metric,
-        delta_pct=delta_pct,
-        explicit_direction=explicit_direction,
-    )
-    if not consistent:
-        raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
-
     return _ParsedTrace(
         record_id=record_id,
         run_id=run_id,
         problem_id=problem_id,
         attempt_id=attempt_id,
-        receipt_id=receipt_id,
-        model_id=model_id,
-        base_sha=base_sha,
-        split=split,
-        verdict=verdict,
-        evidence_level=evidence_level,
-        replicates=replicates,
-        promoted=promoted,
-        security_acceptance=security_acceptance,
-        metric=metric,
-        baseline_metric=baseline_metric,
-        delta_pct=delta_pct,
-        improvement_ratio=improvement_ratio,
-        direction=inferred_direction,
-        reward=reward,
+        receipt_id=opt_text("receipt_id"),
+        model_id=(opt_text("model_id") or "").strip() or None,
+        base_sha=opt_text("base_sha"),
+        split=cast(SplitKind, obj["split"]),
+        verdict=cast(str, obj["verdict"]),
+        evidence_level=evidence.level,
+        replicates=cast(int, obj["replicates"]),
+        promoted=cast(bool, obj["promoted"]),
+        security_acceptance=cast(bool, witness_meta["security_acceptance"]),
+        metric=opt_float("metric"),
+        baseline_metric=opt_float("baseline_metric"),
+        delta_pct=opt_float("delta_pct"),
+        improvement_ratio=evidence.improvement_ratio,
+        direction=evidence.direction,
+        reward=float(cast(int | float, obj["reward"])),
         patch_diff=patch_diff,
         tool_trace=tuple(tool_trace_list),
         witness_meta=witness_meta,
@@ -918,6 +722,8 @@ def _parse_and_validate_record(
         root_attempt_id=root_attempt_id,
         lineage_attempt_ids=lineage_attempt_ids,
         has_lineage=has_lineage,
+        key_check=evidence.key_check,
+        fits=evidence.fits,
     )
 
 
@@ -937,6 +743,8 @@ def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) ->
         return False, "gate"
     if trace.verdict != Verdict.PASS.value:
         return False, "gate"
+    if config.trusted_keys and trace.key_check != "pinned":
+        return False, "gate"
     return True, "ok"
 
 
@@ -945,7 +753,12 @@ def _apply_resolved_direction(
     *,
     direction: DirectionKind,
 ) -> _ParsedTrace | None:
-    """Attach authoritative ``direction`` and recompute missing ``improvement_ratio``."""
+    """Attach authoritative ``direction`` and recompute missing ``improvement_ratio``.
+
+    Return None if the receipts prove another metric for this direction.
+    """
+    if direction not in trace.fits:
+        return None
     if trace.improvement_ratio is not None:
         return replace(trace, direction=direction)
     if trace.metric is not None and trace.baseline_metric is not None:
@@ -1574,8 +1387,13 @@ def _normalize_substantive_patch(patch_diff: str) -> str | None:
 def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _ParsedTrace:
     """Return ``kept`` carrying the lineage of both copies, independent of input order."""
     merged = kept.witness_meta.copy()
-    _merge_metadata(merged, duplicate.witness_meta, _PROVENANCE_KEYS)
-    kept = replace(kept, witness_meta=merged)
+    merge_metadata(merged, duplicate.witness_meta, PROVENANCE_KEYS)
+    kept = replace(
+        kept,
+        witness_meta=merged,
+        evidence_level=min(kept.evidence_level, duplicate.evidence_level),
+        key_check=weakest_key_check((kept.key_check, duplicate.key_check)),
+    )
     if not duplicate.has_lineage:
         return kept
     parents = {p for p in (kept.parent_attempt_id, duplicate.parent_attempt_id) if p is not None}
@@ -1804,37 +1622,38 @@ def build_corpus(
     """
     cfg = config or BridgeConfig()
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
-
-    target_dir = Path(out_dir)
-    _refuse_symlinks_in_path(target_dir)
-    if target_dir.exists() and not target_dir.is_dir():
-        raise ValueError(f"output directory path exists and is not a directory: {target_dir}")
-
-    output_names = (
-        "sft_train.jsonl",
-        "sft_val.jsonl",
-        "dpo_train.jsonl",
-        "dpo_val.jsonl",
-        "rlvr_tasks.jsonl",
-        "manifest.json",
+    secrets = list(cfg.extra_secrets)
+    return call_with_safe_errors(
+        lambda: _build_corpus(input_paths, Path(out_dir), cfg, secrets), secrets, _OUTPUT_NAMES
     )
+
+
+def _build_corpus(
+    input_paths: list[Path], target_dir: Path, cfg: BridgeConfig, effective_extras: list[str]
+) -> BridgeReport:
+    # The secrets files are not read yet, so these errors number the inputs and show no path.
+    _refuse_symlinks(target_dir, "output directory")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise ValueError("output directory path exists and is not a directory")
+
     output_targets: list[Path] = []
-    for name in output_names:
+    for name in _OUTPUT_NAMES:
         candidate = target_dir / name
         if candidate.is_symlink():
-            raise ValueError(f"refusing symlink output file: {candidate}")
+            raise ValueError(f"refusing symlink output file: {name}")
         if candidate.exists() and candidate.is_dir():
-            raise ValueError(f"output file path is a directory: {candidate}")
+            raise ValueError(f"output file path is a directory: {name}")
         output_targets.append(candidate)
 
     # Reject any path collision between input files and output directory/artifacts before reading/writing.
-    for input_path in input_paths:
+    for number, input_path in enumerate(input_paths, 1):
+        _refuse_symlink_loop(input_path, f"input path {number}")
         if _paths_collide(input_path, target_dir):
-            raise ValueError(f"input path collides with output directory: {input_path}")
+            raise ValueError(f"input path {number} collides with output directory")
         for out_target in output_targets:
             if _paths_collide(input_path, out_target):
                 raise ValueError(
-                    f"input path {input_path} collides with output artifact {out_target}"
+                    f"input path {number} collides with output artifact {out_target.name}"
                 )
 
     # Invalidate manifest first, then all directly trainable files.
@@ -1852,13 +1671,9 @@ def build_corpus(
         raise ValueError("at least one input JSONL file is required")
     if len(input_paths) > MAX_INPUT_FILES:
         raise ValueError(f"too many input JSONL files ({len(input_paths)} > {MAX_INPUT_FILES})")
-    for input_path in input_paths:
-        _refuse_symlinks_in_path(input_path)
-    effective_extras = (
-        (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
-        if cfg.extra_secrets_files
-        else cfg.extra_secrets
-    )
+    for number, input_path in enumerate(input_paths, 1):
+        _refuse_symlinks(input_path, f"input path {number}")
+    effective_extras += load_secret_files(cfg.extra_secrets_files)
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
@@ -1878,6 +1693,7 @@ def build_corpus(
     duplicates_skipped = 0
 
     for input_path in input_paths:
+        input_name = _defensive_redact(input_path.name, effective_extras)
         hasher = hashlib.sha256()
         file_bytes = 0
         inspect_max_line = (
@@ -1885,7 +1701,9 @@ def build_corpus(
         )
         read_cap = inspect_max_line + 2
 
-        with _open_input_stream_nofollow(input_path, max_bytes=cfg.max_file_bytes) as stream:
+        with _open_input_stream_nofollow(
+            input_path, input_name, max_bytes=cfg.max_file_bytes
+        ) as stream:
             line_no = 0
             while chunk := stream.readline(read_cap):
                 file_bytes += len(chunk)
@@ -1902,7 +1720,7 @@ def build_corpus(
                     cfg.strict or len(raw_line) > DEFAULT_MAX_LINE_BYTES or not raw_line.strip()
                 ):
                     raise ValueError(
-                        f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                        f"{input_name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
                     )
                 if total_lines > MAX_TOTAL_RECORDS:
                     raise ValueError(
@@ -1916,7 +1734,7 @@ def build_corpus(
                         raw_line.decode("utf-8"),
                         lineage,
                         effective_extras,
-                        f"{input_path.name}:{line_no}",
+                        f"{input_name}:{line_no}",
                     )
                     if marked is not None:
                         if cfg.strict:
@@ -1948,20 +1766,23 @@ def build_corpus(
                         skipped_invalid += 1
                         continue
                     trace = _parse_and_validate_record(
-                        parsed_json, extra_secrets=effective_extras, strict=cfg.strict
+                        parsed_json,
+                        extra_secrets=effective_extras,
+                        strict=cfg.strict,
+                        trusted_keys=cfg.trusted_keys,
                     )
                 except QuarantineLimitError:
                     raise
                 except RecursionError as exc:
                     # No reliable identity remains if the decoder itself ran out of depth.
                     raise ValueError(
-                        f"{input_path.name}:{line_no}: JSON nesting depth exceeded"
+                        f"{input_name}:{line_no}: JSON nesting depth exceeded"
                     ) from exc
                 except UnicodeDecodeError as exc:
-                    raise ValueError(f"{input_path.name}:{line_no}: invalid UTF-8") from exc
+                    raise ValueError(f"{input_name}:{line_no}: invalid UTF-8") from exc
                 except (ValueError, OverflowError) as exc:
                     if cfg.strict:
-                        raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
+                        raise ValueError(f"{input_name}:{line_no}: {exc}") from exc
                     skipped_invalid += 1
                     continue
 
@@ -1981,7 +1802,7 @@ def build_corpus(
         # Store sanitized basename + digest only; never persist raw host filesystem paths.
         input_provenance.append(
             {
-                "filename": _defensive_redact(input_path.name, effective_extras),
+                "filename": input_name,
                 "sha256": hasher.hexdigest(),
                 "bytes": file_bytes,
             }
@@ -2083,8 +1904,10 @@ def build_corpus(
             verified_positives_by_problem.setdefault(pid, []).append(resolved_trace)
             rejected_pool_by_problem.setdefault(pid, []).append(resolved_trace)
 
-        if neg_cands:
-            rejected_pool_by_problem.setdefault(pid, []).extend(neg_cands)
+        witnessed = [t for t in neg_cands if direction in t.fits]
+        rejected_gate += len(neg_cands) - len(witnessed)
+        if witnessed:
+            rejected_pool_by_problem.setdefault(pid, []).extend(witnessed)
 
     sft_train_rows: list[dict[str, object]] = []
     sft_val_rows: list[dict[str, object]] = []
@@ -2181,11 +2004,12 @@ def build_corpus(
                 "improvement_ratio": trace.improvement_ratio,
                 "delta_pct": trace.delta_pct,
                 "evidence_level": trace.evidence_level,
+                "witness_key_check": trace.key_check,
                 "replicates": trace.replicates,
                 "model_id": trace.model_id,
                 **{
                     key: value
-                    for key in _PROVENANCE_KEYS
+                    for key in PROVENANCE_KEYS
                     if isinstance(value := trace.witness_meta.get(key), str) and value.strip()
                 },
             },
@@ -2302,6 +2126,8 @@ def build_corpus(
                 "problem_id": problem_id,
                 "chosen_record_id": chosen.record_id,
                 "rejected_record_id": rejected.record_id,
+                "chosen_witness_key_check": chosen.key_check,
+                "rejected_witness_key_check": rejected.key_check,
                 "margin": margin,
             }
             dpo_artifact = "dpo_val.jsonl" if split_name == "val" else "dpo_train.jsonl"
@@ -2389,8 +2215,9 @@ def build_corpus(
             "best_metric": best_trace.metric,
             "best_improvement_ratio": best_trace.improvement_ratio,
             "best_record_id": best_trace.record_id,
+            "best_witness_key_check": best_trace.key_check,
             "best_split_key": best_split_key,
-            "verified_positive_count": len(positives),
+            "positive_count": len(positives),
         }
         rlvr_drop_reason = _check_serialized_row(rlvr_row, effective_extras)
         if rlvr_drop_reason is not None:
@@ -2398,6 +2225,10 @@ def build_corpus(
             continue
         rlvr_task_rows.append(rlvr_row)
         _bump_problem(problem_id, "rlvr_tasks")
+
+    key_checks = Counter[KeyCheck](
+        trace.key_check for traces in verified_positives_by_problem.values() for trace in traces
+    )
 
     validation_split_status: Literal["ok", "no_validation_split"]
     validation_split_reason: str | None
@@ -2427,7 +2258,7 @@ def build_corpus(
             )
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    _refuse_symlinks_in_path(target_dir)
+    _refuse_symlinks(target_dir, "output directory")
 
     artifacts: dict[str, tuple[bytes, int]] = {
         "sft_train.jsonl": (_serialize_jsonl(sft_train_rows), len(sft_train_rows)),
@@ -2447,6 +2278,7 @@ def build_corpus(
     }
 
     manifest_payload: dict[str, object] = {
+        **key_check_summary(key_checks),
         "schema_version": BRIDGE_SCHEMA_VERSION,
         "inputs": input_provenance,
         "outputs": output_provenance,
@@ -2535,7 +2367,7 @@ def build_corpus(
         rlvr_tasks_count=len(rlvr_task_rows),
         counts_by_problem=counts_by_problem,
         counts_by_model=counts_by_model,
-        manifest_path=str(manifest_path),
+        manifest_path=_defensive_redact(str(manifest_path), effective_extras),
         manifest_sha256=manifest_sha,
         chat_drops_by_reason=reasons,
         chat_drops_by_source_split=invalid_chats,
@@ -2551,6 +2383,7 @@ def build_corpus(
         split_families_train=len(exported_train_families),
         split_families_val=len(exported_val_families),
         records_without_lineage=records_without_lineage,
+        witness_key_checks={check: key_checks[check] for check in KEY_CHECKS},
     )
 
 
@@ -2559,8 +2392,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swarmlab.rlvr.corpus_bridge",
         description=(
-            "Convert verified HarvestedTrace JSONL files into deterministic SFT, DPO, "
-            "and RLVR task datasets with provenance manifest."
+            "Convert HarvestedTrace JSONL files into deterministic SFT, DPO, and RLVR task "
+            "datasets with provenance manifest. Stored receipts are checked again."
         ),
     )
     parser.add_argument(
@@ -2635,11 +2468,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail closed on any malformed or schema-invalid input line instead of skipping.",
     )
+    parser.add_argument(
+        "--witness-pubkey",
+        action="append",
+        default=[],
+        metavar="HEX",
+        help="Trusted Witness key, 64 lowercase hex (repeatable). Positive records must then be "
+        "signed by one of them. Without it: " + KEY_CHECK_NOTES["unpinned"],
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for building SFT/DPO/RLVR datasets from verified traces."""
+    """CLI entrypoint for building SFT/DPO/RLVR datasets from harvested traces."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -2654,6 +2495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             strict=bool(args.strict),
             extra_secrets=tuple(cast(list[str], args.extra_secrets)),
             extra_secrets_files=tuple(cast(list[str], args.extra_secrets_files)),
+            trusted_keys=tuple(cast(list[str], args.witness_pubkey)),
         )
         report = build_corpus(
             inputs=cast(list[str], args.inputs),

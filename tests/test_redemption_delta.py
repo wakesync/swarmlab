@@ -21,6 +21,37 @@ from swarmlab.contracts.ticket import ticket_id
 from test_jobticket_codec import load
 from test_jobticket_redemption import Signer
 
+ROOT = Path(__file__).resolve().parents[1]
+SRC, TESTS = ROOT / "src", ROOT / "tests"
+CHILD_IMPORTS = {
+    "swarmlab": SRC / "swarmlab/__init__.py",
+    "swarmlab.cluster.redemption": SRC / "swarmlab/cluster/redemption.py",
+    "test_redemption_delta": TESTS / "test_redemption_delta.py",
+}
+# Runs crash() from this checkout. Each origin is checked before that module's code runs, so a
+# competing module cannot exit with 77 first. The printed files are what was really imported.
+CHILD = """\
+import sys
+src, tests, path, point = sys.argv[1:]
+sys.path.insert(0, tests)
+sys.path.insert(0, src)
+from importlib import import_module
+from importlib.util import find_spec
+from pathlib import Path
+for name, root in (
+    ("swarmlab", src),
+    ("swarmlab.cluster.redemption", src),
+    ("test_redemption_delta", tests),
+):
+    spec = find_spec(name)
+    origin = spec and spec.origin
+    if not origin or not Path(origin).resolve().is_relative_to(root):
+        sys.exit(f"wrong import: {name} from {origin}, expected below {root}")
+    module = import_module(name)
+    print(module.__file__, flush=True)
+module.crash(Path(path), point)
+"""
+
 TABLES = (
     "writer",
     "admissions",
@@ -282,6 +313,75 @@ def crash(path: Path, point: str):
             os._exit(77)
 
 
+def run_python(code: str, *args: str, cwd: Path, pythonpath: str | None = None):
+    env = dict(os.environ)
+    if pythonpath is not None:
+        env["PYTHONPATH"] = pythonpath
+    return subprocess.run(
+        [sys.executable, "-B", "-c", code, *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+
+def assert_crashed_here(child: subprocess.CompletedProcess[str]):
+    assert child.returncode == 77, child.stderr
+    assert child.stdout.splitlines() == [str(file) for file in CHILD_IMPORTS.values()]
+
+
+def test_child_ignores_competing_checkout(tmp_path: Path):
+    other = tmp_path / "other"
+    package, tests = other / "src/swarmlab", other / "tests"
+    package.mkdir(parents=True)
+    tests.mkdir()
+    (package / "__init__.py").touch()
+    (tests / "test_redemption_delta.py").write_text(
+        "import os, swarmlab\n"
+        "from pathlib import Path\n"
+        "def crash(path, point):\n"
+        "    print(swarmlab.__file__, __file__, sep='\\n', flush=True)\n"
+        "    os._exit(77)\n"
+    )
+    path = tmp_path / "db"
+    s = connect(path, Store, Recorder())
+    with closing(s.db):
+        s.takeover("boot", "sup", lambda _: True)
+    pythonpath = os.pathsep.join((str(package.parent), str(tests)))
+
+    # The former child took both modules from the other checkout and still exited with 77.
+    former = (
+        "import sys;sys.path.insert(0,'tests');from test_redemption_delta import crash,Path;"
+        "crash(Path(sys.argv[1]),sys.argv[2])"
+    )
+    child = run_python(former, str(path), "body", cwd=other, pythonpath=pythonpath)
+    assert child.returncode == 77, child.stderr
+    imported = [(other / file).resolve() for file in child.stdout.splitlines()]
+    assert imported == [
+        (package / "__init__.py").resolve(),
+        (tests / "test_redemption_delta.py").resolve(),
+    ]
+
+    args = (str(SRC), str(TESTS), str(path), "body")
+    assert_crashed_here(run_python(CHILD, *args, cwd=other, pythonpath=pythonpath))
+
+
+@pytest.mark.parametrize("name", CHILD_IMPORTS)
+def test_child_rejects_wrong_import(tmp_path: Path, name: str):
+    # Loaded at interpreter start, so the child's sys.path entries come too late.
+    (tmp_path / "competing.py").write_text("import os\ndef crash(*_): os._exit(77)\n")
+    (tmp_path / "sitecustomize.py").write_text(
+        f"import sys, competing\nsys.modules[{name!r}] = competing\n"
+    )
+    args = (str(SRC), str(TESTS), str(tmp_path / "db"), "body")
+    child = run_python(CHILD, *args, cwd=tmp_path, pythonpath=str(tmp_path))
+    assert child.returncode == 1, child.stderr
+    assert f"wrong import: {name} from {tmp_path / 'competing.py'}" in child.stderr
+
+
 @pytest.mark.parametrize("point", ["body", "precommit", "checkpoint"])
 def test_crash(tmp_path: Path, point: str):
     path = tmp_path / "db"
@@ -293,11 +393,8 @@ def test_crash(tmp_path: Path, point: str):
         if point == "checkpoint":
             with old.tx("N", "cut"):
                 old.sql("INSERT INTO permits VALUES('x',1,NULL)")
-        code = "import sys;sys.path.insert(0,'tests');from test_redemption_delta import crash,Path;crash(Path(sys.argv[1]),sys.argv[2])"
-        child = subprocess.run(
-            [sys.executable, "-B", "-c", code, str(path), point], timeout=15, check=False
-        )
-        assert child.returncode == 77
+        args = (str(SRC), str(TESTS), str(path), point)
+        assert_crashed_here(run_python(CHILD, *args, cwd=tmp_path))
         restart = connect(path, Store, Recorder(), 1)
         with closing(restart.db):
             assert state(initial) == state(restart) == state(old)

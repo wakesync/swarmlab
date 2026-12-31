@@ -213,7 +213,14 @@ def write_run(path: Path, plan: Plan) -> Path:
         def emit_leg(kind: str, at: float, leg: str, **payload: object) -> None:
             emit(kind, at, rollout_id=leg, problem_id=pid, **payload)
 
-        emit("run.lifecycle", 0, phase="started", max_budget_usd=plan.cap, problems=[pid])
+        emit(
+            "run.lifecycle",
+            0,
+            phase="started",
+            max_budget_usd=plan.cap,
+            problems=[pid],
+            gap_tracking=1,
+        )
         for index, item in enumerate(plan.episodes):
             summary.episodes_started += 1
             summary.episodes_finished += 1
@@ -3686,3 +3693,15 @@ def test_damaged_salvage_order(tmp_path: Path, case: str) -> None:
     assert swarm.usable and not swarm.score_vs_budget
     assert "out of order" in (swarm.score_vs_budget_reason or "")
     assert swarm.metrics["score_at_matched_spend"].value is None
+
+
+def test_a_run_without_gap_tracking_is_used_with_a_warning(tmp_path: Path) -> None:
+    inputs = study(tmp_path, lambda _a, _b: Plan([Episode(0.5)]))
+    _rewrite_telemetry(
+        inputs[0].path,
+        lambda event: {"payload": {k: v for k, v in event.payload.items() if k != "gap_tracking"}},
+    )
+    report = analyze(inputs)
+    assert all(run.usable for run in report.runs)
+    warned = [run.arm for run in report.runs if any("gap tracking" in w for w in run.warnings)]
+    assert warned == [inputs[0].arm]

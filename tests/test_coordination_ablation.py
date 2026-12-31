@@ -8,12 +8,14 @@ import math
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -338,6 +340,9 @@ def fleet(
                 vm_id=rollout + "-vm",
                 payload=dict(rollout_id=rollout, problem_id=p.problem_id, **data),
             )
+        db.append(
+            rid, kind="run.lifecycle", tick=9, ts_ms=1767225609000, payload=dict(phase="finished")
+        )
     with (root.parents[1] / "router.jsonl").open("a") as out:
         out.write(
             json.dumps(
@@ -916,6 +921,14 @@ def test_unsigned_pass_and_terminal_failures(study: Row, tmp_path: Path) -> None
     assert a.terminal_error(job, status, design)
     status["summary"]["infra_error"] = False
     (job.directory / "events.jsonl").write_text("")
+    assert a.terminal_error(job, status, design) is None  # The database decides.
+    (job.directory / "telemetry.sqlite").unlink()
+    assert "no finish" in (a.terminal_error(job, status, design) or "")
+    whole = [
+        dict(run_id=job.run_id, seq=seq, kind="run.lifecycle", payload=dict(phase=phase))
+        for seq, phase in enumerate(("started", "finished"), 1)
+    ]
+    (job.directory / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in whole))
     assert a.terminal_error(job, status, design) == "no recorded model turn"
 
 
@@ -2535,3 +2548,96 @@ def test_salvage_keeps_the_place_in_the_witness_queue(study: Row, tmp_path: Path
     assert screened == {*waited, *(() if end == "force" else ("ep2",))}
     assert not pool._line and not pool.lane_busy()
     assert not any(n.inflight or n.bookings for n in pool.nodes)
+
+
+# Lost telemetry ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("what", ["nothing", "vm.lifecycle", "llm.turn", "finish", "foreign"])
+def test_lost_telemetry_fails_the_launch_and_never_reruns_by_itself(
+    study: Row,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    what: str,
+) -> None:
+    config, root = tmp_path / "study.json", tmp_path / "runs"
+    a.create(config, dict(study, episodes=1, replicates=1))
+    real = TelemetryStore.append
+    hurt: list[str] = []  # Only the first run loses its first such event.
+    skipped = 0
+
+    def append(self: TelemetryStore, run: str, **fields: Any) -> Any:
+        nonlocal skipped
+        name = "finish" if fields["kind"] == "run.lifecycle" else fields["kind"]
+        if not hurt and name == ("finish" if what == "foreign" else what):
+            hurt.append(run)
+            skipped = 1
+            return None
+        fields["lost"], skipped = skipped, 0
+        return real(self, run, **fields)
+
+    launched: list[str] = []
+
+    def launch(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        nonlocal skipped
+        opts = build_parser().parse_args(argv[4:])
+        launched.append(opts.run_id)
+        skipped = 0
+        done = fleet(argv)
+        if what == "foreign" and hurt == [opts.run_id]:
+            # The next free number, but in another run.
+            events = [json.loads(line) for line in stored_events(opts.telemetry_db)]
+            finish = dict(events[-1], run_id="other", seq=len(events) + 1, kind="run.lifecycle")
+            finish["payload"] = {"phase": "finished"}
+            export = opts.telemetry_db.with_name("events.jsonl")
+            export.write_text("".join(json.dumps(e) + "\n" for e in [*events, finish]))
+            opts.telemetry_db.unlink()
+        return done
+
+    monkeypatch.setattr(TelemetryStore, "append", append)
+    command = [str(config), "--root", str(root)]
+    live = [*command, "--live", "--total-budget"]
+
+    def report() -> Row:
+        capsys.readouterr()
+        a.main([*command, "--report", "--router-events", str(root / "router.jsonl")])
+        return json.loads(capsys.readouterr().out)
+
+    with patch.object(subprocess, "run", side_effect=launch):
+        assert a.main([*live, "160"]) == (what != "nothing")
+        assert len(launched) == 2
+        first = report()
+        if what == "nothing":
+            assert not first["failed_attempts"]
+            assert first["warnings"][0].startswith("2 of 2 attempts: ")
+            return
+        (failed,) = first["failed_attempts"]
+        reasons = {"finish": "no finish at the end", "foreign": "mixed or corrupt telemetry"}
+        assert reasons.get(what, "events are missing") in failed["reason"]
+        # Evidence and billing are judged apart: the money is known if the turns still add up.
+        unknown = what in ("llm.turn", "foreign")
+        assert (failed["spend"] is None) is unknown
+        assert first["study_spend"]["unknown_attempts"] == unknown
+        assert first["warnings"][0].startswith("2 of 2 attempts: ")  # The failed one too.
+
+        # The money for a retry is there. Only the missing flag stops it.
+        assert (a.main([*live, "240"]), len(launched)) == (1, 2)
+        with pytest.raises(SystemExit):  # The caps of all earlier attempts stay reserved.
+            a.main([*live, "160", "--retry-failed"])
+        assert len(launched) == 2
+        capsys.readouterr()
+        assert a.main([*live, "240", "--retry-failed"]) == 0
+        said = json.loads(capsys.readouterr().err.splitlines()[0])
+        assert said["retrying"] == [dict(run_id=hurt[0], reason=failed["reason"])]
+        assert said["cap_usd_each"] == 80 and "does not restore unknown spend" in said["note"]
+        assert launched[2:] == [hurt[0] + "-r1"]
+        last = report()
+        assert not last["missing_cells"]
+        assert last["study_spend"]["unknown_attempts"] == unknown
+        assert last["warnings"][0].startswith("3 of 3 attempts: ")
+
+
+def stored_events(path: Path) -> list[str]:
+    with closing(sqlite3.connect(path)) as db:
+        return [row[0] for row in db.execute("SELECT event_json FROM events ORDER BY seq")]

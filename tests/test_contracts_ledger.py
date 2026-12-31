@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -53,6 +55,7 @@ from swarmlab.contracts import (
 from swarmlab.contracts import frontier as frontier_module
 from swarmlab.contracts.hashing import RECEIPT_ID_DOMAIN, RECEIPT_ID_EXCLUDED_FIELDS
 from swarmlab.contracts.models import HostTelemetry
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "3439e485"
@@ -1043,8 +1046,13 @@ def test_frontier_trust_filters_precede_first_pass_selection() -> None:
         update={**accepted, "evidence_level": EvidenceLevel.LIMITED}
     )
     dev = _receipt(bob, Verdict.PASS, 1.0, 2)
-    oracle = _receipt(bob, Verdict.PASS, 6.0, 3).model_copy(
-        update={**accepted, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+    oracle = sign_receipt(
+        _receipt(bob, Verdict.PASS, 6.0, 3).model_copy(
+            update={**accepted, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+        ),
+        problem,
+        bob,
+        hostile=(REJECT_CMD,),
     )
     receipts = [limited, dev, oracle]
     assert compute_frontier(problem, attempts, receipts).best_metric == 1.0
@@ -1076,6 +1084,189 @@ def test_frontier_trust_filters_precede_first_pass_selection() -> None:
         )
 
 
+HIGH_LEVELS = [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+def test_frontier_counts_a_high_level_only_with_proof(level: EvidenceLevel) -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    limited = EvidenceLevel.LIMITED
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={
+            "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+            "security_acceptance": True,
+            "evidence_level": level,
+        }
+    )
+    good = sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,))
+    low = sign_receipt(
+        draft.model_copy(update={"evidence_level": limited}), problem, alice, hostile=()
+    )
+    # name: receipt, level it counts as, or None if its proof is broken
+    cases: list[tuple[VerificationReceipt, EvidenceLevel | None]] = [
+        (good, level),
+        (seal(draft), limited),
+        (seal(low.model_copy(update={"evidence_level": level})), limited),
+        (sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,), legacy=True), None),
+        (seal(good.model_copy(update={"signature_hex": "1" * 128})), None),
+        (seal(good.model_copy(update={"hostile_attestations": None})), None),
+    ]
+    for receipt, proven in cases:
+        stored = receipt.model_dump_json()
+        # Without a floor every PASS still counts. Only its published label is lowered. That of
+        # a broken proof is UNTESTED, not the LIMITED of an honest unsigned receipt.
+        for snap in (
+            compute_frontier(problem, [alice], [receipt]),
+            verify_frontier_determinism(problem, [alice], [receipt]),
+        ):
+            assert snap.best_metric == 5.0 and snap.passed_attempts == 1
+            assert [e.evidence_level for e in snap.frontier_history] == [
+                proven or EvidenceLevel.UNTESTED
+            ]
+        for floor in (EvidenceLevel.EXPLORATORY, limited, *HIGH_LEVELS):
+            snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
+            counted = proven is not None and proven >= floor
+            assert snap.passed_attempts == counted
+            assert snap.best_metric == (5.0 if counted else 10.0)
+        assert receipt.model_dump_json() == stored
+
+
+def test_unproven_pass_does_not_displace_a_later_proven_one() -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    level = EvidenceLevel.VERIFIED_ORACLE
+    jailed = {
+        "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+        "security_acceptance": True,
+        "evidence_level": level,
+    }
+    early = seal(_receipt(alice, Verdict.PASS, 1.0, 1).model_copy(update=jailed))
+    later = sign_receipt(
+        _receipt(alice, Verdict.PASS, 6.0, 2).model_copy(update=jailed),
+        problem,
+        alice,
+        hostile=(REJECT_CMD,),
+    )
+    snap = verify_frontier_determinism(problem, [alice], [early, later], min_evidence_level=level)
+    assert snap.best_metric == 6.0
+    assert [e.receipt_id for e in snap.frontier_history] == [later.receipt_id]
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+@pytest.mark.parametrize("moved", ["command", "patch", "receipt_base", "problem_base"])
+def test_proof_for_something_else_meets_no_floor(level: EvidenceLevel, moved: str) -> None:
+    problem = _problem(baseline=10.0)
+    alice = _attempt("alice", "a", patch="a")
+    signed_problem, signed_attempt = problem, alice
+    update: dict[str, object] = {
+        "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+        "security_acceptance": True,
+        "evidence_level": level,
+    }
+    if moved == "command":
+        verifier = problem.verifier.model_copy(update={"command": ("python3", "old.py")})
+        signed_problem = problem.model_copy(update={"verifier": verifier})
+    elif moved == "patch":
+        signed_attempt = alice.model_copy(update={"patch_diff": "b"})
+    elif moved == "receipt_base":
+        update["replayed_from_base_sha"] = "f" * 40
+    else:
+        problem = problem.model_copy(update={"base_sha": "f" * 40})
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(update=update)
+    early = sign_receipt(draft, signed_problem, signed_attempt, hostile=(REJECT_CMD,))
+    # It is no result for this attempt, so it does not count without a floor either.
+    snap = verify_frontier_determinism(problem, [alice], [early])
+    assert (snap.best_metric, snap.passed_attempts, snap.frontier_history) == (10.0, 0, ())
+    for floor in (EvidenceLevel.LIMITED, level):
+        snap = compute_frontier(problem, [alice], [early], min_evidence_level=floor)
+        assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
+    if moved == "problem_base":
+        return  # The attempt itself is for the old revision, so no receipt for it can match.
+    later = sign_receipt(
+        _receipt(alice, Verdict.PASS, 6.0, 2).model_copy(
+            update={**update, "replayed_from_base_sha": BASE_SHA}
+        ),
+        problem,
+        alice,
+        hostile=(REJECT_CMD,),
+    )
+    for lowest in (None, level):  # The foreign one also does not hide the later honest one.
+        snap = verify_frontier_determinism(
+            problem, [alice], [early, later], min_evidence_level=lowest
+        )
+        assert [(e.receipt_id, e.evidence_level) for e in snap.frontier_history] == [
+            (later.receipt_id, level)
+        ]
+
+
+def _with_base[M: (ProblemSpec, Attempt, VerificationReceipt)](record: M, base: object) -> M:
+    """``record`` on another base, past the checks of the model."""
+    name = "replayed_from_base_sha" if isinstance(record, VerificationReceipt) else "base_sha"
+    fields: dict[str, Any] = {**dict(record), name: base}
+    return type(record).model_construct(None, **fields)
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+@pytest.mark.parametrize("base", [" " * 7, "", None])
+def test_a_blank_base_proves_nothing(level: EvidenceLevel, base: str | None) -> None:
+    problem = _with_base(_problem(baseline=10.0), base)
+    alice = _with_base(_attempt("alice", "a", patch="a"), base)
+    draft = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={
+            "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+            "security_acceptance": True,
+            "evidence_level": level,
+        }
+    )
+    draft = _with_base(draft, base)
+    if base:  # Seven spaces are long enough for the models themselves.
+        for record in (problem, alice, draft):
+            assert type(record).model_validate(record.model_dump()) == record
+    for receipt in (draft, sign_receipt(draft, problem, alice, hostile=(REJECT_CMD,))):
+        for floor in (None, EvidenceLevel.EXPLORATORY, level):
+            snap = compute_frontier(problem, [alice], [receipt], min_evidence_level=floor)
+            assert (snap.best_metric, snap.passed_attempts) == (10.0, 0)
+
+
+@pytest.mark.parametrize("field", ["hostile_set_sha256", "hostile_attestations"])
+def test_unsigned_receipt_with_a_hostile_field_is_not_a_plain_one(field: str) -> None:
+    problem, alice = _problem(baseline=10.0), _attempt("alice", "a", patch="a")
+    plain = _receipt(alice, Verdict.PASS, 5.0, 1).model_copy(
+        update={"evidence_level": EvidenceLevel.LIMITED}
+    )
+    signed = sign_receipt(plain, problem, alice, hostile=(REJECT_CMD,))
+    stray = plain.model_copy(update={field: getattr(signed, field)})
+    assert (stray.patch_sha256, stray.command_sha256, stray.signature_hex) == (None, None, None)
+    for receipt, passed in ((plain, 1), (stray, 0)):
+        snap = compute_frontier(
+            problem, [alice], [receipt], min_evidence_level=EvidenceLevel.LIMITED
+        )
+        assert snap.passed_attempts == passed
+
+
+def test_level_decision_is_not_a_public_option() -> None:
+    options = inspect.signature(compute_frontier).parameters
+    assert not [name for name in options if name.startswith("_")]
+
+
+def test_determinism_check_verifies_each_receipt_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    problem = _problem(baseline=10.0)
+    attempts = [_attempt("alice", f"h{i}") for i in range(6)]
+    receipts = [_receipt(a, Verdict.PASS, float(9 - i), i) for i, a in enumerate(attempts)]
+    seen: list[str] = []
+
+    def count(receipt: VerificationReceipt) -> bool:
+        seen.append(receipt.receipt_id)
+        return True
+
+    monkeypatch.setattr(frontier_module, "receipt_evidence_supported", count)
+    for floor in (None, EvidenceLevel.LIMITED):
+        seen.clear()
+        verify_frontier_determinism(problem, attempts, receipts, min_evidence_level=floor)
+        assert sorted(seen) == sorted(r.receipt_id for r in receipts)
+
+
 def test_verify_frontier_determinism() -> None:
     problem = _problem(baseline=10.0)
     attempts = [_attempt(f"c{i % 3}", f"h{i}") for i in range(12)]
@@ -1098,15 +1289,15 @@ def test_verify_frontier_determinism_detects_order_dependence(
     a = _attempt("alice", "a")
     b = _attempt("bob", "b")
     receipts = [_receipt(a, Verdict.PASS, 8.0, 1), _receipt(b, Verdict.PASS, 6.0, 2)]
-    real = frontier_module.compute_frontier
+    real = frontier_module._replay
 
     def order_dependent(
-        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt], **_filters: object
+        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt], *rest: Any, **f: Any
     ) -> object:
-        snap = real(p, attempts, rs)
+        snap = real(p, attempts, rs, *rest, **f)
         return snap.model_copy(update={"best_attempt_id": attempts[0].attempt_id})
 
-    monkeypatch.setattr(frontier_module, "compute_frontier", order_dependent)
+    monkeypatch.setattr(frontier_module, "_replay", order_dependent)
     with pytest.raises(FrontierDeterminismError):
         frontier_module.verify_frontier_determinism(problem, [a, b], receipts)
 

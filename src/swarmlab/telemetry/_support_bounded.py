@@ -10,36 +10,48 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import secrets
-import stat
 import tempfile
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import cast
+
+from swarmlab.common import bounded_io as io
+from swarmlab.common.bounded_io import CREATE_FILE_FLAGS as CREATE_FLAGS
+from swarmlab.common.bounded_io import MAX_FILE_BYTES as MAX_FILE_BYTES
+from swarmlab.common.bounded_io import READ_FILE_FLAGS as READ_FLAGS
+from swarmlab.common.bounded_io import WALK_DIR_FLAGS as WALK_FLAGS
+from swarmlab.common.bounded_io import UnsafeFileError as UnsafeFileError
+from swarmlab.common.bounded_io import UnstableFileError as UnstableFileError
+from swarmlab.common.bounded_io import is_valid_utf8 as is_utf8
+
+__all__ = [
+    "CREATE_FLAGS",
+    "MAX_FILE_BYTES",
+    "MAX_INT64",
+    "MAX_PATH_DEPTH",
+    "READ_FLAGS",
+    "WALK_FLAGS",
+    "UnsafeFileError",
+    "UnstableFileError",
+    "check_json_shape",
+    "check_relative",
+    "check_syncable",
+    "check_tree",
+    "is_finite",
+    "is_int",
+    "is_utf8",
+    "open_directory",
+    "publish_directory",
+    "read_at",
+    "read_file",
+    "split_trusted",
+    "sync_directory",
+    "write_new_at",
+]
 
 MAX_PATH_DEPTH = 64
-MAX_FILE_BYTES = 256 << 20
 MAX_INT64 = 2**63 - 1
-_READ_CHUNK_BYTES = 1 << 16
-
-_COMMON = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
-WALK_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _COMMON
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK | _COMMON
-READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | _COMMON
-CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | _COMMON
-
-# The string branch always matches, even unterminated, so a scan stays linear.
-_JSON_TOKEN = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)|[\[\]{},]', re.DOTALL)
-
-
-class UnsafeFileError(ValueError):
-    """Not a regular file, or larger than its byte budget."""
-
-
-class UnstableFileError(ValueError):
-    """The file changed while it was read."""
 
 
 # Values
@@ -51,7 +63,7 @@ def is_int(value: object, low: int, high: int) -> bool:
 
 
 def is_finite(value: object) -> bool:
-    """A finite int or float, never a boolean."""
+    """A finite int or float, never a boolean. Unlike the shared check, subclasses count."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
     try:
@@ -60,69 +72,41 @@ def is_finite(value: object) -> bool:
         return False
 
 
-def is_utf8(text: str) -> bool:
-    """False if ``text`` holds a lone surrogate."""
-    if text.isascii():
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def check_json_shape(text: str, *, depth: int, nodes: int) -> None:
     """Bound nesting and element count before any recursive decoder runs."""
-    level = 0
-    count = 1
-    for match in _JSON_TOKEN.finditer(text):
-        token = match[0]
-        if token in ("[", "{"):
-            level += 1
-            count += 1
-        elif token in ("]", "}"):
-            level -= 1
-        elif token == ",":
-            count += 1
-        if not 0 <= level <= depth:
-            raise ValueError("JSON nesting limit exceeded")
-        if count > nodes:
-            raise ValueError("JSON element limit exceeded")
+    try:
+        io.scan_json_shape(text, max_depth=depth, max_nodes=nodes)
+    except io.JSONNestingError as exc:
+        raise ValueError("JSON nesting limit exceeded") from exc
 
 
 def check_tree(value: object, *, depth: int, nodes: int, chars: int) -> None:
     """Bound a decoded value iteratively. A cyclic value exceeds the depth limit."""
-    stack: list[tuple[object, int]] = [(value, 0)]
-    count = 0
-    while stack:
-        node, level = stack.pop()
-        count += 1
-        if level > depth:
-            raise ValueError("nesting depth limit exceeded")
-        if isinstance(node, str):
-            chars -= len(node)
-        elif isinstance(node, Mapping):
-            items = cast("Mapping[object, object]", node)
-            if count + len(stack) + len(items) > nodes:
-                raise ValueError("element limit exceeded")
-            for key, item in items.items():
-                if isinstance(key, str):
-                    chars -= len(key)
-                stack.append((item, level + 1))
-        elif isinstance(node, list | tuple):
-            sequence = cast("list[object] | tuple[object, ...]", node)
-            if count + len(stack) + len(sequence) > nodes:
-                raise ValueError("element limit exceeded")
-            stack.extend((item, level + 1) for item in sequence)
-        if chars < 0:
-            raise ValueError("text limit exceeded")
+    try:
+        io.check_json_tree(
+            value,
+            max_depth=depth,
+            depth_mode="all_nodes_zero_based",
+            max_nodes=nodes,
+            max_string_chars=chars,
+            check_finite_floats=False,
+        )
+    except io.JSONNestingError as exc:
+        raise ValueError("nesting depth limit exceeded") from exc
+    except io.JSONNodeLimitError as exc:
+        raise ValueError("element limit exceeded") from exc
+    except io.BoundedIOError as exc:
+        raise ValueError("text limit exceeded") from exc
 
 
 # Paths
 
 
 def _temporary_roots() -> list[Path]:
-    """Configured temporary directories. ``gettempdir`` would write probe files to find one."""
+    """Configured temporary directories. ``gettempdir`` would write probe files to find one.
+
+    Unlike ``bounded_io.temporary_roots``, an explicit ``tempfile.tempdir`` is the only root.
+    """
     if tempfile.tempdir is not None:
         return [Path(os.fsdecode(tempfile.tempdir))]
     configured = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
@@ -153,35 +137,20 @@ def check_relative(relative: Path, *, leaf: bool = True) -> None:
 def open_directory(root: Path, relative: Path, *, create: bool = False) -> Generator[int]:
     """Yield a directory handle for ``dir_fd`` use. It may not be readable itself."""
     check_relative(relative, leaf=False)
-    # Open first: mkdir on an existing directory can fail on a read-only filesystem.
-    try:
-        fd = os.open(root, WALK_FLAGS)
-    except FileNotFoundError:
-        if not create:
-            raise
-        root.mkdir(parents=True, exist_ok=True)
-        fd = os.open(root, WALK_FLAGS)
-    try:
-        for part in relative.parts:
-            try:
-                child = os.open(part, WALK_FLAGS, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                with suppress(FileExistsError):
-                    os.mkdir(part, dir_fd=fd)
-                child = os.open(part, WALK_FLAGS, dir_fd=fd)
-            # Swap before closing, so a failed close cannot close one number twice.
-            previous, fd = fd, child
-            os.close(previous)
+    if create:
+        # Open first: mkdir on an existing directory can fail on a read-only filesystem.
+        try:
+            with io.open_directory_nofollow(root, readable=False):
+                pass
+        except FileNotFoundError:
+            root.mkdir(parents=True, exist_ok=True)
+    with io.open_directory_walk(root, relative, create=create, max_depth=MAX_PATH_DEPTH) as fd:
         yield fd
-    finally:
-        os.close(fd)
 
 
 def check_syncable(fd: int) -> None:
     """Refuse a directory that cannot be synced before anything is written to it."""
-    os.close(os.open(".", _DIR_FLAGS, dir_fd=fd))
+    io.check_syncable_dir(fd)
 
 
 def sync_directory(fd: int) -> None:
@@ -189,11 +158,7 @@ def sync_directory(fd: int) -> None:
 
     An unreadable directory raises ``PermissionError``.
     """
-    readable = os.open(".", _DIR_FLAGS, dir_fd=fd)
-    try:
-        os.fsync(readable)
-    finally:
-        os.close(readable)
+    io.sync_directory_fd(fd)
 
 
 # Files
@@ -205,25 +170,16 @@ def read_at(parent: int, name: str, limit: int, *, stable: bool = False) -> byte
         raise ValueError("invalid byte limit")
     if name in ("", ".", "..") or "/" in name:
         raise ValueError("invalid artifact path")
-    fd = os.open(name, READ_FLAGS, dir_fd=parent)
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise UnsafeFileError("non-regular artifact")
-        if before.st_size > limit:
-            raise UnsafeFileError("artifact byte budget exceeded")
-        data = bytearray()
-        while block := os.read(fd, min(_READ_CHUNK_BYTES, limit + 1 - len(data))):
-            data += block
-            if len(data) > limit:
-                raise UnsafeFileError("artifact byte budget exceeded")
-        if stable and (
-            len(data) != before.st_size or os.fstat(fd).st_mtime_ns != before.st_mtime_ns
-        ):
-            raise UnstableFileError("artifact changed while reading")
-        return bytes(data)
-    finally:
-        os.close(fd)
+        return io.read_at_fd(
+            parent, name, max_bytes=limit, stable="size_and_mtime" if stable else "none"
+        )
+    except io.FileSizeLimitError as exc:
+        raise io.FileSizeLimitError("artifact byte budget exceeded") from exc
+    except io.UnsafeFileError as exc:
+        raise UnsafeFileError("non-regular artifact") from exc
+    except io.UnstableFileError as exc:
+        raise UnstableFileError("artifact changed while reading") from exc
 
 
 def read_file(root: Path, relative: Path, limit: int) -> bytes:
@@ -238,22 +194,7 @@ def read_file(root: Path, relative: Path, limit: int) -> bytes:
 
 def write_new_at(parent: int, name: str, data: bytes, mode: int) -> None:
     """Create and sync one new file. Remove it again if any step fails."""
-    fd = os.open(name, CREATE_FLAGS, mode, dir_fd=parent)
-    try:
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError("write made no progress")
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(name, dir_fd=parent)
-        raise
+    io.write_new_at_fd(parent, name, data, mode=mode, mode_policy="umask", durable=True)
 
 
 def _discard_stage(parent: int, stage: str, folder: int, names: list[str]) -> None:
@@ -296,7 +237,7 @@ def publish_directory(
         stage = prefix + secrets.token_hex(16)
         os.mkdir(stage, 0o700, dir_fd=parent)
         try:
-            folder = os.open(stage, _DIR_FLAGS, dir_fd=parent)
+            folder = os.open(stage, io.READ_DIR_FLAGS, dir_fd=parent)
         except BaseException:
             with suppress(OSError):
                 os.rmdir(stage, dir_fd=parent)

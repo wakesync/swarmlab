@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import time
 from decimal import Decimal
-from typing import cast
+
+from swarmlab.common import bounded_io as io
 
 MAX_JSON_DEPTH = 64
 MAX_JSON_NODES = 1_000_000
@@ -61,19 +62,14 @@ def require_clean_text(
     allow_nul: bool = False,
 ) -> str:
     """Require a valid UTF-8 string free of surrogates and (by default) NUL bytes."""
-    if type(value) is not str:
-        raise ValueError(f"invalid {name}")
-    if len(value) < min_chars or (max_chars is not None and len(value) > max_chars):
-        raise ValueError(f"invalid {name}")
-    if not allow_nul and "\0" in value:
-        raise ValueError(f"invalid {name}")
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"invalid Unicode in {name}") from None
-    if max_bytes is not None and len(encoded) > max_bytes:
-        raise ValueError(f"oversize {name}")
-    return value
+    return io.require_clean_text(
+        value,
+        name,
+        min_chars=min_chars,
+        max_chars=max_chars,
+        max_bytes=max_bytes,
+        allow_nul=allow_nul,
+    )
 
 
 def require_finite_decimal(
@@ -121,26 +117,13 @@ def remaining_seconds(deadline: float | None, *, cap: float) -> float:
 
 def check_json_depth(text: str, *, max_depth: int) -> None:
     """Iteratively reject JSON container nesting beyond ``max_depth`` before parsing."""
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-            if depth > max_depth:
-                raise ValueError("JSON nesting too deep")
-        elif ch in "}]" and depth > 0:
-            depth -= 1
+    io.scan_json_shape(text, max_depth=max_depth)
+
+
+def _decimal_guard(item: object) -> tuple[bool, object]:
+    if isinstance(item, Decimal) and not item.is_finite():
+        raise ValueError("non-finite JSON number")
+    return False, item
 
 
 def audit_json_value(
@@ -156,46 +139,14 @@ def audit_json_value(
         if max_nodes is None
         else require_strict_int("max_nodes", max_nodes, 1, MAX_JSON_NODES_CEILING)
     )
-    stack: list[tuple[object, int]] = [(value, 0)]
-    nodes = 0
-    while stack:
-        current, depth = stack.pop()
-        nodes += 1
-        if nodes > node_limit:
-            raise ValueError("JSON exceeds node limit")
-        if isinstance(current, float):
-            if not math.isfinite(current):
-                raise ValueError("non-finite JSON number")
-            continue
-        if isinstance(current, Decimal):
-            if not current.is_finite():
-                raise ValueError("non-finite JSON number")
-            continue
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8")
-            except UnicodeEncodeError:
-                raise ValueError("invalid Unicode surrogate in JSON") from None
-            continue
-        if isinstance(current, dict):
-            mapping = cast(dict[object, object], current)
-            next_depth = depth + 1
-            if next_depth > max_depth:
-                raise ValueError("JSON nesting too deep")
-            if len(mapping) > max_object_keys:
-                raise ValueError("JSON object exceeds key limit")
-            for key, item in mapping.items():
-                if isinstance(key, str):
-                    try:
-                        key.encode("utf-8")
-                    except UnicodeEncodeError:
-                        raise ValueError("invalid Unicode surrogate in JSON") from None
-                stack.append((item, next_depth))
-            continue
-        if isinstance(current, list):
-            items = cast(list[object], current)
-            next_depth = depth + 1
-            if next_depth > max_depth:
-                raise ValueError("JSON nesting too deep")
-            for item in items:
-                stack.append((item, next_depth))
+    try:
+        io.check_json_tree(
+            value,
+            max_depth=max_depth,
+            max_nodes=node_limit,
+            max_object_keys=max_object_keys,
+            check_utf8_strings=True,
+            unwrap_node=_decimal_guard,
+        )
+    except io.BoundedIOError as exc:
+        raise ValueError(str(exc)) from exc

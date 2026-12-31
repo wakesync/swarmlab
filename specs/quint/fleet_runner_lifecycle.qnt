@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 733d045e1c2a059ea00b45fbab83f5eb6150bae1902540d27bc25d431cdcc601
+// last_checked_digest: a706346cacbba1a285c77623cfdf40fc75070b81b47f4892d5eb68db2ce3c1fb
 // budget models exhaustion. Only the CLI reports a replacement or overrun
 // as exit 1; their relative rank is tested in Python. code is the lifecycle
 // jail check; after it passes, the CLI reports overrun or unavailable final

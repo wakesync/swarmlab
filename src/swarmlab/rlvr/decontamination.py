@@ -124,6 +124,7 @@ _ROW_METADATA_KEYS = frozenset(
         "improvement_ratio",
         "delta_pct",
         "evidence_level",
+        "witness_key_check",
         "replicates",
         "direction",
         "verdict",

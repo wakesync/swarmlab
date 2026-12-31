@@ -54,12 +54,42 @@ def load_metal() -> Any:
 metal = load_metal()
 MAX_PLAN = 8 << 20
 MAX_FILES = 10000
+# Popen.returncode for a lost status. No real exit code or signal has this value.
+LOST_STATUS = sys.maxsize
 Record = dict[str, Any]
 
 
 def require(ok: bool, message: str) -> None:
     if not ok:
         raise ValueError(message)
+
+
+def wait_status(proc: subprocess.Popen[bytes], timeout: float) -> int | None:
+    """Like Popen.wait, but return None for a lost status, which Popen reports as 0.
+
+    A lost status is recorded as LOST_STATUS. While returncode is None, Popen's own
+    cleanup would wait again for a PID that may already belong to another process.
+    """
+    if proc.returncode is not None:
+        return None if proc.returncode == LOST_STATUS else proc.returncode
+    end = time.monotonic() + timeout
+    delay = 0.0005
+    while True:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except ChildProcessError:
+            proc.returncode = LOST_STATUS
+            return None
+        if pid:
+            # Already reaped: an interrupt during conversion must not leave returncode None.
+            proc.returncode = LOST_STATUS
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return proc.returncode
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        delay = min(delay * 2, left, 0.05)
+        time.sleep(delay)
 
 
 def git(
@@ -103,6 +133,11 @@ def git(
         "core.fsmonitor=false",
         *args,
     ]
+    # Refuse early if statuses are sure to be unreliable. wait_status catches later changes.
+    require(
+        signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL,
+        "SIGCHLD must be SIG_DFL to reliably collect git exit status",
+    )
     end = time.monotonic() + timeout
     data = bytearray()
     with (
@@ -141,12 +176,16 @@ def git(
                     require(limit >= 0 and entries >= 0, "git output limit exceeded")
                     require(key.fd == proc.stdout.fileno(), "git diagnostic: " + repr(chunk[:256]))
                     data.extend(chunk)
-            code = proc.wait(timeout=max(0, end - time.monotonic()))
+            code = wait_status(proc, max(0, end - time.monotonic()))
         except BaseException:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            if proc.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
             raise
+    # Checked after the block above: a reaped PID may be reused and must not be signaled.
+    if code is None:
+        raise ValueError(f"git {args[0]} exit status was lost")
     require(code == 0 or (conflict and code == 1), f"git {args[0]} exited {code}")
     return code, bytes(data)
 

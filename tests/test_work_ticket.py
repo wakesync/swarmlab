@@ -34,6 +34,7 @@ from swarmlab.contracts.work_ticket import (
     parse_ticket_text,
     ticket_json,
 )
+from swarmlab.sandbox.patch_guard import inspect_unified_diff
 
 EXAMPLES = Path(__file__).parent / "fixtures" / "work_tickets" / "swarmlab-v1.yaml"
 TEST = "tests/test_thing.py"
@@ -261,6 +262,15 @@ def test_case_variant_report_does_not_depend_on_list_order() -> None:
 @pytest.mark.parametrize("risk", list(TicketRisk))
 def test_frozen_paths_rejected_at_any_risk(path: str, risk: str) -> None:
     assert "frozen_path" in codes(payload(owned_files=[SOURCE, TEST, path], risk=risk))
+
+
+def test_bounded_sandbox_helper_is_frozen_even_if_explicitly_allowed() -> None:
+    path = "src/swarmlab/sandbox/_bounded.py"
+    owned = [SOURCE, TEST, path]
+    assert codes(payload(owned_files=owned, risk="sensitive")) == {"frozen_path"}
+    patch = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
+    result = inspect_unified_diff(patch, (path,), FROZEN_PATHS)
+    assert not result.ok and result.reason == "frozen path"
 
 
 def test_ticket_checker_and_guest_image_recipe_are_frozen() -> None:

@@ -2,10 +2,8 @@
 
 import json
 import math
-import os
-import secrets
-import stat
-from contextlib import suppress
+
+from swarmlab.common import bounded_io as io
 
 
 def _number(token: str) -> float:
@@ -36,46 +34,22 @@ def profiler_rows(text: str) -> object:
 def loads(text: str | bytes) -> object:
     if len(text) > 4 << 20:
         raise ValueError("oversized JSON")
-    return json.loads(text, parse_constant=_number, parse_float=_number, object_pairs_hook=_unique)
+    if isinstance(text, bytes):
+        text = text.decode(json.detect_encoding(text), errors="surrogatepass")
+    return io.loads_strict_json(text, on_recursion_error="raise")
 
 
 def publish(
     directory: int, name: str, data: bytes, *, mode: int | None = None, durable: bool = True
 ) -> None:
-    if name in ("", ".", "..") or "/" in name or "\x00" in name:
-        raise ValueError("invalid publication name")
-    with suppress(FileNotFoundError):
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("invalid publication target")
-        if mode is None:
-            mode = info.st_mode & 0o777
-    tmp = ".pending-" + secrets.token_hex(16)
-    fd = os.open(
-        tmp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o666 if mode is None else 0o600,
-        dir_fd=directory,
+    io.atomic_write_at_fd(
+        directory,
+        name,
+        data,
+        mode=mode,
+        mode_policy="force" if mode is not None else "preserve",
+        durable=durable,
     )
-    try:
-        try:
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                stream.write(data)
-                stream.flush()
-                if mode is not None:
-                    os.fchmod(fd, mode)
-                if durable:
-                    os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        if durable:
-            with suppress(OSError):
-                os.fsync(directory)
-    except BaseException:
-        with suppress(FileNotFoundError):
-            os.unlink(tmp, dir_fd=directory)
-        raise
 
 
 # python -I guests cannot import the host harness. Keep the leader waitable

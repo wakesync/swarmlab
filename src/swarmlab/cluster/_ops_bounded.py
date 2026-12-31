@@ -7,8 +7,6 @@ operator and may itself be reached through one, such as ``/var/run``.
 from __future__ import annotations
 
 import errno
-import json
-import math
 import os
 import secrets
 import socket
@@ -29,35 +27,31 @@ from urllib.request import (
     build_opener,
 )
 
+from swarmlab.common import bounded_io as io
+
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 4_000_000
 _CUT_RETRY_S = 0.05
 
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
 
 def read_file(path: Path, *, max_bytes: int, what: str) -> bytes:
     """Read one bounded regular file. ``OSError`` passes through, as for a missing file."""
     try:
-        fd = os.open(path, _READ_FLAGS)
+        fd = io.open_regular_file(path, walk_ancestors=False)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"refusing symlink {what} path: {path}") from exc
         raise
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{what} path must be a regular file: {path}")
-        if info.st_size > max_bytes:
-            raise ValueError(f"{what} file exceeds maximum size ({max_bytes} bytes)")
-        stream = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
+        stream = io.fdopen_regular_fd(fd, max_bytes=max_bytes, max_bytes_ceiling=None)
+    except io.FileSizeLimitError as exc:
+        raise ValueError(f"{what} file exceeds maximum size ({max_bytes} bytes)") from exc
+    except io.UnsafeFileError as exc:
+        raise ValueError(f"{what} path must be a regular file: {path}") from exc
     with stream:
-        data = stream.read(max_bytes + 1)
+        data: bytes = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"{what} file exceeds maximum size ({max_bytes} bytes)")
     return data
@@ -85,20 +79,13 @@ def write_file(target: Path, data: bytes, *, max_bytes: int, what: str, mode: in
     if len(data) > max_bytes:
         raise ValueError(f"{what} payload exceeds maximum size ({len(data)} > {max_bytes} bytes)")
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Not the shared directory helpers: they refuse a symlinked parent.
     parent = os.open(target.parent, _DIRECTORY_FLAGS)
     try:
         temp = f".swarmlab-{secrets.token_hex(16)}.tmp"
-        fd = os.open(temp, _CREATE_FLAGS, mode, dir_fd=parent)
+        # The new mode never depends on the old file, and the umask may only narrow it.
+        io.write_new_at_fd(parent, temp, data, mode=mode, mode_policy="umask", durable=True)
         try:
-            try:
-                stream = os.fdopen(fd, "wb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
             check_target(target, what, dir_fd=parent)
             os.replace(temp, target.name, src_dir_fd=parent, dst_dir_fd=parent)
         except BaseException:
@@ -117,45 +104,23 @@ def check_tree(
     value: object, *, max_depth: int = MAX_JSON_DEPTH, max_nodes: int = MAX_JSON_NODES
 ) -> None:
     """Bound a parsed document. Shared YAML nodes count once per reference."""
-    seen = 0
-    pending: list[tuple[object, int]] = [(value, 1)]
-    while pending:
-        node, depth = pending.pop()
-        children: list[object] = []
-        if isinstance(node, dict):
-            children.extend(cast(dict[object, object], node).values())
-        elif isinstance(node, list):
-            children.extend(cast(list[object], node))
-        elif isinstance(node, float) and not math.isfinite(node):
-            raise ValueError("non-finite number")
-        else:
-            continue
-        if depth > max_depth:
-            raise ValueError("nesting depth exceeded")
-        seen += len(children)
-        if seen > max_nodes:
-            raise ValueError("too many values")
-        pending.extend((child, depth + 1) for child in children)
-
-
-def _refuse_constant(token: str) -> object:
-    raise ValueError(f"non-finite number: {token}")
-
-
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return result
+    try:
+        # This limit does not count the root, the shared one does.
+        io.check_json_tree(value, max_depth=max_depth, max_nodes=max_nodes + 1)
+    except io.JSONNestingError as exc:
+        raise ValueError("nesting depth exceeded") from exc
+    except io.JSONNodeLimitError as exc:
+        raise ValueError("too many values") from exc
+    except io.BoundedIOError as exc:
+        raise ValueError("non-finite number") from exc
 
 
 def loads_json(raw: bytes, *, max_depth: int = MAX_JSON_DEPTH) -> object:
     """Parse UTF-8 JSON without duplicate keys, non-finite numbers or deep nesting."""
     try:
-        value: object = json.loads(
-            raw.decode("utf-8"), parse_constant=_refuse_constant, object_pairs_hook=_unique
-        )
-    except RecursionError as exc:
+        # Decoded here, so that a bytearray is held to UTF-8 as well.
+        value: object = io.loads_strict_json(raw.decode("utf-8"))
+    except io.JSONNestingError as exc:
         raise ValueError("nesting depth exceeded") from exc
     check_tree(value, max_depth=max_depth)
     return value

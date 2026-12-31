@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +28,9 @@ from swarmlab.telemetry.store import TelemetryStore
 from test_live_agent_and_rlvr import WORKER_TOKEN, FakeWorker
 
 type Row = dict[str, Any]
+
+
+WIN, TIE = "UNVERIFIED_WIN", "UNVERIFIED_TIE"
 
 
 def put(path: Path, body: Row) -> None:
@@ -95,6 +99,8 @@ def fixture(
                     metric=score,
                     promoted=True,
                     result_niche_key="special",
+                    evidence_level=4,
+                    security_acceptance=True,
                 ),
             ]
             summary["legs"] = [
@@ -162,6 +168,16 @@ def check(blocks: list[Path], **options: Any) -> Row:
     return audit(blocks, direction="minimize", **options)
 
 
+def outcome(result: Row) -> str | None:
+    """The unverified outcome of a completed audit. The verdict itself never claims one."""
+    assert (result["verdict"], result["score_evidence"]) == ("INCONCLUSIVE", "unverified_telemetry")
+    return result["telemetry_outcome"]
+
+
+def inconclusive(result: Row) -> bool:
+    return result["verdict"] == "INCONCLUSIVE" and result["telemetry_outcome"] is None
+
+
 def _record_turns(roots: list[Path]) -> None:
     """Add synthetic served-model evidence to each compact paid leg."""
     for folder in (root / arm for root in roots for arm in ARMS):
@@ -193,15 +209,15 @@ def test_exact_block_statistics(tmp_path: Path) -> None:
     blocks = fixture(tmp_path, 6, report=True)
     _record_turns(blocks)
     one = check(blocks[:1], target="6")
-    assert one["verdict"] == "INCONCLUSIVE" and not one["flags"]
+    assert inconclusive(one) and not one["flags"]
     a, _, c = one["blocks"][0]
     assert a["episodes_to_target"] is None and c["episodes_to_target"] == 2
     assert c["aupc"] == "13/2" and c["spend_usd"] == "3/10"
-    assert c["verified_pass_rate"] == "1/2" and c["best_verified_s"] == "5"
+    assert c["unverified_pass_rate"] == "1/2" and c["best_unverified_s"] == "5"
     assert c["curve"][0]["best_so_far"] == 10 and c["niche_count"] == 1
-    assert check(blocks[:5])["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(check(blocks[:5]))
     result = check(blocks)
-    assert result["verdict"] == "VERIFIED_WIN"
+    assert outcome(result) == WIN
     assert "No Witness signatures checked" in result["scope"]
     assert result == check(blocks)
     for test in result["comparisons"].values():
@@ -220,13 +236,13 @@ def test_tied_rank_and_magnitude() -> None:
 def test_both_controls_and_tie(tmp_path: Path) -> None:
     tied = fixture(tmp_path / "tie", 6, (6, 6, 6))
     _record_turns(tied)
-    assert check(tied[:1])["verdict"] == "INCONCLUSIVE"
-    assert check(tied)["verdict"] == "TIE"
-    assert check(fixture(tmp_path / "solo", 6, (4, 7, 5)))["verdict"] == "INCONCLUSIVE"
-    assert check(fixture(tmp_path / "parallel", 6, (7, 4, 5)))["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(check(tied[:1]))
+    assert outcome(check(tied)) == TIE
+    assert inconclusive(check(fixture(tmp_path / "solo", 6, (4, 7, 5))))
+    assert inconclusive(check(fixture(tmp_path / "parallel", 6, (7, 4, 5))))
     high = fixture(tmp_path / "high", 6, (11, 12, 13))
     _record_turns(high)
-    assert audit(high, direction="maximize")["verdict"] == "VERIFIED_WIN"
+    assert outcome(audit(high, direction="maximize")) == WIN
 
 
 @pytest.mark.parametrize(
@@ -255,7 +271,7 @@ def test_unmatched(tmp_path: Path, key: str, value: Any) -> None:
     put(path, s)
     assert check(blocks)["verdict"] == "REFUSED"
     result = check(blocks, allow_unmatched=True)
-    assert result["verdict"] == "INCONCLUSIVE" and "COMPARISON_UNMATCHED" in result["flags"]
+    assert inconclusive(result) and "COMPARISON_UNMATCHED" in result["flags"]
     assert result["conditions"][key] == "mismatch"
 
 
@@ -269,10 +285,7 @@ def test_unknown_is_not_matched(tmp_path: Path) -> None:
             s["evidence_floor"] = "verified_oracle"
             put(path, s)
     result = check(blocks)
-    assert (
-        result["verdict"] == "INCONCLUSIVE"
-        and result["conditions"]["witness_policy"] == "not recorded"
-    )
+    assert inconclusive(result) and result["conditions"]["witness_policy"] == "not recorded"
     assert result["conditions"]["evidence_floor"] == "matched"
 
 
@@ -281,7 +294,7 @@ def test_unknown_is_not_matched(tmp_path: Path) -> None:
 )
 def test_asymmetry(tmp_path: Path, reason: str) -> None:
     result = check(fixture(tmp_path, 6, failure=reason))
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"]
+    assert inconclusive(result) and result["flags"]
 
 
 def test_contention_and_missing(tmp_path: Path) -> None:
@@ -293,7 +306,7 @@ def test_contention_and_missing(tmp_path: Path) -> None:
     assert check(blocks)["flags"] == ["witness_contention"]
     path.with_name("ledger.jsonl").unlink()
     result = check(blocks)
-    assert result["verdict"] == "INCONCLUSIVE" and "incomplete_telemetry" in result["flags"]
+    assert inconclusive(result) and "incomplete_telemetry" in result["flags"]
 
 
 def test_fabricated_summaries_listed(tmp_path: Path) -> None:
@@ -341,11 +354,11 @@ def test_compact_sqlite_dual_sources(tmp_path: Path) -> None:
             con.execute("INSERT INTO events VALUES (?,?,?,?)", (run, i, "leg.completed", line))
         con.commit()
     original = db.read_bytes()
-    assert check(blocks)["verdict"] == "INCONCLUSIVE" and original == db.read_bytes()
+    assert inconclusive(check(blocks)) and original == db.read_bytes()
     ledger.write_text(ledger.read_text().replace("0.1", "0.2"))
     assert check(blocks)["verdict"] == "REFUSED"
     ledger.unlink()
-    assert check(blocks)["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(check(blocks))
     for suffix in ("-wal", "-shm", "-journal"):
         side = folder / (db.name + suffix)
         side.touch()
@@ -424,7 +437,7 @@ def test_real_store_and_fleet_shapes(tmp_path: Path) -> None:
         for i, (kind, payload) in enumerate(events):
             store.append(run, kind=kind, payload=payload, tick=i, ts_ms=1000000 + i)
     result = check(blocks)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["missing_conditions"]
+    assert inconclusive(result) and result["flags"] == ["missing_conditions"]
     assert result["blocks"][0][0]["aupc"] == "43/5"
     # Edit an otherwise unused field to isolate digest verification from the
     # independent consistency checks on scores, promotions and verdicts.
@@ -441,6 +454,54 @@ def test_real_store_and_fleet_shapes(tmp_path: Path) -> None:
         con.execute("UPDATE events SET event_json=replace(event_json,'pass','fail') WHERE seq=4")
         con.commit()
     assert check(blocks)["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "flagged"),
+    [
+        ((), ("finished",), False),
+        ((), (), True),
+        ((), ("finished", "vm"), True),  # No reader keeps this row, but the finish is not last.
+        (("started",), ("finished",), True),
+        (("vm",), ("finished",), False),
+    ],
+)
+def test_a_full_recording_must_be_whole(
+    tmp_path: Path, before: tuple[str, ...], after: tuple[str, ...], flagged: bool
+) -> None:
+    blocks = fixture(tmp_path)
+    for arm in ARMS[:2]:
+        folder = blocks[0] / arm
+        run = get(folder / "meta.json")["run_id"]
+        summary = get(folder / "status.json")["summary"]
+        legs = [json.loads(line) for line in (folder / "ledger.jsonl").read_text().splitlines()]
+        (folder / "ledger.jsonl").unlink()
+        start = {"phase": "started", "max_budget_usd": 1}
+        payloads: dict[str, Row] = {
+            "started": start | ({"gap_tracking": 1} if arm == ARMS[0] else {}),
+            "finished": {"phase": "finished", "summary": summary},
+            "vm": {"state": "reaped"},
+        }
+        first, last = legs[0]["ts_ms"], legs[-1]["ts_ms"]
+        rows = [(name, first) for name in ("started", *before)] + [("leg", 0)]
+        rows += [(name, last) for name in after]
+        with TelemetryStore(folder / "telemetry.sqlite") as store:
+            for name, at in rows:
+                for ts, payload in (
+                    [(leg["ts_ms"], leg["payload"]) for leg in legs]
+                    if name == "leg"
+                    else [(at, payloads[name])]
+                ):
+                    kinds = {"leg": "leg.completed", "vm": "vm.lifecycle"}
+                    kind = kinds.get(name, "run.lifecycle")
+                    store.append(run, kind=kind, tick=0, ts_ms=ts, payload=payload)
+    result = check(blocks)
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert ("incomplete_telemetry" in result["flags"]) is flagged
+    # The third arm is a compact report. It is no fault, but it shows no gap tracking either.
+    (note,) = result["notes"]
+    clean = "vm" not in after  # A row after the finish belongs to no tracked segment.
+    assert note.startswith(f"{2 if clean else 3} of 3 arms: ") and "gap tracking" in note
 
 
 @pytest.mark.parametrize(
@@ -503,7 +564,7 @@ def test_cli(tmp_path: Path) -> None:
         str(out),
     ]
     first = subprocess.run(args, check=True, capture_output=True, text=True)
-    assert json.loads(first.stdout)["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(json.loads(first.stdout))
     assert (out / "audit.json").read_text() == first.stdout
     assert "secret" not in first.stdout + (out / "audit.md").read_text()
     assert subprocess.run(args, check=False, capture_output=True).returncode == 2
@@ -520,7 +581,7 @@ def test_partial_stream_and_forged_frontier(tmp_path: Path) -> None:
     raw = path.read_text()
     path.write_text(raw.splitlines()[0] + "\n")
     partial = check(blocks)
-    assert partial["verdict"] == "INCONCLUSIVE" and "incomplete_telemetry" in partial["flags"]
+    assert inconclusive(partial) and "incomplete_telemetry" in partial["flags"]
     path.write_text(
         raw
         + json.dumps(
@@ -537,7 +598,7 @@ def test_witness_signals_in_metric_sample(tmp_path: Path) -> None:
     with path.open("a") as stream:
         stream.write(json.dumps(dict(kind="metric.sample", ts_ms=1120000, payload=sample)) + "\n")
     result = check(blocks)
-    assert result["flags"] == ["witness_contention"] and result["verdict"] == "INCONCLUSIVE"
+    assert result["flags"] == ["witness_contention"] and inconclusive(result)
 
 
 def test_sqlite_rejects_view_and_foreign_rows(tmp_path: Path) -> None:
@@ -566,7 +627,7 @@ def test_unequal_final_bests_preclude_tie(tmp_path: Path) -> None:
             status["budget"].update(cap_usd=0.3, remaining_usd=0)
             put(path, status)
     result = check(blocks)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert result["comparisons"][ARMS[1]]["ties"] == 6
 
 
@@ -693,7 +754,7 @@ def test_one_file_cannot_manufacture_win(
         )
         direction = "maximize" if fleet else "minimize"
         honest = audit(roots, direction=direction)
-        assert honest["verdict"] == "INCONCLUSIVE" and not honest["flags"], honest.get("location")
+        assert inconclusive(honest) and not honest["flags"], honest.get("location")
         assert honest["comparisons"][ARMS[1]]["ties"] == 6
         for arm in ARMS:
             folder = roots[-1] / arm
@@ -720,7 +781,7 @@ def test_one_file_cannot_manufacture_win(
                     if key in fields:
                         fields[key] = 0
                         put(path, row)
-                        assert audit(roots, direction=direction)["verdict"] != "VERIFIED_WIN", key
+                        assert audit(roots, direction=direction)["telemetry_outcome"] != WIN, key
                         path.write_bytes(original)
             if fleet:
                 path = folder / "telemetry.sqlite"
@@ -750,7 +811,7 @@ def test_one_file_cannot_manufacture_win(
                     else:
                         rows[0]["payload"][key] = value
                     path.write_text("".join(json.dumps(e) + "\n" for e in rows))
-                    assert audit(roots, direction=direction)["verdict"] != "VERIFIED_WIN", key
+                    assert audit(roots, direction=direction)["telemetry_outcome"] != WIN, key
                 path.write_bytes(original)
 
 
@@ -782,7 +843,7 @@ def test_unmetered_spend_quarantines_wins(tmp_path: Path, cost: float, all_arms:
             status["budget"].update(spent_usd=2 * cost, remaining_usd=1 - 2 * cost)
             put(folder / "status.json", status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     for block in result["blocks"]:
         for name, arm_result in zip(ARMS, block, strict=True):
             assert ("unmetered_spend" in arm_result["flags"]) == (name in arms)
@@ -795,7 +856,7 @@ def test_router_spend_mismatch_on_one_control(tmp_path: Path) -> None:
     meta["router_after"]["equiv_cost_usd"] = 13
     put(path, meta)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert "router_spend_mismatch" in result["blocks"][0][0]["flags"]
 
 
@@ -829,7 +890,7 @@ def test_unscored_unmetered_leg_quarantines_win(
             meta["router_after"]["equiv_cost_usd"] = 9 + router_delta
         put(folder / "meta.json", meta)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert "unmetered_spend" in result["flags"]
     expected = (
         ["missing_router_spend", "unmetered_spend"] if router_delta is None else ["unmetered_spend"]
@@ -863,7 +924,7 @@ def test_missing_or_frozen_router_spend_quarantines_wins(
         _save(folder / "ledger.jsonl", rows)
         put(folder / "status.json", status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert "missing_router_spend" in result["flags"]
     for block in result["blocks"]:
         assert block[2]["flags"] == ["missing_router_spend"]
@@ -924,7 +985,7 @@ def _turns(
 
 def test_trailing_leg_without_calls_keeps_win(tmp_path: Path) -> None:
     result = _turns(fixture(tmp_path, 6, (7, 7, 6)), (0.1, 0.2), tail={})
-    assert result["verdict"] == "VERIFIED_WIN" and not result["flags"]
+    assert outcome(result) == WIN and not result["flags"]
 
 
 # A negative cost here means that leg has no turn event.
@@ -951,7 +1012,7 @@ def test_unmetered_leg_cannot_pose_as_trailing_leg_without_calls(
     tmp_path: Path, costs: tuple[float, ...], tail: Row, options: dict[str, bool]
 ) -> None:
     result = _turns(fixture(tmp_path, 6, (7, 7, 6)), costs, tail=tail, **options)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     for block in result["blocks"]:
         assert all("unmetered_spend" in arm["flags"] for arm in block)
 
@@ -959,9 +1020,9 @@ def test_unmetered_leg_cannot_pose_as_trailing_leg_without_calls(
 @pytest.mark.parametrize("ids", [False, True])
 def test_turn_costs_cannot_exceed_booked_legs(tmp_path: Path, ids: bool) -> None:
     matched = _turns(fixture(tmp_path / "matched", 6, (7, 7, 6)), (0.1, 0.2), ids=ids)
-    assert matched["verdict"] == "VERIFIED_WIN" and not matched["flags"]
+    assert outcome(matched) == WIN and not matched["flags"]
     double = _turns(fixture(tmp_path / "double", 6, (7, 7, 6)), (0.3, 0.3), ids=ids)
-    assert double["verdict"] == "INCONCLUSIVE" and double["flags"] == ["turn_spend_mismatch"]
+    assert inconclusive(double) and double["flags"] == ["turn_spend_mismatch"]
 
 
 @pytest.mark.parametrize("tied", [False, True], ids=["winning", "tied"])
@@ -973,9 +1034,9 @@ def test_turn_costs_cannot_move_between_legs(
     # Legs book 0.10 then 0.20. Totals agree, but one leg cannot pay for its own turns.
     scores = (6, 6, 6) if tied else (7, 7, 6)
     honest = _turns(fixture(tmp_path / "honest", 6, scores), (0.1, 0.2), ids=ids)
-    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    assert outcome(honest) == (TIE if tied else WIN) and not honest["flags"]
     result = _turns(fixture(tmp_path / "moved", 6, scores), costs, ids=ids)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert inconclusive(result) and result["flags"] == ["turn_spend_mismatch"]
     assert all(
         # The other leg is left with spend that its turns do not explain.
         arm["flags"] == ["turn_spend_mismatch"] and arm["model_issues"] == ["unexplained_leg_spend"]
@@ -1004,12 +1065,12 @@ def test_serial_turn_costs_in_one_arm(tmp_path: Path, tied: bool, leg_ids: bool)
     rows.insert(1, dict(rows[0], payload=dict(rows[0]["payload"], turn=1)))
     _save(ledger, rows)
     honest = check(roots)
-    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    assert outcome(honest) == (TIE if tied else WIN) and not honest["flags"]
     rows[1]["payload"]["cost_usd"] = 0.1
     rows[3]["payload"]["cost_usd"] = 0.15
     _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["turn_spend_mismatch"]
+    assert inconclusive(result) and result["flags"] == ["turn_spend_mismatch"]
     assert [arm["flags"] for arm in result["blocks"][-1]] == [[], [], ["turn_spend_mismatch"]]
 
 
@@ -1032,11 +1093,11 @@ def test_turns_must_explain_leg_spend(
     arm = result["blocks"][-1][2]
     assert not result["flags"] and result["comparisons"] == honest["comparisons"]
     if gap:
-        assert result["verdict"] == "INCONCLUSIVE"
+        assert inconclusive(result)
         assert arm["model_issues"] == ["unexplained_leg_spend"]
         assert Fraction(arm["unexplained_spend_usd"]) == Fraction("0.2") - Fraction(str(cost))
     else:
-        assert result["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+        assert outcome(result) == (TIE if tied else WIN)
         assert not arm["model_issues"] and Fraction(arm["unexplained_spend_usd"]) == 0
 
 
@@ -1055,7 +1116,7 @@ def test_turn_payload_from_another_run(
                 row["payload"]["run_id"] = get(folder / "meta.json")["run_id"]
         _save(folder / "ledger.jsonl", rows)
     honest = check(roots)
-    assert honest["verdict"] == ("TIE" if tied else "VERIFIED_WIN") and not honest["flags"]
+    assert outcome(honest) == (TIE if tied else WIN) and not honest["flags"]
     folder = roots[-1] / ARMS[2]
     rows = _events(folder / "ledger.jsonl")
     turn = next(row for row in rows if row.get("kind") == "llm.turn")
@@ -1095,7 +1156,7 @@ def test_real_fleet_tail_without_budget_for_a_call(
                     )
                 db.commit()
     result = audit(roots, direction="maximize")
-    assert result["verdict"] == "VERIFIED_WIN" and not result["flags"]
+    assert outcome(result) == WIN and not result["flags"]
 
 
 def test_nominal_llm_turns_above_cost_eps_quarantine_win(tmp_path: Path) -> None:
@@ -1126,7 +1187,7 @@ def test_nominal_llm_turns_above_cost_eps_quarantine_win(tmp_path: Path) -> None
     status["budget"].update(spent_usd=total, remaining_usd=round(1 - total, 12))
     put(folder / "status.json", status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert "unmetered_spend" in result["blocks"][0][2]["flags"]
 
 
@@ -1141,7 +1202,7 @@ def test_arm_flags_stay_sorted_with_unequal_infra_errors(tmp_path: Path) -> None
     _save(folder / "ledger.jsonl", rows)
     put(folder / "status.json", status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     arm_flags = result["blocks"][0][0]["flags"]
     assert arm_flags == ["unequal_infra_errors", "unmetered_spend"]
     assert arm_flags == sorted(arm_flags)
@@ -1149,7 +1210,7 @@ def test_arm_flags_stay_sorted_with_unequal_infra_errors(tmp_path: Path) -> None
 
 def test_primary_endpoint_and_final_gain_both_required(tmp_path: Path) -> None:
     blocks = fixture(tmp_path, 6, (7, 7, 7))
-    assert check(blocks[:5])["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(check(blocks[:5]))
     for root in blocks:
         # C achieves exactly the same best earlier, not a win or an exact tie.
         folder = root / ARMS[2]
@@ -1161,7 +1222,7 @@ def test_primary_endpoint_and_final_gain_both_required(tmp_path: Path) -> None:
         status["summary"]["legs"].reverse()
         put(folder / "status.json", status)
     result = check(blocks)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
     assert not result["comparisons"][ARMS[0]]["significant"]
     five = check(fixture(tmp_path / "five", 5))["comparisons"][ARMS[0]]
@@ -1184,7 +1245,7 @@ def test_moved_spend_and_missing_second_sources(tmp_path: Path) -> None:
         put(folder / "status.json", status)
     # 7.96 loses to 7.9, moving the same 0.50 spend gives 6.04 instead.
     honest = check(roots)
-    assert honest["verdict"] == "INCONCLUSIVE" and honest["comparisons"][ARMS[0]]["losses"] == 6
+    assert inconclusive(honest) and honest["comparisons"][ARMS[0]]["losses"] == 6
     for root in roots:
         ledger = root / ARMS[2] / "ledger.jsonl"
         rows = _events(ledger)
@@ -1198,7 +1259,7 @@ def test_moved_spend_and_missing_second_sources(tmp_path: Path) -> None:
         del s["summary"]["legs"]
         put(path, s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["unreconciled_legs"]
+    assert inconclusive(result) and result["flags"] == ["unreconciled_legs"]
     assert result["blocks"][0][2]["aupc"] == "151/25"
     roots = fixture(tmp_path / "missing", 6, report=True)
     path = roots[0] / ARMS[2] / "status.json"
@@ -1215,16 +1276,22 @@ def test_unpromoted_pass_and_copied_rows(tmp_path: Path) -> None:
         folder = root / ARMS[2]
         ledger = folder / "ledger.jsonl"
         rows = _events(ledger)
-        rows[0]["payload"]["stop_reason"] = "verified"
+        rows[0]["payload"].update(
+            stop_reason="verified", evidence_level=4, security_acceptance=True
+        )
         _save(ledger, rows)
         s = get(folder / "status.json")
         s["summary"]["legs"][0]["stop_reason"] = "verified"
         put(folder / "status.json", s)
     _record_turns(roots)
     result = check(roots, target="2")
-    assert result["verdict"] == "TIE"
+    assert outcome(result) == TIE
     c = result["blocks"][0][2]
-    assert c["verified"] == 2 and c["best_verified_s"] == "7" and c["episodes_to_target"] is None
+    assert (
+        c["unverified_passes"] == 2
+        and c["best_unverified_s"] == "7"
+        and c["episodes_to_target"] is None
+    )
     roots = fixture(tmp_path / "copies", 6)
     (roots[1] / ARMS[2] / "ledger.jsonl").write_bytes(
         (roots[0] / ARMS[2] / "ledger.jsonl").read_bytes()
@@ -1252,7 +1319,7 @@ def test_time_reversal(tmp_path: Path, sqlite: bool) -> None:
     else:
         _save(path, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and "clock_step_back" in result["flags"]
+    assert inconclusive(result) and "clock_step_back" in result["flags"]
 
 
 @pytest.mark.parametrize(
@@ -1314,7 +1381,7 @@ def test_quarantine(tmp_path: Path, field: str, value: Any, flag: str) -> None:
     put(folder / "status.json", s)
     _save(path, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and flag in result["flags"]
+    assert inconclusive(result) and flag in result["flags"]
     assert flag in result["blocks"][0][0]["flags"]
 
 
@@ -1336,7 +1403,7 @@ def test_rounding_unknown_billing_and_exhaustion(tmp_path: Path) -> None:
                 s["summary"]["legs"].reverse()
             put(path, s)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     assert not check(roots)["flags"]
     roots = fixture(tmp_path / "billing", 6)
     path = roots[0] / ARMS[0] / "status.json"
@@ -1344,7 +1411,7 @@ def test_rounding_unknown_billing_and_exhaustion(tmp_path: Path) -> None:
     s["budget"].update(spent_usd=0.31, remaining_usd=0.69)
     put(path, s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["unattributed_spend"]
+    assert inconclusive(result) and result["flags"] == ["unattributed_spend"]
     s["budget"].update(spent_usd=0.29, remaining_usd=0.71)
     put(path, s)
     assert check(roots)["verdict"] == "REFUSED"
@@ -1353,7 +1420,7 @@ def test_rounding_unknown_billing_and_exhaustion(tmp_path: Path) -> None:
 def test_descriptive_differences_and_partial_claims(tmp_path: Path) -> None:
     roots = fixture(tmp_path, report=True)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     c = result["blocks"][0][2]
     assert (c["speedup_x"], c["delta_s"], c["delta_s_per_equiv_usd"]) == ("2", "5", "20")
     assert c["against"][ARMS[0]]["speedup_x"] == "8/5"
@@ -1362,7 +1429,7 @@ def test_descriptive_differences_and_partial_claims(tmp_path: Path) -> None:
     assert "mean best gain 3" in (tmp_path / "out/audit.md").read_text()
     (roots[0] / ARMS[1] / "ledger.jsonl").unlink()
     partial = check(roots)
-    assert partial["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(partial)
     assert any(x.endswith(".best_verified_s") for x in partial["report_disagreements"])
     (roots[0] / "report.json").unlink()
     path = roots[0] / ARMS[2] / "meta.json"
@@ -1475,13 +1542,13 @@ def test_required_fields_from_meta(tmp_path: Path, field: str) -> None:
             put(path, s)
             put(path.with_name("meta.json"), m)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     meta = roots[0] / ARMS[1] / "meta.json"
     m = get(meta)
     del m[field]
     put(meta, m)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["conditions"][field] == "not recorded"
+    assert inconclusive(result) and result["conditions"][field] == "not recorded"
 
 
 def test_oracle_median_and_level(tmp_path: Path) -> None:
@@ -1506,11 +1573,17 @@ def test_oracle_median_and_level(tmp_path: Path) -> None:
     put(folder / "status.json", s)
     _save(ledger, rows)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     oracle["evidence_level"] = 2
     _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and "insufficient_oracle_evidence" in result["flags"]
+    assert inconclusive(result) and "insufficient_oracle_evidence" in result["flags"]
+    # A verdict event always records both fields, so one without them is damaged.
+    for field in ("evidence_level", "security_acceptance"):
+        kept = oracle.pop(field)
+        _save(ledger, rows)
+        assert check(roots)["verdict"] == "REFUSED"
+        oracle[field] = kept
     oracle.update(evidence_level=4, median=4)
     _save(ledger, rows)
     assert check(roots)["verdict"] == "REFUSED"
@@ -1524,7 +1597,7 @@ def test_run_identity_and_per_leg_evidence(tmp_path: Path) -> None:
     del status["summary"]["legs"][0]["spent_usd"]
     put(path, status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and "unreconciled_legs" in result["flags"]
+    assert inconclusive(result) and "unreconciled_legs" in result["flags"]
     for filename in ("status.json", "meta.json"):
         original = get(roots[0] / ARMS[1] / filename)
         path = folder / filename
@@ -1572,7 +1645,7 @@ def test_one_file_narrow_fleet_loss(
 ) -> None:
     roots = _fleet(tmp_path / "narrow", toy_problem, toy_workers, narrow=True)
     honest = audit(roots, direction="maximize")
-    assert honest["verdict"] == "INCONCLUSIVE" and not honest["flags"]
+    assert inconclusive(honest) and not honest["flags"]
     assert honest["comparisons"][ARMS[0]]["sign_flip_p"] == "7/64"
     folder = roots[-1] / ARMS[2]
     db = folder / "telemetry.sqlite"
@@ -1610,6 +1683,7 @@ def _narrow(tmp_path: Path) -> list[Path]:
     ledger = folder / "ledger.jsonl"
     rows = _events(ledger)
     rows[0]["payload"].update(spent_usd=0.2, stop_reason="verified", metric=9.9, promoted=True)
+    rows[0]["payload"].update(evidence_level=4, security_acceptance=True)
     rows[1]["payload"].update(spent_usd=0.5, metric=6.9)
     _save(ledger, rows)
     s = get(folder / "status.json")
@@ -1627,10 +1701,7 @@ def _narrow(tmp_path: Path) -> list[Path]:
 def test_one_file_narrow_compact_loss(tmp_path: Path, mirror: str) -> None:
     roots = _narrow(tmp_path)
     honest = check(roots)
-    assert (
-        honest["verdict"] == "INCONCLUSIVE"
-        and honest["comparisons"][ARMS[0]]["sign_flip_p"] == "1/32"
-    )
+    assert inconclusive(honest) and honest["comparisons"][ARMS[0]]["sign_flip_p"] == "1/32"
     folder = roots[-1] / ARMS[2]
     path = folder / "status.json"
     s = get(path)
@@ -1661,9 +1732,9 @@ def test_one_file_narrow_compact_loss(tmp_path: Path, mirror: str) -> None:
             rows[0]["payload"]["stop_reason"] = "rejected"
         _save(path, rows)
         result = check(roots)
-        assert result["verdict"] != "VERIFIED_WIN"
+        assert result["telemetry_outcome"] != WIN
         if edit == "metric" and mirror in ("cost", "cost_stop"):
-            assert result["verdict"] == "INCONCLUSIVE" and "unreconciled_legs" in result["flags"]
+            assert inconclusive(result) and "unreconciled_legs" in result["flags"]
         path.write_bytes(original)
 
 
@@ -1679,14 +1750,14 @@ def test_leg_id_order(tmp_path: Path, concurrency: int) -> None:
     s["concurrency"] = concurrency
     put(folder / "status.json", s)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     s["summary"]["legs"] = [row["payload"] for row in reversed(rows)]
     put(folder / "status.json", s)
     result = check(roots)
     if concurrency == 1:
         assert result["verdict"] == "REFUSED"
     else:
-        assert result["verdict"] == "INCONCLUSIVE" and "unreconciled_leg_order" in result["flags"]
+        assert inconclusive(result) and "unreconciled_leg_order" in result["flags"]
 
 
 def test_one_file_stopped_early(tmp_path: Path) -> None:
@@ -1708,7 +1779,7 @@ def test_one_file_stopped_early(tmp_path: Path) -> None:
         s["summary"]["stop_reason"] = stop
         put(path, s)
         result = check(roots)
-        assert result["verdict"] == "INCONCLUSIVE" and "incomplete_telemetry" in result["flags"]
+        assert inconclusive(result) and "incomplete_telemetry" in result["flags"]
 
 
 @pytest.mark.parametrize(
@@ -1742,7 +1813,7 @@ def test_one_missing_total(tmp_path: Path, key: str) -> None:
     del s["summary"][key]
     put(path, s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and "unreconciled_summary" in result["flags"]
+    assert inconclusive(result) and "unreconciled_summary" in result["flags"]
 
 
 def test_verified_control_holds_baseline(tmp_path: Path) -> None:
@@ -1758,9 +1829,9 @@ def test_verified_control_holds_baseline(tmp_path: Path) -> None:
         put(folder / "status.json", s)
     _record_turns(roots)
     result = check(roots)
-    assert result["verdict"] == "VERIFIED_WIN"
+    assert outcome(result) == WIN
     a = result["blocks"][0][0]
-    assert a["best_verified_s"] == 10 and a["aupc"] == "10" and a["episodes_to_target"] is None
+    assert a["best_unverified_s"] == 10 and a["aupc"] == "10" and a["episodes_to_target"] is None
 
 
 def test_caps_and_exact_area_with_float_residue(tmp_path: Path) -> None:
@@ -1777,7 +1848,7 @@ def test_caps_and_exact_area_with_float_residue(tmp_path: Path) -> None:
         s["summary"].update(legs=[e["payload"] for e in rows], cost_usd=1)
         put(folder / "status.json", s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert inconclusive(result) and not result["flags"]
     assert result["blocks"][0][2]["aupc"] == "10"
     path = roots[0] / ARMS[0] / "status.json"
     s = get(path)
@@ -1794,7 +1865,7 @@ def test_cost_rounding_needs_independent_mirror(tmp_path: Path) -> None:
     curve[1]["cum_list_usd"] = 0.30001
     put(report, body)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     path = roots[0] / ARMS[0] / "status.json"
     s = get(path)
     del s["summary"]["legs"]
@@ -1802,7 +1873,7 @@ def test_cost_rounding_needs_independent_mirror(tmp_path: Path) -> None:
     assert check(roots)["verdict"] == "REFUSED"
     curve[1]["cum_list_usd"] = 0.1 + 0.2
     put(report, body)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     body["verdict"] = "TIE"
     put(report, body)
     assert "1.report.verdict" in check(roots)["report_disagreements"]
@@ -1849,7 +1920,7 @@ def test_time_shifted_copy(tmp_path: Path) -> None:
             row["payload"]["note"] = "ignored"
         _save(roots[1] / arm / "ledger.jsonl", rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and "possible_copied_block" in result["flags"]
+    assert inconclusive(result) and "possible_copied_block" in result["flags"]
 
 
 def test_same_timestamp_and_status_aliases(tmp_path: Path) -> None:
@@ -1865,7 +1936,7 @@ def test_same_timestamp_and_status_aliases(tmp_path: Path) -> None:
         leg["improved"] = leg.pop("promoted")
     put(path, s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert inconclusive(result) and not result["flags"]
     s["summary"]["legs"][1]["leg_best"] = 1
     put(path, s)
     assert check(roots)["verdict"] == "REFUSED"
@@ -1884,7 +1955,7 @@ def test_floor_and_more_reads_than_notes(tmp_path: Path) -> None:
                 s.update(board=dict(reads=3), evidence_floor="limited")
             put(path, s)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
 
 
 def test_oracle_must_precede_its_own_leg(tmp_path: Path) -> None:
@@ -1921,7 +1992,7 @@ def test_oracle_must_precede_its_own_leg(tmp_path: Path) -> None:
 
 
 def _five_wins(result: Row) -> None:
-    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert inconclusive(result) and not result["flags"]
     for t in result["comparisons"].values():
         assert (t["wins"], t["losses"], t["ties"]) == (5, 0, 1)
         assert t["sign_flip_p"] == t["sign_p"] == "1/32"
@@ -1984,7 +2055,7 @@ def test_one_leg_ties_and_margin_boundary(tmp_path: Path) -> None:
             put(folder / "status.json", status)
     _record_turns(roots)
     result = check(roots)
-    assert result["verdict"] == "TIE" and not result["flags"]
+    assert outcome(result) == TIE and not result["flags"]
     t = result["comparisons"][ARMS[0]]
     assert (
         t["ties"] == 6
@@ -2000,7 +2071,7 @@ def test_one_leg_ties_and_margin_boundary(tmp_path: Path) -> None:
     status["summary"]["legs"] = [rows[-1]["payload"]]
     put(path.with_name("status.json"), status)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["comparisons"][ARMS[0]]["losses"] == 1
+    assert inconclusive(result) and result["comparisons"][ARMS[0]]["losses"] == 1
 
 
 def test_no_verified_control_in_one_block(tmp_path: Path) -> None:
@@ -2014,8 +2085,8 @@ def test_no_verified_control_in_one_block(tmp_path: Path) -> None:
     s["summary"].update(best={"p": 10}, promoted=0, legs=[row["payload"] for row in rows])
     put(folder / "status.json", s)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["no_verified_score"]
-    assert result["blocks"][-1][0]["best_verified_s"] is None
+    assert inconclusive(result) and result["flags"] == ["no_score"]
+    assert result["blocks"][-1][0]["best_unverified_s"] is None
     del rows[1]["payload"]["metric"]
     _save(path, rows)
     refused = check(roots)
@@ -2042,7 +2113,7 @@ def test_equal_intervals_distinct_histories(tmp_path: Path, change: str) -> None
                 put(folder / "status.json", s)
             _save(folder / "ledger.jsonl", rows)
     _record_turns(roots)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
 
 
 def test_negative_speedup_unavailable() -> None:
@@ -2128,7 +2199,7 @@ def test_shifted_copies_with_one_leg_controls(tmp_path: Path) -> None:
             put(path, status)
             _save(folder / "ledger.jsonl", rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["flags"] == ["possible_copied_block"]
+    assert inconclusive(result) and result["flags"] == ["possible_copied_block"]
 
 
 def test_rank_radii_follow_their_own_arm() -> None:
@@ -2225,7 +2296,7 @@ def test_real_writers_other_model_in_c(
             ]
             assert len(turns) == 4 and all("served_model" not in turn for turn in turns)
     result = audit(roots, direction="maximize")
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert result["conditions"]["served_model"] == "not recorded"
     assert all(
         arm["model_issues"] == ["missing_served_model"]
@@ -2254,7 +2325,7 @@ def test_mixed_served_models(tmp_path: Path, scope: str) -> None:
     c = result["blocks"][-1][2]
     assert c["block"] == 6 and c["arm"] == ARMS[2]
     if scope == "all_mixed":
-        assert result["verdict"] == "INCONCLUSIVE" and not result["errors"] and not result["flags"]
+        assert inconclusive(result) and not result["errors"] and not result["flags"]
         assert c["model_issues"] == ["mixed_served_models"]
         assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
     else:
@@ -2262,7 +2333,7 @@ def test_mixed_served_models(tmp_path: Path, scope: str) -> None:
         assert "served_model_mismatch" in c["model_issues"]
         if scope in ("turn", "declaration"):
             assert "mixed_served_models" in c["model_issues"]
-    assert check(roots, allow_unmatched=True)["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(check(roots, allow_unmatched=True))
 
 
 @pytest.mark.parametrize(
@@ -2305,6 +2376,7 @@ def test_turn_evidence(tmp_path: Path, change: Row, reason: str) -> None:
     assert result["verdict"] == (
         "REFUSED" if change.get("served_model") == "unknown" else "INCONCLUSIVE"
     )
+    assert result["telemetry_outcome"] is None
     assert "Scripted" not in json.dumps(result)
 
 
@@ -2352,7 +2424,7 @@ def test_no_turn_identity(tmp_path: Path, source: str) -> None:
             path = folder / f"{source}.json"
             put(path, dict(get(path), served_model="x"))
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert all(
         "missing_served_model" in arm["model_issues"] for block in result["blocks"] for arm in block
     )
@@ -2384,7 +2456,7 @@ def test_turn_exports_disagree(tmp_path: Path, tied: bool, difference: str) -> N
                 (run, i, row.get("kind", "leg.completed"), json.dumps(row)),
             )
         db.commit()
-    assert check(roots)["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    assert outcome(check(roots)) == (TIE if tied else WIN)
     if difference == "kind":
         rows[0]["kind"] = "llm.error"
     elif difference == "ts_ms":
@@ -2410,7 +2482,8 @@ def test_model_evidence_cli(tmp_path: Path) -> None:
     assert "provider_model" in help_text and "equivalent" in help_text
     # argparse wraps the description at any space.
     flat = " ".join(help_text.split())
-    assert "Writer prerequisite" in flat and "does not yet write" in flat
+    assert "FleetRunner writes served_model and provider_model on llm.turn only if" in flat
+    assert "absent or unknown are INCONCLUSIVE at best" in flat and "does not yet" not in flat
     assert "judge_calls, cost_usd and cost_source" in flat and "confirmed invoice" in flat
     roots = fixture(tmp_path, 6)
     out = tmp_path / "out"
@@ -2422,7 +2495,7 @@ def test_model_evidence_cli(tmp_path: Path) -> None:
         check=True,
     )
     result = json.loads(run.stdout)
-    assert result == get(out / "audit.json") and result["verdict"] == "INCONCLUSIVE"
+    assert result == get(out / "audit.json") and inconclusive(result)
     assert "missing_served_model" in (out / "audit.md").read_text()
 
 
@@ -2437,7 +2510,7 @@ def test_unusable_identity_everywhere(tmp_path: Path, model: str) -> None:
             turn["payload"].update(served_model=model, provider_model=model)
         _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert result["blocks"][0][0]["model_issues"] == ["ambiguous_model_provenance"]
 
 
@@ -2451,18 +2524,18 @@ def test_second_turn_missing_identity(tmp_path: Path) -> None:
     second = dict(first, turn=1, provider_model="scripted")
     rows.insert(1, dict(rows[0], payload=second))
     _save(ledger, rows)
-    assert check(roots)["verdict"] == "VERIFIED_WIN"
+    assert outcome(check(roots)) == WIN
     del second["served_model"]
     _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     assert result["blocks"][-1][2]["model_issues"] == ["partial_served_model"]
 
 
 @pytest.mark.parametrize(
     ("case", "verdict", "issue"),
     [
-        ("complete", "TIE", None),
+        ("complete", TIE, None),
         ("no_turns", "INCONCLUSIVE", "missing_leg_turns"),
         ("unnamed", "INCONCLUSIVE", "missing_served_model"),
         ("partial", "INCONCLUSIVE", "partial_served_model"),
@@ -2492,7 +2565,10 @@ def test_tie_requires_comparable_models(
                         turn["payload"].update(served_model="other", provider_model="other")
                 _save(path, rows)
     result = check(roots)
-    assert result["verdict"] == verdict
+    if verdict == "INCONCLUSIVE":
+        assert inconclusive(result)
+    else:
+        assert (outcome(result) if verdict == TIE else result["verdict"]) == verdict
     if issue:
         assert issue in result["blocks"][-1][2]["model_issues"]
     if verdict != "REFUSED":
@@ -2545,7 +2621,7 @@ def test_turn_assignment_and_provenance(tmp_path: Path, case: str, issue: str) -
                 )
         _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert inconclusive(result) and not result["flags"]
     assert issue in result["blocks"][0][0]["model_issues"]
     assert result["comparisons"][ARMS[0]]["sign_flip_p"] == "1/64"
 
@@ -2668,7 +2744,7 @@ def test_identity_contract(
             rows.insert(1, dict(rows[0], payload=dict(rows[0]["payload"], turn=1)))
         _save(ledger, rows)
     positive = check(roots)
-    assert positive["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    assert outcome(positive) == (TIE if tied else WIN)
     for folder in (root / arm for root in roots for arm in ARMS):
         ledger = folder / "ledger.jsonl"
         rows = _events(ledger)
@@ -2684,7 +2760,7 @@ def test_identity_contract(
                 del rows[1]["payload"][key]
         _save(ledger, rows)
     negative = check(roots)
-    assert negative["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(negative)
     assert negative["comparisons"] == positive["comparisons"]
     assert all(arm["model_issues"] for block in negative["blocks"] for arm in block)
 
@@ -2729,7 +2805,7 @@ def test_single_run_identity_conflict(tmp_path: Path, tied: bool, source: str, c
         )
         _save(ledger, rows)
     positive = check(roots)
-    assert positive["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    assert outcome(positive) == (TIE if tied else WIN)
     missing = source == "llm.turn" and "provider_model" in change
     if source == "status.summary":
         path = folder / "status.json"
@@ -2748,7 +2824,7 @@ def test_single_run_identity_conflict(tmp_path: Path, tied: bool, source: str, c
             rows[0]["payload"] = change
         _save(ledger, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and result["comparisons"] == positive["comparisons"]
+    assert inconclusive(result) and result["comparisons"] == positive["comparisons"]
     assert result["blocks"][-1][2]["model_issues"] == [
         "missing_provider_model" if missing else "ambiguous_model_provenance"
     ]
@@ -2793,9 +2869,86 @@ def test_identity_only_event_does_not_supply_signals(
     roots = fixture(tmp_path, 6, (6, 6, 6) if tied else (7, 7, 5))
     _record_turns(roots)
     original = check(roots)
-    assert original["verdict"] == ("TIE" if tied else "VERIFIED_WIN")
+    assert outcome(original) == (TIE if tied else WIN)
     ledger = roots[0] / ARMS[2] / "ledger.jsonl"
     rows = _events(ledger)
     extra = dict(kind=kind, ts_ms=rows[0]["ts_ms"], payload=dict(signal, rights_class=_CLOSED))
     _save(ledger, [extra, *rows])
     assert check(roots) == original
+
+
+# Telemetry is not proof ----------------------------------------------------
+
+
+@pytest.mark.parametrize(("scores", "expected"), [((8, 7, 5), WIN), ((7, 7, 7), TIE)])
+def test_telemetry_alone_gives_no_verified_verdict(
+    tmp_path: Path, scores: tuple[int, ...], expected: str
+) -> None:
+    roots = fixture(tmp_path, 6, scores, report=True)
+    _record_turns(roots)
+    out = tmp_path / "out"
+    command = [sys.executable, "scripts/verify_ab_report.py", *map(str, roots)]
+    run = subprocess.run(
+        [*command, "--direction", "minimize", "--out", str(out)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(run.stdout)
+    assert result == check(roots) == get(out / "audit.json")
+    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert result["telemetry_outcome"] == expected
+    assert result["score_evidence"] == "unverified_telemetry"
+    # The numbers stay, but no name presents them as verified.
+    for block in result["blocks"]:
+        for arm, score in zip(block, scores, strict=True):
+            assert (arm["unverified_passes"], arm["unverified_pass_rate"]) == (1, "1/2")
+            assert arm["best_unverified_s"] == str(score)
+            assert not {name for name in arm if re.search("(?<!un)verified", name)}
+    text = (out / "audit.md").read_text()
+    assert text.startswith("# Phase 1 audit: INCONCLUSIVE\n\n**Scores are unverified telemetry")
+    assert f"Telemetry outcome: {expected}." in text
+    assert text.count("(unverified telemetry): ") == 2
+    for claim in ("VERIFIED_WIN", "TIE"):
+        assert not re.search(rf'"verdict": "{claim}"|audit: {claim}', text + run.stdout)
+
+
+@pytest.mark.parametrize("missing", ["evidence_level", "security_acceptance"])
+@pytest.mark.parametrize("scores", [(8, 7, 5), (7, 7, 7)])
+def test_missing_evidence_field_is_no_evidence(
+    tmp_path: Path, scores: tuple[int, ...], missing: str
+) -> None:
+    roots = fixture(tmp_path, 6, scores)
+    _record_turns(roots)
+    path = roots[0] / ARMS[2] / "ledger.jsonl"
+    rows = _events(path)
+    leg = next(r["payload"] for r in rows if r["payload"].get("stop_reason") == "verified")
+    del leg[missing]
+    _save(path, rows)
+    result = check(roots)
+    assert inconclusive(result) and "insufficient_oracle_evidence" in result["flags"]
+    arm = result["blocks"][0][2]
+    assert (arm["unverified_passes"], arm["best_unverified_s"]) == (0, None)
+    # The recorded number itself is not hidden.
+    assert arm["curve"][1]["metric"] == scores[2] and arm["curve"][1]["best_so_far"] == 10
+
+
+def test_report_without_an_outcome_stays_inconclusive(tmp_path: Path) -> None:
+    roots = fixture(tmp_path, 5)
+    _record_turns(roots)
+    result = check(roots)
+    assert inconclusive(result) and not result["flags"] and result["comparisons"]
+    emit(tmp_path / "out", result)
+    text = (tmp_path / "out/audit.md").read_text()
+    assert "Telemetry outcome: none." in text and "**Scores are unverified telemetry" in text
+    refused = check([roots[0]] * 6)
+    assert (refused["verdict"], refused["telemetry_outcome"]) == ("REFUSED", None)
+    assert refused["score_evidence"] == "unverified_telemetry"
+
+
+def test_help_explains_the_label_and_exit_code() -> None:
+    command = [sys.executable, "scripts/verify_ab_report.py", "--help"]
+    text = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    flat = " ".join(text.split())
+    assert "All scores are unverified telemetry" in flat and "never a verified win or tie" in flat
+    assert "Exit 0: the audit is complete, which says nothing about verification." in flat

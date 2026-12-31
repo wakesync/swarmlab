@@ -1006,6 +1006,13 @@ def test_promotion_gate_native_bakeoff_integration(tmp_path: Path) -> None:
                         vm_id=f"{rollout}-vm",
                         payload={"rollout_id": rollout, "problem_id": job.pack, **payload_data},
                     )
+                store.append(
+                    job.run_id,
+                    kind="run.lifecycle",
+                    tick=9,
+                    ts_ms=9000,
+                    payload={"phase": "finished"},
+                )
             (d / "router/events.jsonl").write_text(
                 json.dumps(
                     {
@@ -5532,15 +5539,24 @@ def test_bridge_quarantine_exports(tmp_path: Path, field: str, value: object) ->
         text = file.read_text()
         assert "privatebody" not in text and "blocked_" not in text
         assert all(str(row["record_id"]) not in text for row in rows[1:])
-    # Clean-only fixture bytes at 0801e14. Conflicting directions must not matter.
-    assert (
-        hashlib.sha256((out / "rlvr_tasks.jsonl").read_bytes()).hexdigest()
-        == "08e19f9fd10d1023cc1d42d8674e6261282dd757ff204c60b397a03dff6ae4c3"
-    )
-    assert (
-        hashlib.sha256((out / "sft_train.jsonl").read_bytes()).hexdigest()
-        == "cb3e18cf4f7806a32a8d77f2dab697762ee7e28a6990a7a43691c9f89d5c9ae4"
-    )
+    # Exact bytes of the current writer.
+    for name, digest in (
+        ("rlvr_tasks.jsonl", "3b6e67cbeadbdb57656152f6c3a5682d8f377ed1d9d6ddb8f9b620492de30bbf"),
+        ("sft_train.jsonl", "85eab81d35db40a73ce68515e970d503dc9eb7b1166b4d3033e681fbd729e44e"),
+    ):
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest, name
+    # Clean-only fixture bytes at 0801e14, apart from the key check added and the count renamed
+    # since. Conflicting directions must not matter.
+    (task,), (sft,) = (_read_jsonl(out / name) for name in ("rlvr_tasks.jsonl", "sft_train.jsonl"))
+    assert task.pop("best_witness_key_check") == "unsigned"
+    task["verified_positive_count"] = task.pop("positive_count")
+    assert cast(dict[str, object], sft["metadata"]).pop("witness_key_check") == "unsigned"
+    for row, digest in (
+        (task, "08e19f9fd10d1023cc1d42d8674e6261282dd757ff204c60b397a03dff6ae4c3"),
+        (sft, "cb3e18cf4f7806a32a8d77f2dab697762ee7e28a6990a7a43691c9f89d5c9ae4"),
+    ):
+        data = (json.dumps(row, sort_keys=True) + "\n").encode()
+        assert hashlib.sha256(data).hexdigest() == digest
     assert report.to_dict()["quarantined"] == 3
     assert json.loads((out / "manifest.json").read_text())["counts"]["quarantined"] == 3
     assert report.skipped_invalid == 0 and report.records_valid == 1

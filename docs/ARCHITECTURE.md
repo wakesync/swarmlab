@@ -1,5 +1,9 @@
 # SwarmLab Architecture
 
+`swarmlab.common` is a standard-library-only layer for shared bounded I/O and
+strict JSON helpers. It imports no other SwarmLab layer. Package wrappers retain
+caller-specific limits, path policies, and durability requirements.
+
 See [shared Witness admission](WITNESS_ADMISSION.md) for per-host scheduling and failure handling.
 
 ## First-Principles Problem

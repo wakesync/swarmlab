@@ -3401,3 +3401,21 @@ def test_real_overlapping_episodes_contradicted(
     # The only harmless summary is the one that lists the same legs in another order.
     same = [row for row, found in table.items() if "lifecycle.summary" in row and "" in found]
     assert same == [f"run.lifecycle.summary={final | dict(legs=final['legs'][::-1])!r}"]
+
+
+def test_runs_without_gap_tracking_are_counted(study: Study) -> None:
+    for arm in ("x", "y"):
+        study.run(arm, 0, hit_at(1, 2))
+
+    def notices() -> list[str]:
+        report = analyze(study.root, PLAN)
+        assert not report.x.unusable and not report.y.unusable
+        return [notice for notice in report.notices if "gap tracking" in notice]
+
+    assert notices()[0].startswith("2 of 2 runs: ")
+    for folder, left in (("pool-x-latency-0", "1 of 2 runs: "), ("pool-y-latency-0", None)):
+        events = read_events(study.root / folder)
+        events[0].payload["gap_tracking"] = 1
+        write_events(study.root / folder, events)
+        found = notices()
+        assert found[0].startswith(left) if left else not found

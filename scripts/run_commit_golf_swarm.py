@@ -50,7 +50,14 @@ from swarmlab.adapters.yukon_commit_golf import (
     verify_yukon_commit_golf_pack,
 )
 from swarmlab.cluster import fleet_runner, worker_daemon
-from swarmlab.contracts import Attempt, LedgerStore, ProblemSpec, Verdict, VerificationReceipt
+from swarmlab.contracts import (
+    Attempt,
+    LedgerStore,
+    ProblemSpec,
+    Verdict,
+    VerificationReceipt,
+    sha256_text,
+)
 from swarmlab.harness.live_agent import VMShape, is_eligible_receipt
 from swarmlab.sandbox.firecracker import validate_kernel
 
@@ -460,12 +467,14 @@ def export_bundles(
 
     Scalar tracks export patches below the baseline product. Pareto tracks export the
     non-dominated (cycles, bytes) points that the baseline does not dominate either.
-    Every eligible PASS receipt of an attempt must agree on the exact metrics.
+    Every eligible PASS receipt of an attempt must name its patch and verifier command, if it
+    names any, and agree on the exact metrics. Ineligible receipts are ignored.
     """
     track = get_track(track_name)
     problem = build_problem(track_name)
     store = LedgerStore(ledger_root)
     attempts = {attempt.attempt_id: attempt for attempt in store.list_attempts(problem.problem_id)}
+    command = sha256_text(shlex.join(problem.verifier.command))
     skipped: dict[str, str] = {}
     found: dict[str, tuple[Attempt, VerificationReceipt, dict[str, object]]] = {}
     refused: set[str] = set()
@@ -485,6 +494,14 @@ def export_bundles(
         eligible = [receipt for receipt in receipts if is_eligible_receipt(receipt)]
         if not eligible:
             skipped[attempt_id] = "receipt is not from an accepted Firecracker Witness"
+            continue
+        # attempt_id is not signed. A proof belongs to the patch and command that it names.
+        patch_sha256 = sha256_text(attempt.patch_diff)
+        if any(
+            r.patch_sha256 not in (None, patch_sha256) or r.command_sha256 not in (None, command)
+            for r in eligible
+        ):
+            skipped[attempt_id] = "receipt is for another patch or verifier command"
             continue
         if {attempt.base_sha, *(r.replayed_from_base_sha for r in eligible)} != {PINNED_BASE_SHA}:
             skipped[attempt_id] = "wrong base commit"
@@ -580,7 +597,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run-plan", action="store_true", help="Print the plan. No network, no writes."
     )
     mode.add_argument(
-        "--export-only", action="store_true", help="Export bundles from an existing ledger."
+        "--export-only",
+        action="store_true",
+        help="Export bundles from an existing ledger. No Witness keys are pinned here, so a signed "
+        "high evidence level shows that the proof is intact, not who signed it.",
     )
     parser.add_argument("--episodes", type=_positive, default=6)
     parser.add_argument("--concurrency", type=_positive, default=2)

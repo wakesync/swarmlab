@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from statistics import median
 from typing import Any, cast
@@ -333,41 +335,68 @@ def test_symmetric_build_and_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert argv[:4] == ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
         assert kwargs["timeout"] == 15 and kwargs["check"] is True
         assert kwargs["stdin"] == kwargs["stderr"] == subprocess.DEVNULL
-        if "./bench" in argv:
-            assert argv[4:] == ["--as=268435456", "--", "./bench", "20", "497"]
-            assert kwargs["env"] == {} and kwargs["stdout"] == subprocess.PIPE
+        assert argv[4:6] == ["--as=4294967296", "--"]
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin", "TMPDIR": cwd}
+        assert kwargs["stdout"] == subprocess.DEVNULL
+        assert "-O" in argv and "-Cllvm-args=--align-all-functions=6" in argv
+        assert "-Cllvm-args=--align-loops=64" in argv
+        if argv[-2:] == ["--print", "cfg"]:
+            assert not any(work.iterdir())
+        elif argv[-1] in ("candidate.rs", "baseline.rs"):
+            assert argv[-2] == "--crate-type=rlib"
+            compiled = (work / argv[-1]).read_text()
+            assert compiled.startswith("#![no_std]\n#![forbid(unsafe_code)]\n")
+            assert compiled == pack._source(code)
+            assert not (work / "bench.rs").exists()
+            if argv[-1] == "candidate.rs":
+                assert {f.name for f in work.iterdir()} == {"candidate.rs"}
         else:
-            assert argv[4:6] == ["--as=4294967296", "--"]
-            assert kwargs["env"] == {"PATH": "/usr/bin:/bin", "TMPDIR": cwd}
-            assert kwargs["stdout"] == subprocess.DEVNULL
-            assert "-O" in argv and "-Cllvm-args=--align-all-functions=6" in argv
-            assert "-Cllvm-args=--align-loops=64" in argv
-            if argv[-2:] == ["--print", "cfg"]:
-                assert not any(work.iterdir())
-            elif argv[-1] in ("candidate.rs", "baseline.rs"):
-                assert argv[-2] == "--crate-type=rlib"
-                compiled = (work / argv[-1]).read_text()
-                assert compiled.startswith("#![no_std]\n#![forbid(unsafe_code)]\n")
-                assert compiled == pack._source(code)
-                assert not (work / "bench.rs").exists()
-                if argv[-1] == "candidate.rs":
-                    assert {f.name for f in work.iterdir()} == {"candidate.rs"}
-            else:
-                assert argv[-5:] == [
-                    "bench.rs",
-                    "--extern",
-                    "candidate=libcandidate.rlib",
-                    "--extern",
-                    "baseline=libbaseline.rlib",
-                ]
+            assert argv[-5:] == [
+                "bench.rs",
+                "--extern",
+                "candidate=libcandidate.rlib",
+                "--extern",
+                "baseline=libbaseline.rlib",
+            ]
         calls.append(argv)
         return cast(subprocess.CompletedProcess[bytes], run(argv, cwd=cwd, **kwargs))
 
+    driver = pack._run_driver
+
+    def inspect_driver(argv: list[str], cwd: str, timeout_s: float) -> bytes:
+        assert argv[:4] == ["/usr/bin/prlimit", "--core=0", "--cpu=12", "--fsize=33554432"]
+        assert argv[4:] == ["--as=268435456", "--", "./bench", "20", "497"]
+        assert timeout_s == 15
+        calls.append(argv)
+        return driver(argv, cwd, timeout_s)
+
     monkeypatch.setattr(subprocess, "run", inspect)
+    monkeypatch.setattr(pack, "_run_driver", inspect_driver)
     _check_null_timing(w, code, seed=497)
     assert len(calls) == _NULL_RUNS * 5
     for start in range(0, len(calls), 5):
         assert calls[start + 1][:-1] == calls[start + 2][:-1]
+
+
+def test_driver_output_is_capped_while_streaming(tmp_path: Path) -> None:
+    def run(code: str, timeout_s: float = 30) -> bytes:
+        return pack._run_driver([sys.executable, "-IBSc", code], str(tmp_path), timeout_s)
+
+    assert run(f"print('x' * {pack._LIMIT}, end='')") == b"x" * pack._LIMIT
+    assert run("import os; print(sorted(set(os.environ) - {'LC_CTYPE'}))") == b"[]\n"
+    start = time.monotonic()
+    # The endless writer is not ASCII either. The cap stops it, not the timeout or the decoder.
+    for code in (
+        f"print('x' * {pack._LIMIT + 1}, end='')",
+        "import os\nwhile True: os.write(1, b'\\xff' * 65536)",
+    ):
+        with pytest.raises(subprocess.SubprocessError, match="exceeds its limit"):
+            run(code)
+    assert time.monotonic() - start < 20
+    with pytest.raises(subprocess.TimeoutExpired):
+        run("import time; time.sleep(60)", 0.5)
+    with pytest.raises(subprocess.CalledProcessError):
+        run("raise SystemExit(3)")
 
 
 def test_extra_space_no_credit(tmp_path: Path) -> None:

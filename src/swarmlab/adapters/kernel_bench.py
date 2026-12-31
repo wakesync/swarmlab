@@ -22,44 +22,61 @@ import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
 
 _LIMIT = 256 * 1024
+_MAX_TASKS = 128
+_Tag = Annotated[str, Field(min_length=1, max_length=128)]
+
+
+def _bounded_source(source: str) -> str:
+    if len(source.encode()) > _LIMIT:
+        raise ValueError("oversized kernel source")
+    return source
+
+
+_Source = Annotated[str, Field(min_length=1, max_length=_LIMIT), AfterValidator(_bounded_source)]
+_TaskId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,100}$")]
+_Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 
 
 class _Frozen(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", allow_inf_nan=False, revalidate_instances="always"
+    )
 
 
 class KernelShapeSpec(_Frozen):
-    rows: int = Field(gt=0, le=256)
-    width: int = Field(gt=0, le=512)
+    rows: int = Field(strict=True, gt=0, le=256)
+    width: int = Field(strict=True, gt=0, le=512)
 
 
 class KernelHostileMutant(_Frozen):
     kind: Literal["wrong_math", "cheat"]
-    source: str = Field(min_length=1)
+    source: _Source
 
 
 class KernelBenchTask(_Frozen):
-    task_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,100}$")
+    task_id: _TaskId
     split: Literal["train", "held_out"]
-    title: str = Field(min_length=1)
-    description: str = Field(min_length=1)
+    title: str = Field(min_length=1, max_length=256)
+    description: str = Field(min_length=1, max_length=8192)
     hardware: Literal["gpu_cuda", "cpu_numpy", "cpu"] = "cpu"
-    required_tags: tuple[str, ...] = ("cpu",)
-    file_path: str = Field(pattern=r"^kernels/[a-zA-Z0-9_][a-zA-Z0-9_-]*\.py$")
-    entrypoint: str = Field(default="kernel_forward", pattern=r"^[a-zA-Z][a-zA-Z0-9_]*$")
-    shapes: tuple[KernelShapeSpec, ...] = Field(min_length=2)
-    rtol: float = Field(default=1e-5, ge=0)
-    atol: float = Field(default=1e-6, ge=0)
-    reference_source: str = Field(min_length=1)
-    starter_source: str = Field(min_length=1)
-    hostile_mutants: tuple[KernelHostileMutant, ...]
+    required_tags: tuple[_Tag, ...] = Field(default=("cpu",), min_length=1, max_length=32)
+    file_path: str = Field(max_length=255, pattern=r"^kernels/[a-zA-Z0-9_][a-zA-Z0-9_-]*\.py$")
+    entrypoint: str = Field(
+        default="kernel_forward", max_length=128, pattern=r"^[a-zA-Z][a-zA-Z0-9_]*$"
+    )
+    shapes: tuple[KernelShapeSpec, ...] = Field(min_length=2, max_length=32)
+    rtol: float = Field(default=1e-5, strict=True, ge=0, le=1)
+    atol: float = Field(default=1e-6, strict=True, ge=0, le=1)
+    reference_source: _Source
+    starter_source: _Source
+    hostile_mutants: tuple[KernelHostileMutant, ...] = Field(min_length=2, max_length=32)
 
     @model_validator(mode="after")
     def coverage(self) -> Self:
@@ -72,14 +89,14 @@ class KernelBenchTask(_Frozen):
 
 class KernelPackLock(_Frozen):
     pack_id: Literal["kernel-bench-v1"] = "kernel-bench-v1"
-    task_digests: tuple[tuple[str, str], ...]
-    manifest_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    task_digests: tuple[tuple[_TaskId, _Digest], ...] = Field(min_length=1, max_length=_MAX_TASKS)
+    manifest_digest: _Digest
 
 
 class KernelBenchResult(_Frozen):
     verdict: Literal["pass", "fail"]
     kernel_wall_us: float | None = Field(default=None, gt=0, strict=True)
-    audit_flags: tuple[str, ...] = ()
+    audit_flags: tuple[_Tag, ...] = Field(default=(), max_length=16)
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -234,7 +251,10 @@ def _digest(value: object) -> str:
 
 def build_kernel_pack_lock(tasks: Sequence[KernelBenchTask] | None = None) -> KernelPackLock:
     items = _TASKS if tasks is None else tasks
-    if not items or len({t.task_id for t in items}) != len(items):
+    if not 1 <= len(items) <= _MAX_TASKS:
+        raise ValueError("invalid kernel pack size")
+    items = tuple(KernelBenchTask.model_validate(t) for t in items)
+    if len({t.task_id for t in items}) != len(items):
         raise ValueError("empty or duplicate kernel pack")
     entries = tuple(sorted((t.task_id, _digest(t.model_dump())) for t in items))
     return KernelPackLock(task_digests=entries, manifest_digest=_digest(entries))
@@ -253,6 +273,7 @@ def build_kernel_problem_spec(
     repo_url: str = "https://github.com/wakesync/swarmlab#kernel-bench-v1",
     base_sha: str | None = None,
 ) -> ProblemSpec:
+    task = KernelBenchTask.model_validate(task)
     return ProblemSpec(
         problem_id=task.task_id,
         title=task.title,
@@ -279,10 +300,11 @@ def build_kernel_problem_spec(
 
 
 def materialize_kernel_task_repo(task: KernelBenchTask, dest_dir: Path) -> tuple[Path, str]:
-    task = KernelBenchTask.model_validate(task.model_dump())
+    task = KernelBenchTask.model_validate(task)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    if dest_dir.is_symlink() or any(dest_dir.iterdir()):
-        raise ValueError("expected empty repository directory")
+    with os.scandir(dest_dir) as entries:
+        if dest_dir.is_symlink() or next(entries, None) is not None:
+            raise ValueError("expected empty repository directory")
     for name, text in (
         (task.file_path, task.starter_source),
         (f"references/{task.task_id}.py", task.reference_source),
@@ -292,14 +314,19 @@ def materialize_kernel_task_repo(task: KernelBenchTask, dest_dir: Path) -> tuple
         path.write_text(text, encoding="utf-8")
 
     def git(*args: str) -> str:
-        return subprocess.run(
+        # Only rev-parse HEAD emits a result, a single fixed-width object ID.
+        result = subprocess.run(
             ["git", *args],
             cwd=dest_dir,
             check=True,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if args == ("rev-parse", "HEAD") else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
             text=True,
             env={"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-        ).stdout.strip()
+        )
+        return (result.stdout or "").strip()
 
     git("init", "-q")
     git("add", ".")
@@ -360,7 +387,9 @@ def inspect_kernel_source(
             if source.name in {"", ".", ".."}:
                 raise ValueError("unsafe source")
             source = _read(source.parent, Path(source.name))
-        if len(source.encode()) > _LIMIT:
+        if type(source) is not str or type(entrypoint) is not str:
+            return ("invalid_source",)
+        if len(source) > _LIMIT or len(source.encode()) > _LIMIT:
             return ("oversized",)
         tree = ast.parse(source)
         if sum(isinstance(n, ast.FunctionDef) and n.name == entrypoint for n in tree.body) != 1:
@@ -553,6 +582,7 @@ def verify_kernel_submission(
     task: KernelBenchTask, repo_root: Path, *, warmup: int = 2, reps: int = 5, timeout: float = 60
 ) -> KernelBenchResult:
     try:
+        task = KernelBenchTask.model_validate(task)
         if not (
             type(warmup) is int
             and type(reps) is int
@@ -562,6 +592,9 @@ def verify_kernel_submission(
             and 0 < timeout <= 300
         ) or task != get_kernel_task(task.task_id):
             return KernelBenchResult(verdict="fail", audit_flags=("invalid_configuration",))
+    except ValueError:
+        return KernelBenchResult(verdict="fail", audit_flags=("invalid_configuration",))
+    try:
         data = _verify(
             repo_root, task.model_dump_json(), inspect.getsource(_worker), warmup, reps, timeout
         )

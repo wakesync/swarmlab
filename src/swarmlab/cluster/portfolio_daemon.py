@@ -9,6 +9,7 @@ import socket
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
 from fractions import Fraction
@@ -131,6 +132,35 @@ def _nonempty_str(value: object, name: str) -> str:
     if len(value) > MAX_NAME_CHARS:
         raise ValueError(f"{name} must be at most {MAX_NAME_CHARS} characters")
     return value
+
+
+_HILL_COUNTERS = (
+    "min_slots",
+    "max_slots",
+    "active_slots",
+    "stall_pause_threshold",
+    "consecutive_stalls",
+    "recent_improvements",
+    "infra_error_pause_threshold",
+    "consecutive_infra_errors",
+    "infra_error_count",
+    "backpressure_count",
+    "backpressure_streak",
+)
+
+
+def _increment(counter: int) -> int:
+    """Stop at the largest value that ``load_state`` accepts."""
+    return min(MAX_WIRE_INT, counter + 1)
+
+
+def _check_hill(hill: HillSpec) -> HillSpec:
+    """``HillSpec`` sets no upper limits. A slot of a hill with a longer id cannot be released."""
+    _nonempty_str(hill.hill_id, "hill_id")
+    for name in _HILL_COUNTERS:
+        if getattr(hill, name) > MAX_WIRE_INT:
+            raise ValueError(f"{name} must be <= {MAX_WIRE_INT}")
+    return hill
 
 
 @dataclass(frozen=True)
@@ -675,6 +705,7 @@ class PortfolioSupervisor:
         self._extra_bytes = 0
 
     def register_hill(self, hill: HillSpec) -> None:
+        _check_hill(hill)
         with self._lock:
             if hill.hill_id in self._hills or hill.active_slots:
                 raise ValueError("expected new idle hill")
@@ -743,6 +774,8 @@ class PortfolioSupervisor:
         """
         if len(desired_hills) > MAX_HILLS:
             raise ValueError(f"at most {MAX_HILLS} hills")
+        for desired in desired_hills:
+            _check_hill(desired)
         with self._lock:
             if self._slots or self._reservations:
                 raise ValueError("cannot reconcile hills while reservations are active")
@@ -920,8 +953,8 @@ class PortfolioSupervisor:
         if hill is not None:
             self._hills[hill_id] = _replace(
                 hill,
-                consecutive_infra_errors=hill.consecutive_infra_errors + 1,
-                infra_error_count=hill.infra_error_count + 1,
+                consecutive_infra_errors=_increment(hill.consecutive_infra_errors),
+                infra_error_count=_increment(hill.infra_error_count),
                 recent_stderr_tails=(*hill.recent_stderr_tails, tail),
             )
 
@@ -990,8 +1023,8 @@ class PortfolioSupervisor:
                 # Neutral: neither a stall nor a breaker strike, but visible to operators.
                 self._hills[hill_id] = _replace(
                     hill,
-                    backpressure_count=hill.backpressure_count + 1,
-                    backpressure_streak=hill.backpressure_streak + 1,
+                    backpressure_count=_increment(hill.backpressure_count),
+                    backpressure_streak=_increment(hill.backpressure_streak),
                     backpressure_reason=stderr_tail,
                 )
             elif errored:
@@ -1002,7 +1035,7 @@ class PortfolioSupervisor:
                     consecutive_infra_errors=hill.consecutive_infra_errors
                     if hill.circuit_open
                     else 0,
-                    consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
+                    consecutive_stalls=0 if improved else _increment(hill.consecutive_stalls),
                     recent_improvements=max(
                         0, min(16, hill.recent_improvements + (1 if improved else -1))
                     ),
@@ -1244,6 +1277,30 @@ class PortfolioSupervisor:
             },
         }
 
+    def admit_extra(
+        self,
+        extra: Mapping[str, object],
+        *,
+        previous: Mapping[str, object],
+        max_bytes: int,
+    ) -> bool:
+        """Charge new ``extra`` keys to the state file, or return False if they do not fit.
+
+        Growth over ``previous`` must keep the whole file within ``max_bytes``. An equal size
+        only has to be savable, and a smaller one is always accepted. The charge applies at
+        once, so that a tick before the next save cannot give the same room to reservations.
+        """
+        size = len(json.dumps(dict(extra), allow_nan=False))
+        before = len(json.dumps(dict(previous), allow_nan=False))
+        with self._lock:
+            # A save drops the error texts when they do not fit, so they do not count.
+            total = len(json.dumps(self._state_locked(diagnostics=False))) + size
+            limit = max_bytes if size > before else MAX_STATE_BYTES
+            if size >= before and total > limit:
+                return False
+            self._extra_bytes = size
+            return True
+
     def save_state(
         self,
         path: Path | str,
@@ -1252,6 +1309,10 @@ class PortfolioSupervisor:
     ) -> Path:
         target = Path(path)
         check_target(target, "state")
+        # Keep an owner mode that is stricter than 0600. Never widen it.
+        mode = 0o600
+        with suppress(FileNotFoundError):
+            mode = os.stat(target, follow_symlinks=False).st_mode & 0o600
         extra_map = _mapping({} if extra is None else extra)
         overlap = extra_map.keys() & _STATE_KEYS
         if overlap:
@@ -1271,7 +1332,7 @@ class PortfolioSupervisor:
         if len(raw) <= MAX_STATE_BYTES:
             # ``extra`` is free-form. Never replace a good file with one that load would refuse.
             loads_json(raw)
-        return write_file(target, raw, max_bytes=MAX_STATE_BYTES, what="state")
+        return write_file(target, raw, max_bytes=MAX_STATE_BYTES, what="state", mode=mode)
 
     def load_state(self, path: Path | str, *, replace: bool = False) -> int:
         _flag(replace)
@@ -1298,7 +1359,7 @@ class PortfolioSupervisor:
                     if not all(isinstance(t, str) for t in tails):
                         raise ValueError("invalid stderr tails")
                     fields["recent_stderr_tails"] = tuple(tails)
-                    hill = HillSpec(**fields)
+                    hill = _check_hill(HillSpec(**fields))
                     if hill.hill_id in hills:
                         raise ValueError("duplicate hill")
                     hills[hill.hill_id] = hill
