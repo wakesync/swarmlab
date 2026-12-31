@@ -124,29 +124,29 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "robot_swarm_host",
         re.compile(
-            r"(?i)(?<![A-Za-z0-9-])robot-swarm-\d+(?:\.[A-Za-z0-9-]+)*(?::\d{1,5}(?![0-9]))?"
-            r"(?![A-Za-z0-9-]|\.[A-Za-z0-9-])"
+            r"(?i)(?<![A-Za-z0-9])robot-swarm-\d+(?:\.[A-Za-z0-9-]+)*(?::\d{1,5}(?![0-9]))?"
+            r"(?![A-Za-z0-9])"
         ),
     ),
     (
         "bare_hostname",
         re.compile(
-            r"(?i)(?<![A-Za-z0-9_.-])"
+            r"(?i)(?<![A-Za-z0-9])"
             r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
             r"[a-z]{2,63}"
-            r"(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+            r"(?::\d{1,5}(?![0-9]))?(?![A-Za-z0-9_]|\.[A-Za-z0-9_-])"
         ),
     ),
 )
 
 _IPV4_CANDIDATE_RE = re.compile(
-    r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5}(?![0-9]))?(?![0-9]|\.[0-9])"
+    r"(?<![0-9])(?<![0-9]\.)(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5}(?![0-9]))?(?![0-9]|\.[0-9])"
 )
 _IPV6_CANDIDATE_RE = re.compile(
+    r"\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5}(?![0-9]))?|"
     r"(?<![A-Fa-f0-9:])"
-    r"(?:\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5}(?![0-9]))?|"
-    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,7}(?:\.\d{1,3}){0,3})"
-    r"(?![A-Fa-f0-9]|:[A-Fa-f0-9:]|\.[0-9]))"
+    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,8}(?:\.\d{1,3}){0,3})"
+    r"(?![A-Fa-f0-9]|:[A-Fa-f0-9:]|\.[0-9])"
 )
 
 _SENSITIVE_FIELD_NAMES = frozenset(
@@ -292,25 +292,31 @@ def _is_non_loopback_ipv6(candidate: str) -> bool:
     return not addr.is_loopback
 
 
-def _extract_non_loopback_ipv6(match: re.Match[str]) -> tuple[bool, str]:
-    """Return ``(is_non_loopback_ipv6, preserved_trailing_punctuation)``."""
+def _extract_non_loopback_ipv6(match: re.Match[str]) -> tuple[bool, str, str]:
+    """Return ``(is_non_loopback_ipv6, preserved_leading, preserved_trailing)``."""
     bracketed = match.group(1)
     if bracketed is not None:
-        return (_is_non_loopback_ipv6(bracketed), "")
+        return (_is_non_loopback_ipv6(bracketed), "", "")
     raw = match.group(2) or ""
     if not raw:
-        return (False, "")
+        return (False, "", "")
     if _is_non_loopback_ipv6(raw):
-        return (True, "")
+        return (True, "", "")
     if raw.endswith(":") and _is_non_loopback_ipv6(raw[:-1]):
-        return (True, ":")
-    return (False, "")
+        return (True, "", ":")
+    if raw.startswith(":") and (not raw.startswith("::") or raw.startswith(":::")):
+        trimmed = raw[1:]
+        if _is_non_loopback_ipv6(trimmed):
+            return (True, ":", "")
+        if trimmed.endswith(":") and _is_non_loopback_ipv6(trimmed[:-1]):
+            return (True, ":", ":")
+    return (False, "", "")
 
 
 def _redact_ip_literals(text: str) -> str:
     def _sub_v6(match: re.Match[str]) -> str:
-        matched, trailing = _extract_non_loopback_ipv6(match)
-        return f"[REDACTED:IP]{trailing}" if matched else match.group(0)
+        matched, leading, trailing = _extract_non_loopback_ipv6(match)
+        return f"{leading}[REDACTED:IP]{trailing}" if matched else match.group(0)
 
     def _sub_v4(match: re.Match[str]) -> str:
         return "[REDACTED:IP]" if _is_non_loopback_ipv4(match.group(1)) else match.group(0)
@@ -324,7 +330,7 @@ def _has_non_loopback_ip(text: str) -> bool:
         if _is_non_loopback_ipv4(match.group(1)):
             return True
     for match in _IPV6_CANDIDATE_RE.finditer(text):
-        matched, _ = _extract_non_loopback_ipv6(match)
+        matched, _, _ = _extract_non_loopback_ipv6(match)
         if matched:
             return True
     return False
@@ -889,9 +895,7 @@ class LiveBudgetGuard:
                 f"input_tokens={input_tokens} exceeds cap {self.policy.max_input_tokens}",
             )
         prompt_bytes = len(prompt_text.encode("utf-8"))
-        conservative_input_tokens = (
-            prompt_bytes + LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS if prompt_bytes > 0 else 1
-        )
+        conservative_input_tokens = prompt_bytes + LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS
         if conservative_input_tokens > self.policy.max_input_tokens:
             raise LiveInterlockError(
                 "input_tokens_exceeded",

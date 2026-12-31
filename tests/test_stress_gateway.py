@@ -115,6 +115,8 @@ class _StressGatewayModule(Protocol):
 
     def verify_receipt_digest(self, receipt: Mapping[str, object]) -> bool: ...
 
+    def scan_for_secrets(self, text: str, extra_secrets: Sequence[str] = ()) -> list[str]: ...
+
     def assert_receipt_clean(
         self,
         serialized_json: str,
@@ -1216,6 +1218,18 @@ def test_r3_punctuation_boundary_redaction_ipv4_ipv6_and_hostnames() -> None:
             "ipv6 bracketed sentence-final [2a01:4f8:c2c:1d5a::1].",
             "ipv6 bracketed trailing colon [2a01:4f8:c2c:1d5a::2]: failed",
             "ipv6 bracketed port period [2a01:4f8:c2c:1d5a::3]:8443.",
+            "peer:2001:db8::42",
+            "addr:2a01:4f8:c2c:1d5a::1",
+            "ip:2001:db8:0:0:0:0:0:1",
+            "robot-swarm-1-eth0",
+            "node-robot-swarm-1",
+            "robot-swarm-1- down",
+            "host_api.internal.corp",
+            "db_1.internal.corp",
+            "...api.internal.corp",
+            "api.internal.corp- down",
+            "...203.0.113.9",
+            "app.203.0.113.9.sslip.io",
             "safe versions: 1.2.3.4.5 and 3.12.1 and 0.25",
             f"safe digest: {sample_digest}",
             "safe loopback: 127.0.0.1. localhost. ::1.",
@@ -1235,13 +1249,26 @@ def test_r3_punctuation_boundary_redaction_ipv4_ipv6_and_hostnames() -> None:
         "db.internal.corp",
         "edge.internal.corp",
         "proxy.internal.corp",
+        "host_api.internal.corp",
+        "db_1.internal.corp",
+        "...api.internal.corp",
+        "api.internal.corp- down",
+        "1.internal.corp",
+        "...203.0.113.9",
+        "app.203.0.113.9.sslip.io",
         "robot-swarm-1",
+        "robot-swarm-1-eth0",
+        "node-robot-swarm-1",
+        "robot-swarm-1- down",
         "robot-swarm-6",
         "robot-swarm-2",
         "2001:db8::42",
+        "peer:2001:db8::42",
         "2001:db8::43",
         "2001:db8:0:0:0:0:0:1",
+        "ip:2001:db8:0:0:0:0:0:1",
         "2a01:4f8:c2c:1d5a::1",
+        "addr:2a01:4f8:c2c:1d5a::1",
         "2a01:4f8:c2c:1d5a::2",
         "2a01:4f8:c2c:1d5a::3",
     ):
@@ -1266,17 +1293,35 @@ def test_r3_punctuation_boundary_redaction_ipv4_ipv6_and_hostnames() -> None:
     for raw_leak in (
         {"msg": "at 136.243.47.243."},
         {"msg": "at 136.243.47.243:8443."},
+        {"msg": "...203.0.113.9"},
+        {"msg": "app.203.0.113.9.sslip.io"},
         {"msg": "host api.internal.corp."},
+        {"msg": "host_api.internal.corp"},
+        {"msg": "db_1.internal.corp"},
+        {"msg": "...api.internal.corp"},
+        {"msg": "api.internal.corp- down"},
         {"msg": "worker robot-swarm-1."},
         {"msg": "worker robot-swarm-1.internal.corp."},
+        {"msg": "robot-swarm-1-eth0"},
+        {"msg": "node-robot-swarm-1"},
+        {"msg": "robot-swarm-1- down"},
         {"msg": "peer 2001:db8::42."},
         {"msg": "peer 2001:db8::42: timeout"},
         {"msg": "peer 2001:db8:0:0:0:0:0:1: failed"},
+        {"msg": "peer:2001:db8::42"},
+        {"msg": "addr:2a01:4f8:c2c:1d5a::1"},
+        {"msg": "ip:2001:db8:0:0:0:0:0:1"},
         {"msg": "peer [2a01:4f8:c2c:1d5a::1]."},
         {"msg": "peer [2a01:4f8:c2c:1d5a::1]: timeout"},
     ):
         with pytest.raises(ValueError, match="receipt redaction check failed"):
             SG.assert_receipt_clean(json.dumps(raw_leak, allow_nan=False))
+
+    # IPv4 matcher specifically catches dotted-prefix IPv4 without false-positiving on versions.
+    assert "non_loopback_ip" in SG.scan_for_secrets("...203.0.113.9")
+    assert "non_loopback_ip" in SG.scan_for_secrets("app.203.0.113.9.sslip.io")
+    assert "non_loopback_ip" not in SG.scan_for_secrets("1.2.3.4.5")
+    assert SG.scan_for_secrets("swarmlab.stress_gateway.receipt.v1") == []
 
 
 def test_r2_real_window_duration_offered_rate_duplicate_index_and_threshold_50() -> None:
@@ -1520,6 +1565,34 @@ def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settleme
     assert guard_dense.snapshot()["reserved_tokens"] == dense_bound + 16
     guard_dense.settle_call(
         r_dense, status_code=200, prompt_tokens=dense_bound, completion_tokens=16
+    )
+
+    # Empty prompt still enforces LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS (4): 1 is rejected, 4 succeeds.
+    guard_empty = SG.LiveBudgetGuard(policy, clock=clock)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_empty.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text="",
+            input_tokens=1,
+            max_output_tokens=16,
+        )
+    assert exc_info.value.code == "input_tokens_understated"
+    r_empty = guard_empty.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="",
+        input_tokens=SG.LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS,
+        max_output_tokens=16,
+    )
+    assert r_empty.reserved_input_tokens == SG.LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS == 4
+    guard_empty.settle_call(
+        r_empty,
+        status_code=200,
+        prompt_tokens=SG.LIVE_PROMPT_FRAMING_OVERHEAD_TOKENS,
+        completion_tokens=16,
     )
 
     # 2. Rolling 60s TPM cap enforced (1500 TPM cap).
