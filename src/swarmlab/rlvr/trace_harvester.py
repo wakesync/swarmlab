@@ -110,6 +110,7 @@ from swarmlab.rlvr._bounded import (
     DEFAULT_MAX_SQLITE_EVENTS,
     DEFAULT_MAX_SQLITE_RUNS,
     JSONNestingError,
+    _temp_path,  # pyright: ignore[reportPrivateUsage]
     is_finite_number,
     iter_bounded_jsonl_lines,
     iter_bounded_stream_lines,
@@ -809,7 +810,7 @@ def load_secret_files(paths: Sequence[Path | str]) -> tuple[str, ...]:
     found: list[str] = []
     for number, path in enumerate(paths, 1):
         try:
-            found += load_secrets_from_files([path])
+            found += load_secrets_from_files([_temp_path(Path(path))])
             continue
         except UnicodeError:
             reason = "unusable path"
@@ -5121,8 +5122,9 @@ def _collect_runs(
         raise ValueError(f"too many run directories ({len(run_dirs)} > {MAX_RUN_DIRS})")
     all_traces: list[HarvestedTrace] = []
     for raw_dir in run_dirs:
+        run_dir = _temp_path(Path(raw_dir), directory=True)
         traces = _harvest_single_run(
-            Path(raw_dir), cfg, seen, counters, effective_extras=cfg.extra_secrets
+            run_dir, cfg, seen, counters, effective_extras=cfg.extra_secrets
         )
         all_traces.extend(traces)
     return _finish_harvest(all_traces, counters, cfg.extra_secrets)
@@ -5131,6 +5133,7 @@ def _collect_runs(
 def _load_record_index_file(
     path: Path, *, require_valid_jsonl: bool, quarantine: _Quarantine | None = None
 ) -> tuple[set[str], list[str], int]:
+    path = _temp_path(path)
     _refuse_symlinks_in_path(path)
     if not path.exists():
         return set(), [], 0
@@ -5366,11 +5369,12 @@ def _harvest_to_jsonl(
     append_dedup: bool,
     report_json: Path | str | None,
 ) -> HarvestReport:
+    target = _temp_path(target)
     _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
 
-    report_target = Path(report_json) if report_json is not None else None
+    report_target = _temp_path(Path(report_json)) if report_json is not None else None
     if report_target is not None:
         _refuse_symlinks_in_path(report_target)
         if report_target.exists() and report_target.is_dir():

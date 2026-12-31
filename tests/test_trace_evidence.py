@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import traceback
@@ -2082,6 +2083,215 @@ def test_a_symlink_loop_as_bridge_input_is_refused(
     with pytest.raises(SystemExit) as exit_info:
         corpus_bridge.main(["--in", str(loop), "--out-dir", str(out), *flag])
     assert exit_info.value.code == 2 and "symlink loop" in capsys.readouterr().err
+
+
+def test_a_symlink_loop_behind_a_missing_folder_removes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TMPDIR", raising=False)  # Below it, the parent step is refused first.
+    rows, out, loop = tmp_path / "rows.jsonl", tmp_path / "out", tmp_path / "loop"
+    rows.write_text("")
+    build_corpus(rows, out)
+    loop.symlink_to(tmp_path / "back")
+    (tmp_path / "back").symlink_to(loop)
+    for path in (loop / "rows.jsonl", tmp_path / "missing" / ".." / "loop"):
+        with pytest.raises(ValueError, match="symlink loop in the input path 1"):
+            build_corpus(path, out)
+        assert (out / "manifest.json").is_file()
+
+
+# Permissions of rebuilt outputs, and a TMPDIR that is a symlink ---------------
+
+
+def modes(out: Path) -> dict[str, int]:
+    return {path.name: stat.S_IMODE(path.lstat().st_mode) for path in out.iterdir()}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_rebuilt_corpus_keeps_its_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool
+) -> None:
+    run = ledger(tmp_path / "run", EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    row = with_chat(harvest(run)[0][0])
+    out = tmp_path / "corpus"
+    staged: list[int] = []
+    original = os.open
+
+    def record(path: Any, flags: int, mode: int = 0o777, **options: Any) -> int:
+        if flags & os.O_CREAT and str(path).startswith(".pending-"):
+            staged.append(mode)
+        return original(path, flags, mode, **options)
+
+    old = os.umask(0o022)
+    try:
+        assert len(corpus(out, row)[2]) == 1
+        assert set(modes(out).values()) == {0o644}
+        names = sorted(modes(out))
+        wanted = dict(zip(names, itertools.cycle((0o600, 0o640, 0o400)), strict=False))
+        for name, mode in wanted.items():
+            (out / name).chmod(mode)
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "open", record)
+            rows = corpus(out, *([] if empty else [row]))[2]
+        assert len(rows) == (0 if empty else 1)
+        assert modes(out) == wanted
+        # Never wider than private while the bytes are written.
+        assert staged == [0o600] * len(names)
+        # Only a file that was there has permissions to keep.
+        (out / names[0]).unlink()
+        corpus(out, row)
+        assert modes(out) == {**wanted, names[0]: 0o644}
+    finally:
+        os.umask(old)
+
+
+def test_a_new_corpus_follows_the_umask(tmp_path: Path) -> None:
+    old = os.umask(0o077)
+    try:
+        corpus(tmp_path / "corpus")
+    finally:
+        os.umask(old)
+    assert set(modes(tmp_path / "corpus").values()) == {0o600}
+
+
+def test_a_linked_output_is_refused_and_lends_no_permissions(tmp_path: Path) -> None:
+    out, private = tmp_path / "corpus", tmp_path / "private"
+    corpus(out)
+    private.write_text("untouched")
+    private.chmod(0o600)
+    before = modes(out)
+    (out / "sft_val.jsonl").unlink()
+    (out / "sft_val.jsonl").symlink_to(private)
+    with pytest.raises(ValueError, match=r"refusing symlink output file: sft_val\.jsonl"):
+        corpus(out)
+    assert private.read_text() == "untouched" and modes(out).keys() == before.keys()
+
+
+def test_a_failed_build_leaves_no_private_output_behind(tmp_path: Path) -> None:
+    out, bad = tmp_path / "corpus", tmp_path / "bad.jsonl"
+    corpus(out)
+    for path in out.iterdir():
+        path.chmod(0o600)
+    bad.write_text("{\n")
+    with pytest.raises(ValueError, match=r"bad\.jsonl:1"):
+        build_corpus(bad, out, BridgeConfig(strict=True))
+    assert not list(out.iterdir())
+
+
+@pytest.fixture
+def linked_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A ``TMPDIR`` that is a symlink, with a run, a secrets file and a link below it."""
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    ledger(real / "run", EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    (real / "secrets").write_text("918273645\n")
+    (real / "index").write_text("")
+    (real / "inner").symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(link))
+    return link
+
+
+def test_both_readers_accept_a_linked_temporary_folder(
+    linked_tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp, real = linked_tmp, linked_tmp.resolve()
+    rows, secrets = tmp / "rows.jsonl", (tmp / "secrets",)
+    config = HarvestConfig(extra_secrets_files=secrets)
+    options: Row = {"existing_index": tmp / "index", "report_json": tmp / "report.json"}
+    assert harvest_to_jsonl([tmp / "run"], rows, config, **options).records_written == 1
+    again = harvest_to_jsonl([tmp / "run"], rows, config, append_dedup=True, **options)
+    assert again.duplicates_skipped == 1 and (real / "report.json").is_file()
+    assert len(trace_harvester.load_existing_record_ids(rows)[0]) == 1
+    assert len(harvest_run(tmp / "run", config)[0]) == 1
+    assert len(harvest_runs([tmp / "run"], config)[0]) == 1
+    build_corpus(rows, tmp / "corpus", BridgeConfig(extra_secrets_files=secrets))
+    assert (real / "corpus" / "manifest.json").is_file()
+
+    flag = ["--secrets-file", str(secrets[0])]
+    new, out = str(tmp / "new.jsonl"), str(tmp / "cli")
+    assert trace_harvester.main(["--run-dir", str(tmp / "run"), "--out", new, *flag]) == 0
+    assert corpus_bridge.main(["--in", new, "--out-dir", out, *flag]) == 0
+    assert (real / "cli" / "manifest.json").is_file()
+    capsys.readouterr()
+
+
+def test_the_temporary_folder_itself_can_be_a_run_or_an_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, link = tmp_path / "run", tmp_path / "link"
+    ledger(run, EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    link.symlink_to(run, target_is_directory=True)
+    rows = tmp_path / "rows.jsonl"
+    with pytest.raises(ValueError, match="non-symlink directory"):
+        harvest_run(link)
+    monkeypatch.setenv("TMPDIR", str(link))
+    assert harvest_to_jsonl([link], rows).records_written == 1
+    build_corpus(rows, link)
+    assert (run / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize("below", ["inner", "run/.."])
+def test_a_link_or_parent_below_the_temporary_folder_is_refused(
+    linked_tmp: Path, below: str
+) -> None:
+    tmp, bad = linked_tmp, linked_tmp / below
+    rows, run = tmp / "rows.jsonl", tmp / "run"
+    harvest_to_jsonl([run], rows)
+    build_corpus(rows, tmp / "corpus")
+    before = sorted(path.name for path in tmp.iterdir())
+    index, secrets = bad / "index", (bad / "secrets",)
+    calls: list[Callable[[], object]] = [
+        lambda: harvest_to_jsonl([run], bad / "new.jsonl"),
+        lambda: harvest_to_jsonl([run], tmp / "new.jsonl", report_json=bad / "report.json"),
+        lambda: harvest_to_jsonl([run], tmp / "new.jsonl", existing_index=index),
+        lambda: harvest_run(run, HarvestConfig(extra_secrets_files=secrets)),
+        lambda: harvest_run(bad),
+        lambda: trace_harvester.load_existing_record_ids(index),
+        lambda: build_corpus(rows, bad / "new"),
+        lambda: build_corpus(bad / "rows.jsonl", tmp / "new"),
+        lambda: build_corpus(rows, tmp / "new", BridgeConfig(extra_secrets_files=secrets)),
+    ]
+    for call in calls:
+        with pytest.raises((ValueError, OSError), match=r"symlink|traversal|secrets file 1"):
+            call()
+    assert sorted(path.name for path in tmp.iterdir()) == before
+
+
+def test_a_loop_as_temporary_folder_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, loop = tmp_path / "rows.jsonl", tmp_path / "loop"
+    rows.write_text("")
+    loop.symlink_to(loop)
+    monkeypatch.setenv("TMPDIR", str(loop))
+    calls: list[Callable[[], object]] = [
+        lambda: build_corpus(rows, loop / "out"),
+        lambda: build_corpus(loop / "rows.jsonl", tmp_path / "out"),
+        lambda: harvest_run(loop / "run"),
+        lambda: harvest_to_jsonl([tmp_path], loop / "new.jsonl"),
+    ]
+    for call in calls:
+        # Python 3.13 passes on the text of the system instead of a RuntimeError.
+        with pytest.raises(OSError, match=r"symlink loop|symbolic links"):
+            call()
+
+
+def test_a_parent_outside_the_temporary_folder_still_works(
+    linked_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = linked_tmp.parent / "work"
+    ledger(root / "run", EvidenceLevel.VERIFIED_ORACLE, proof, proof, proof)
+    (root / "secrets").write_text("918273645\n")
+    (root / "cwd").mkdir()
+    monkeypatch.chdir(root / "cwd")
+    for up in (Path(".."), root / "cwd" / ".."):
+        rows, secrets = up / "rows.jsonl", (up / "secrets",)
+        config = HarvestConfig(extra_secrets_files=secrets)
+        report = harvest_to_jsonl([up / "run"], rows, config, report_json=up / "report.json")
+        assert report.records_written == 1
+        build_corpus(rows, up / "out", BridgeConfig(extra_secrets_files=secrets))
+        assert (root / "out" / "manifest.json").is_file() and (root / "report.json").is_file()
 
 
 @pytest.mark.parametrize("from_file", [False, True])
