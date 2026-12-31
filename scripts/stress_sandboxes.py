@@ -1,7 +1,11 @@
 """Offline resident ladder. --live --executor PATH selects a trusted fleet driver.
 
 Driver reads one JSON request on stdin, returns six numeric objects in node order
-on stdout (see simulate for schema). Inventory uses MiB rounded conservatively;
+on stdout with zero-based node_index (see simulate). available_mib is inventory
+MemAvailable and must cover workload plus all reserves. peak_memory_mib is
+workload-only, excluding reserves. peak_tmpfs_mib is whole-mount usage including
+inventory tmpfs_used_mib, 16 GiB shared reserve and workload tmpfs.
+Inventory uses MiB rounded conservatively;
 uid/gid conflicts count IDs in the requested inclusive pool. Run must enforce
 local pressure/abort gates, synchronize steady windows after ramp, and return
 worst-window metrics and resource peaks. Cleanup drains only this run ID and
@@ -13,13 +17,22 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import secrets
+import select
+import signal
+import stat
 import subprocess
+import time
 from collections.abc import Callable
+from contextlib import suppress
+from pathlib import Path
 from typing import Any, NamedTuple
 
 G = 1024
-NODES = tuple(f"robot-swarm-{i}" for i in range(1, 7))
+NODES = tuple(f"node-{i:02}" for i in range(1, 7))
+LIMIT = 1024 * 1024
+RESERVES = (32 + 16 + 8) * G
 LADDER = ((50, 600), (150, 1200), (300, 3600))
 type Row = dict[str, int | float]
 type Request = dict[str, Any]
@@ -143,7 +156,7 @@ def ledger(host: Row, live: int, asleep: int = 0, shape: Shape = REFERENCE) -> R
     images = asleep * 648
     mount = 16 * G + staging + images + live * shape.work
     total = mount + h["tmpfs_used_mib"]
-    ram = (32 + 16 + 8) * G + staging + images + live * shape.charge
+    ram = RESERVES + staging + images + live * shape.charge
     if total >= 120 * G or total * 4 >= h["tmpfs_total_mib"] * 3 or mount > h["tmpfs_free_mib"]:
         raise ValueError("tmpfs")
     if (
@@ -158,7 +171,7 @@ def ledger(host: Row, live: int, asleep: int = 0, shape: Shape = REFERENCE) -> R
 
 def simulate(request: Request) -> list[Row]:
     rows: list[Row] = []
-    for n in request["counts"]:
+    for i, n in enumerate(request["counts"]):
         if request["phase"] == "inventory":
             rows.append(
                 {
@@ -188,7 +201,7 @@ def simulate(request: Request) -> list[Row]:
                     p99_ms=900,
                     error_rate=0,
                     peak_memory_mib=n * REFERENCE.charge,
-                    peak_tmpfs_mib=n * 512,
+                    peak_tmpfs_mib=request.get("baseline_mib", [0] * 6)[i] + 16 * G + n * 512,
                     peak_cgroups=n,
                     peak_pids=n * 8,
                     fatal_events=0,
@@ -198,6 +211,7 @@ def simulate(request: Request) -> list[Row]:
                     work=512,
                 )
             )
+        rows[-1]["node_index"] = i
     return rows
 
 
@@ -215,8 +229,10 @@ def passes(m: Row, h: Row, n: int, seconds: int) -> bool:
         and m["error_rate"] < 0.001
         and 0 < m["p50_ms"] <= m["p95_ms"] <= 2000
         and m["p95_ms"] <= m["p99_ms"] <= 5000
-        and 0 < m["peak_memory_mib"] <= h["available_mib"] - 32 * G
-        and 0 < m["peak_tmpfs_mib"] < min(120 * G, h["tmpfs_total_mib"] * 0.75)
+        and 0 < m["peak_memory_mib"] <= h["available_mib"] - RESERVES
+        and h["available_mib"] >= RESERVES + n * REFERENCE.charge
+        and h["tmpfs_used_mib"] + 16 * G + n * REFERENCE.work <= m["peak_tmpfs_mib"] < 120 * G
+        and m["peak_tmpfs_mib"] * 4 < h["tmpfs_total_mib"] * 3
         and n <= m["peak_cgroups"] <= 64
         and n <= m["peak_pids"] < 0.8 * min(h["pids_max"], h["tasks_max"], h["free_pids"])
     )
@@ -230,12 +246,13 @@ def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
     receipt: Request = dict(
         live=live, seed=2312, nodes=NODES, shape=REFERENCE._asdict(), stages=stages, passed=False
     )
+    receipt["run_id"] = secrets.token_hex(16) if live else "simulation"
     for target, seconds in LADDER:
         counts = [target // 6 + int(i < target % 6) for i in range(6)]
         stage: Request = dict(target=target, counts=counts, seconds=seconds, passed=False)
         stages.append(stage)
         request: Request = dict(
-            nodes=NODES,
+            nodes=tuple(f"robot-swarm-{i}" for i in range(1, 7)),
             counts=counts,
             seconds=seconds,
             seed=2312,
@@ -245,22 +262,33 @@ def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
             run_id=secrets.token_hex(16) if live else str(target),
         )
 
+        stage["run_id"] = request["run_id"]
+
         def collect(phase: str, req: Request = request, record: Request = stage) -> list[Row]:
-            rows = [checked(r, phase) for r in driver({**req, "phase": phase})]
-            if len(rows) != 6:
-                raise ValueError("missing node")
-            record[phase] = rows
+            raw = driver({**req, "phase": phase})
+            rows: list[Row] = []
+            for i, row in enumerate(raw):
+                if type(row["node_index"]) is not int or row["node_index"] != i:
+                    raise ValueError("node order")
+                rows.append(checked(row, phase))
+            record[phase] = [dict(node=k, **r) for k, r in zip(NODES, rows, strict=True)]
             return rows
 
         gate = "inventory"
         try:
             hosts = collect(gate)
-            stage["budgets"] = [ledger(h, n) for h, n in zip(hosts, counts, strict=True)]
+            stage["budgets"] = [
+                dict(node=k, **ledger(h, n)) for k, h, n in zip(NODES, hosts, counts, strict=True)
+            ]
+            request["baseline_mib"] = [h["tmpfs_used_mib"] for h in hosts]
             gate = "run"
             try:
                 metrics = collect(gate)
                 for key in COUNTERS:
-                    stage[key] = sum(m[key] for m in metrics)
+                    total = sum(m[key] for m in metrics)
+                    if not math.isfinite(total):
+                        raise ValueError(key)
+                    stage[key] = total
                 ok = all(
                     passes(m, h, n, seconds) for m, h, n in zip(metrics, hosts, counts, strict=True)
                 )
@@ -277,8 +305,73 @@ def ladder(*, live: bool = False, executor: Executor | None = None) -> Request:
         stage["passed"] = True
     else:
         receipt["passed"] = True
-    receipt["sha256"] = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
+    canonical = json.dumps(receipt, sort_keys=True, allow_nan=False)
+    receipt["sha256"] = hashlib.sha256(canonical.encode()).hexdigest()
     return receipt
+
+
+def persist(path: Path, data: bytes) -> None:
+    if len(data) > LIMIT or not path.name or path.name == "..":
+        raise ValueError("invalid receipt output")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor or ".", flags)
+    try:
+        for part in path.parent.parts:
+            if part == path.anchor:
+                continue
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        with suppress(FileNotFoundError):
+            info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unsafe output target")
+        temp = secrets.token_hex(16)
+        create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temp, create, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            os.replace(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(temp, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+
+
+def invoke(path: str, req: Request) -> list[Row]:
+    deadline = time.monotonic() + (req["seconds"] + 180 if req["phase"] == "run" else 120)
+    payload = json.dumps(req, allow_nan=False).encode()
+    with subprocess.Popen(
+        [path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as proc:
+        try:
+            assert proc.stdin and proc.stdout
+            with proc.stdin:
+                proc.stdin.write(payload)
+            output = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                    raise TimeoutError
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                if len(output) + len(chunk) > LIMIT:
+                    raise ValueError("driver output too large")
+                output.extend(chunk)
+            if proc.wait(timeout=deadline - time.monotonic()):
+                raise ValueError("driver failed")
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    return json.loads(output)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -287,23 +380,29 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--live", action="store_true")
     mode.add_argument("--simulate", "--dry-run", action="store_true")
     parser.add_argument("--executor")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.live != bool(args.executor):
         parser.error("--live and --executor must be supplied together")
 
-    def invoke(req: Request) -> list[Row]:
-        result = subprocess.run(
-            [args.executor],
-            input=json.dumps(req),
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=req["seconds"] + 180 if req["phase"] == "run" else 120,
-        )
-        return json.loads(result.stdout)
+    if args.live and not (
+        os.path.dirname(args.executor)
+        and os.path.isfile(args.executor)
+        and os.access(args.executor, os.X_OK)
+    ):
+        parser.error("expected executable file path")
 
-    receipt = ladder(live=args.live, executor=invoke if args.live else None)
-    print(json.dumps(receipt, sort_keys=True))
+    def driver(req: Request) -> list[Row]:
+        return invoke(args.executor, req)
+
+    receipt = ladder(live=args.live, executor=driver if args.live else None)
+    text = json.dumps(receipt, sort_keys=True, allow_nan=False)
+    if args.output:
+        try:
+            persist(args.output, (text + "\n").encode())
+        except (ValueError, OSError):
+            parser.error("cannot safely write receipt")
+    print(text)
     return int(not receipt["passed"])
 
 

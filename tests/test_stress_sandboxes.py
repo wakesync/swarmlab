@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ def test_shapes(host: dict[str, float]) -> None:
     assert stress.ledger(host, 50)["required_mib"] == 206 * 1024
     with pytest.raises(ValueError):
         stress.ledger(host, 51)
+    with pytest.raises(ValueError):
+        stress.ledger(host, 1, 1)
     assert stress.S.charge == 1152
     assert stress.ledger(host, 16, 151, stress.S)["tmpfs_mib"] == 115.5546875 * 1024
     assert stress.ledger(host, 10, 157, stress.S)["tmpfs_mib"] == 118.6015625 * 1024
@@ -60,15 +63,15 @@ def test_budget(host: dict[str, float], key: str, value: int) -> None:
 
 
 def test_offline(capsys: pytest.CaptureFixture[str]) -> None:
-    with patch("subprocess.run") as run, patch("socket.socket") as network:
+    with patch("subprocess.Popen") as run, patch("socket.socket") as network:
         for args in ([], ["--simulate"], ["--dry-run"]):
             assert stress.main(args) == 0
             receipt = json.loads(capsys.readouterr().out)
             assert not receipt["live"] and receipt["passed"]
             digest = receipt.pop("sha256")
-            assert (
-                hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest() == digest
-            )
+            canonical = json.dumps(receipt, sort_keys=True, allow_nan=False)
+            assert "robot-swarm" not in canonical
+            assert hashlib.sha256(canonical.encode()).hexdigest() == digest
             stages = receipt["stages"]
             assert [s["resident"] for s in stages] == [50, 150, 300]
             assert stages[0]["counts"] == [9, 9, 8, 8, 8, 8]
@@ -97,6 +100,9 @@ def test_offline(capsys: pytest.CaptureFixture[str]) -> None:
         ("run", "error_rate", 0.001),
         ("run", "p99_ms", float("nan")),
         ("run", "timeout", 0),
+        ("run", "p99_ms", float("inf")),
+        ("run", "error_rate", False),
+        ("cleanup", "node_index", 0),
     ],
 )
 def test_abort(phase: str, key: str, value: float) -> None:
@@ -117,4 +123,60 @@ def test_abort(phase: str, key: str, value: float) -> None:
     assert receipt["stages"][0]["failed_gate"] == phase
     assert calls == (["inventory"] if phase == "inventory" else ["inventory", "run", "cleanup"])
     text = json.dumps(receipt, allow_nan=False)
-    assert "secret" not in text and "8.8.8.8" not in text
+    assert "secret" not in text and "8.8.8.8" not in text and "robot-swarm" not in text
+
+
+def test_overflow() -> None:
+    def driver(req: dict[str, Any]) -> list[dict[str, float]]:
+        rows = stress.simulate(req)
+        if req["phase"] == "run":
+            for row in rows:
+                row["completed_turns_per_s"] = 1e308
+        return rows
+
+    receipt = stress.ladder(live=True, executor=driver)
+    assert not receipt["passed"] and receipt["stages"][0]["failed_gate"] == "run"
+    assert "Infinity" not in json.dumps(receipt, allow_nan=False)
+
+
+def test_mount(host: dict[str, float]) -> None:
+    host.update(tmpfs_used_mib=1024, available_mib=206 * 1024)
+    budget = stress.ledger(host, 50)
+    req = dict(phase="run", seconds=600, counts=[50], baseline_mib=[1024])
+    row = stress.simulate(req)[0]
+    assert row["peak_tmpfs_mib"] == budget["tmpfs_mib"] == 42 * 1024
+    assert stress.passes(row, host, 50, 600)
+    host["available_mib"] -= 1
+    with pytest.raises(ValueError):
+        stress.ledger(host, 50)
+    assert not stress.passes(row, host, 50, 600)
+    host["available_mib"] += 1
+    host["tmpfs_total_mib"] = 56 * 1024
+    assert not stress.passes(row, host, 50, 600)
+
+
+def test_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    output = tmp_path / "receipt"
+    args = ["--live", "--executor", sys.executable, "--output", str(output)]
+
+    def driver(path: str, req: dict[str, Any]) -> list[dict[str, float]]:
+        assert path == sys.executable and req["nodes"][0] == "robot-swarm-1"
+        return stress.simulate(req)
+
+    with patch.object(stress, "invoke", side_effect=driver) as mock:
+        assert stress.main(args) == 0
+    text = capsys.readouterr().out
+    assert output.read_text() == text and "robot-swarm" not in text
+    receipt = json.loads(text)
+    assert receipt["live"] and receipt["nodes"][0] == "node-01"
+    assert receipt["stages"][-1]["run_id"] == mock.call_args.args[1]["run_id"]
+    digest = receipt.pop("sha256")
+    canonical = json.dumps(receipt, sort_keys=True, allow_nan=False)
+    assert hashlib.sha256(canonical.encode()).hexdigest() == digest
+    link = tmp_path / "link"
+    link.symlink_to(output)
+    with pytest.raises(SystemExit):
+        stress.main(["--output", str(link)])
+    assert link.is_symlink() and output.read_text() == text
+    with pytest.raises(SystemExit):
+        stress.main(["--live", "--executor", "ssh"])
