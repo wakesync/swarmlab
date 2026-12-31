@@ -540,6 +540,7 @@ class MockPoolUpstreamServer:
         clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] | None = None,
         gate_event: threading.Event | None = None,
+        max_request_records: int | None = None,
         on_request_started: Callable[[int], None] | None = None,
     ) -> None:
         self.config = config or MockPoolUpstreamConfig()
@@ -551,7 +552,9 @@ class MockPoolUpstreamServer:
 
         self._lock = threading.Lock()
         self._seq = 0
-        self._records: list[UpstreamRequestRecord] = []
+        self._records: list[UpstreamRequestRecord] | deque[UpstreamRequestRecord] = (
+            [] if max_request_records is None else deque(maxlen=max_request_records)
+        )
         self._seat_events: dict[str, deque[tuple[float, int]]] = {}
         self._pool_events: deque[tuple[float, int]] = deque()
         self._seat_inflight: dict[str, int] = {}

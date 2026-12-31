@@ -2137,6 +2137,134 @@ def run_dedupe_and_accounting_oracle(
 # ---------------------------------------------------------------------------
 
 
+def offline_control(
+    clients: int, seconds: float, observe: Callable[[float], None]
+) -> dict[str, int | bool]:
+    """Run the replay probes, then cycle logical clients with one outstanding call.
+
+    The pending probe is deliberately blocked and excluded from overhead samples.
+    Each measured cycle uses fresh keys. No external URL or account is accepted.
+    """
+    if (
+        type(clients) is not int
+        or clients < 1
+        or type(seconds) not in (int, float)
+        or seconds < 0
+        or not math.isfinite(seconds)
+    ):
+        raise ValueError("invalid control limits")
+    mock = _load_mock_upstream_module()
+    started, release = threading.Event(), threading.Event()
+
+    def on_start(_seq: int) -> None:
+        started.set()
+
+    with (
+        mock.MockPoolUpstreamServer(
+            mock.MockPoolUpstreamConfig(),
+            max_request_records=1024,
+            gate_event=release,
+            on_request_started=on_start,
+        ) as upstream,
+        InferenceGatewayServer(
+            InferenceGatewayConfig(
+                bind_host="127.0.0.1",
+                bind_port=0,
+                upstream_base_url=upstream.url,
+                max_tracked_slots=max(1024, clients + 32),
+                default_token_budget=10_000_000,
+            ),
+            upstream_api_key="mock-offline-upstream-key-not-real",
+        ) as gateway,
+    ):
+        pool = GatewaySlotPool(gateway, run_id="combined", slot_prefix="control-")
+        payload: dict[str, object] = {
+            "model": "mock-openai",
+            "messages": [{"role": "user", "content": "control"}],
+        }
+
+        def send(lease: GatewaySlotLease, turn: int) -> GatewayHTTPResult:
+            response = send_gateway_turn(
+                gateway.url,
+                slot_token=lease.token,
+                headers=lease.headers(turn),
+                payload=payload,
+                timeout_s=5,
+            )
+            if response.status_code in (408, 504, 599):
+                raise TimeoutError(int(response.latency_ms))
+            return response
+
+        probe = pool.acquire("probe", "probe")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                first = worker.submit(send, probe, 0)
+                try:
+                    if not started.wait(5):
+                        raise TimeoutError
+                    pending = send(probe, 0).status_code
+                finally:
+                    release.set()
+                if first.result().status_code != 200:
+                    raise RuntimeError("control failed")
+            for turn in range(1, 17):
+                if send(probe, turn).status_code != 200:
+                    raise RuntimeError("control failed")
+            evicted = send(probe, 0).status_code
+            extra = abs(upstream.request_count - 17)
+        finally:
+            pool.release(probe)
+        oracle = run_dedupe_and_accounting_oracle(gateway, upstream)
+        before = upstream.request_count
+        deadline = time.monotonic() + seconds
+
+        def turn_for_client(index: int, cycle: int) -> float:
+            lease = pool.acquire(f"client-{index}", f"episode-{cycle}-{index}")
+            try:
+                result = send(lease, 0)
+                if result.status_code != 200:
+                    raise RuntimeError("control failed")
+                return result.gateway_overhead_ms
+            finally:
+                pool.release(lease)
+
+        completed = 0
+        cycle = 0
+        # Bounded batches keep the generator queue short and drain on failure.
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            while True:
+                for start in range(0, clients, 4):
+                    batch = [
+                        workers.submit(turn_for_client, i, cycle)
+                        for i in range(start, min(start + 4, clients))
+                    ]
+                    for future in batch:
+                        observe(future.result())
+                        completed += 1
+                cycle += 1
+                if time.monotonic() >= deadline:
+                    break
+        stats = gateway.stats()
+        charge_delta = abs(stats.total_prompt_tokens - upstream.total_prompt_tokens) + abs(
+            stats.total_completion_tokens - upstream.total_completion_tokens
+        )
+        return dict(
+            oracle_passed=oracle.passed and upstream.billed_requests == upstream.request_count,
+            pending_status=pending,
+            evicted_status=evicted,
+            conflict_status=oracle.conflict_status_code,
+            extra_calls=extra
+            + oracle.duplicate_upstream_calls
+            + oracle.conflict_upstream_calls
+            + abs(upstream.request_count - before - completed),
+            double_charged=max(
+                charge_delta, oracle.double_charged_tokens + oracle.conflict_charged_tokens
+            ),
+            leaked_permits=len(pool.active_leases()) + gateway.stats().active_requests,
+            completed=completed,
+        )
+
+
 def _percentile(values: Sequence[float], pct: float) -> float:
     if not values:
         return 0.0
