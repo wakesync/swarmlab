@@ -40,7 +40,9 @@ def _sealed[**P, R](call: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> 
     try:
         return call(*args, **kwargs)
     except Exception as exc:
-        pytest.fail(f"unexpected {pack._describe(exc)}", pytrace=False)
+        message = pack._describe(exc)
+    # Outside the handler, because pytest also prints the text of an exception in the context.
+    pytest.fail(f"unexpected {message}", pytrace=False)
 
 
 # Edits of the kernels: the task, the file and each text with its replacement. A failing test shows
@@ -754,6 +756,8 @@ def test_all_stages_share_one_wall_limit(tmp_path: Path, monkeypatch: pytest.Mon
     host = _Host(monkeypatch, dict.fromkeys(_STAGES, 18.0))
     assert _grade_scan(tmp_path / "a").verdict == "pass"
     assert host.limits == [75.0, 57.0, 39.0, 21.0, 3.0]
+    host = _Host(monkeypatch, {"driver build": 74.995})
+    assert _grade_scan(tmp_path / "c").verdict == "pass" and 0 < host.limits[-1] < 0.01
     # No time is left for the driver, so it does not start.
     host = _Host(monkeypatch, dict.fromkeys(_STAGES, 18.75))
     result = _grade_scan(tmp_path / "b")
@@ -831,7 +835,18 @@ def test_failures_outside_the_stages_are_explained(
     assert not result.conclusive
 
 
-def test_detail_quotes_only_our_own_text() -> None:
+def test_sealed_call_hides_the_text_of_an_unexpected_error() -> None:
+    def broken(source: str) -> None:
+        raise RuntimeError(source)
+
+    with pytest.raises(pytest.fail.Exception) as caught:
+        _sealed(broken, _SECRET)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+    # The text pytest prints for a failure without a traceback, with the whole chain.
+    assert str(caught.getrepr(style="value")) == "unexpected RuntimeError"
+
+
+def test_detail_quotes_only_our_own_text(monkeypatch: pytest.MonkeyPatch) -> None:
     try:
         b"\xff".decode("ascii")
     except UnicodeDecodeError as exc:
@@ -844,10 +859,12 @@ def test_detail_quotes_only_our_own_text() -> None:
         assert pack._describe(outer) == f"{kind.__name__}; ValueError"
     odd = OSError(_SECRET, _SECRET)
     assert pack._describe(odd) == "OSError"
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[10.0, 11.5]))
+    monkeypatch.setattr(pack, "time", clock)
     with pytest.raises(ValueError) as caught, pack._stage("driver run"):
         raise ValueError("invalid timing")
     caught.value.add_note(_SECRET)
-    assert pack._describe(caught.value) == "ValueError: invalid timing in driver run after 0.0 s"
+    assert pack._describe(caught.value) == "ValueError: invalid timing in driver run after 1.5 s"
 
 
 def test_every_fixed_text_of_the_adapter_is_known() -> None:
@@ -857,7 +874,7 @@ def test_every_fixed_text_of_the_adapter_is_known() -> None:
 
 
 def test_detail_is_bounded() -> None:
-    assert len(pack._describe(pack._ToolchainError("x" * 5000))) == pack._DETAIL_LIMIT
+    assert len(pack._describe(pack._ToolchainError("x" * 5000))) == 300
     chain = ValueError("invalid timing")
     for _ in range(9):
         outer = ValueError("invalid timing")
