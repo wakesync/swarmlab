@@ -373,7 +373,9 @@ def test_timeout_at_the_budget_cap_is_not_neutral(
     assert_pauses(json.dumps(summary) + "\n", err, code)
 
 
-def test_timeout_before_the_first_dispatch_is_forgotten(tmp_path: Path, run_main: Main) -> None:
+def test_early_timeout_in_a_run_that_pays_later(tmp_path: Path, run_main: Main) -> None:
+    """The exit code forgets it, but the portfolio counts the run as an error."""
+
     def llm(index: int) -> Any:
         if index == 0:
             raise SnapshotLockTimeoutError("busy")
@@ -381,6 +383,7 @@ def test_timeout_before_the_first_dispatch_is_forgotten(tmp_path: Path, run_main
 
     code, summary, err = run_main(make(tmp_path, llm, episodes=2))
     assert (code, summary["stop_reason"], err) == (0, "episodes complete", "")
+    assert summary["infra_error_reason"] == "snapshot_lock_timeout_in_paid_run"
 
 
 def test_lock_timeout_inside_the_agent(
@@ -389,6 +392,66 @@ def test_lock_timeout_inside_the_agent(
     busy = Mock(side_effect=SnapshotLockTimeoutError(SECRET))
     monkeypatch.setattr(LiveMicroVMAgent, "run", busy)
     is_failure(run_main(make(tmp_path)), PAID["snapshot_lock_timeout"])
+
+
+def make_two_slots(tmp_path: Path, llm: Callable[[int], Any], **kw: Any) -> FleetRunner:
+    config = fleet_config(tmp_path, None, llm_factory=llm, episodes=2, concurrency=2, **kw)
+    urls = ["http://10.0.0.1:1", "http://10.0.0.2:1"]
+    return FleetRunner(config, pool=NodePool(urls, client_factory=lambda u: RoomyWorker(u, u[7:])))
+
+
+@pytest.mark.parametrize("second", [OSError(SECRET), SnapshotLockTimeoutError("busy")])
+def test_later_failure_without_an_exception_counts(
+    tmp_path: Path, run_main: Main, monkeypatch: pytest.MonkeyPatch, second: Exception
+) -> None:
+    """One slot stops on a busy board, then the other reaches the error limit or is busy too."""
+    admitted = threading.Event()
+
+    def llm(_: int) -> Any:
+        admitted.set()
+        assert runner._stop.wait(10)
+        raise second
+
+    def board_open(own: Any, *_: Any) -> None:
+        if own.rollout_id.endswith("1"):
+            assert admitted.wait(10)
+            raise SnapshotLockTimeoutError("busy")
+
+    runner = make_two_slots(tmp_path, llm, max_consecutive_errors=1)
+    monkeypatch.setattr(runner, "_board_open", board_open)
+    seen = stops(runner)
+    code, summary, err = result = run_main(runner)
+    reason = "board unavailable: SnapshotLockTimeoutError"
+    assert summary["errors"] == 1 and not runner.summary.paid_work
+    if isinstance(second, SnapshotLockTimeoutError):
+        assert seen == [reason] and (code, summary["stop_reason"], err) == (0, reason, "")
+        assert summary["infra_error_reason"] == "snapshot_lock_timeout"
+    else:
+        assert seen == [reason, ERRORS]
+        is_failure(result, reason)
+        assert summary["infra_error_reason"] == "snapshot_lock_timeout_with_failure"
+
+
+@pytest.mark.parametrize("cleanup", ["clean", "busy", "hard"])
+def test_failed_lease_cleanup_after_a_busy_board_read(
+    tmp_path: Path, run_main: Main, monkeypatch: pytest.MonkeyPatch, cleanup: str
+) -> None:
+    busy = Mock(side_effect=SnapshotLockTimeoutError("busy"))
+    monkeypatch.setattr(FleetBoard, "read_notes", busy)
+    if cleanup != "clean":
+        revoke = busy if cleanup == "busy" else Mock(side_effect=OSError(SECRET))
+        monkeypatch.setattr(BoardStore, "revoke_slot", revoke)
+    code, summary, err = result = run_main(make(tmp_path, board=_board_config(tmp_path)))
+    reason = "board unavailable: SnapshotLockTimeoutError"
+    wire = parse_episode_infra_error(0, json.dumps(summary).encode())
+    if cleanup == "hard":
+        is_failure(result, reason)
+        assert wire == "snapshot_lock_timeout_with_failure"
+        assert not isinstance(wire, _Backpressure)
+        assert_pauses(json.dumps(summary) + "\n", err, code)
+    else:
+        assert (code, summary["stop_reason"], err) == (0, reason, "")
+        assert wire == "snapshot_lock_timeout" and isinstance(wire, _Backpressure)
 
 
 @pytest.mark.parametrize("dispatch_first", [False, True])
@@ -414,11 +477,7 @@ def test_the_decision_waits_for_the_other_slot(
             raise SnapshotLockTimeoutError("busy")
 
     monkeypatch.setattr(LiveMicroVMAgent, "run", run)
-    runner = make(tmp_path, llm, episodes=2, concurrency=2)
-    pool = NodePool(
-        ["http://10.0.0.1:1", "http://10.0.0.2:1"], client_factory=lambda u: RoomyWorker(u, u[7:15])
-    )
-    runner = FleetRunner(runner._config, pool=pool)
+    runner = make_two_slots(tmp_path, llm)
     monkeypatch.setattr(runner, "_board_open", board_open)
     result = run_main(runner)
     is_failure(result, "board unavailable: SnapshotLockTimeoutError")

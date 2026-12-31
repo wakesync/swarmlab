@@ -1646,8 +1646,8 @@ class FleetSummary:
     stop_reason: str = ""
     # Not printed. This process has dispatched an agent, whatever the run ID paid before.
     paid_work: bool = False
-    # Not printed. Everything that broke was a lock timeout.
-    retryable: bool = False
+    # Not printed. None: nothing broke. True: only lock timeouts. False: something else, for good.
+    retryable: bool | None = None
     # Not printed. The backpressure reason of the last finished episode, if it had one.
     last_timeout: str | None = None
     verdicts: dict[str, int] = field(default_factory=dict[str, int])
@@ -1678,10 +1678,8 @@ class FleetSummary:
 
     def note_cause(self, error: BaseException | None) -> None:
         """Record what broke. Any error other than a lock timeout wins, in any order."""
-        first = not (_is_failure(self.stop_reason) or self.slot_failures)
-        self.retryable = (
-            error is not None and _only_lock_timeout(error) and (first or self.retryable)
-        )
+        busy = error is not None and _only_lock_timeout(error)
+        self.retryable = busy and self.retryable is not False
 
     def exit_code(self, error: Exception | None = None) -> int:
         """The only terminal decision. Call it after the drain: a sibling may have paid late."""
@@ -1746,9 +1744,12 @@ class FleetSummary:
         ):
             out["infra_error"] = True
             reason = str(self.infrastructure_error)
-            # Never neutral backpressure for a supervisor: a restart would pay again.
-            paid = self.paid_work and reason in BACKPRESSURE_REASONS
-            out["infra_error_reason"] = f"{reason}_in_paid_run" if paid else reason
+            if reason in BACKPRESSURE_REASONS:  # Neutral only if a restart is free and may help.
+                if self.paid_work:
+                    reason += "_in_paid_run"
+                elif self.retryable is False:
+                    reason += "_with_failure"
+            out["infra_error_reason"] = reason
         if self.slot_failures:
             out["slot_failures"] = list(self.slot_failures)
         return out
@@ -1922,6 +1923,7 @@ class _Admission:
     witness: NodeState | None = None
     lane_place: int | None = None  # Set at the first lane wait, kept while salvaging.
     board_episode: BoardEpisode | None = None
+    board_failed: bool = False  # Opening the board failed and has stopped the run.
     queued: bool = False  # Counted in FleetRunner._pending.
     board_started: float = 0.0
     board_notes: str = ""
@@ -2384,7 +2386,7 @@ class FleetRunner:
                 self._cancel_replay.set()
             self._scout_done.notify_all()
             try:
-                if error is not None or (_is_failure(reason) and not self._summary.stop_reason):
+                if error is not None or _is_failure(reason):  # Also if an earlier reason stays.
                     self._summary.note_cause(error)
                 self._summary.stop_reason = lifecycle.reason_after(
                     self._summary.stop_reason, reason, *_STRONG_REASONS
@@ -3036,6 +3038,7 @@ class FleetRunner:
                 else f"{_BOARD_UNAVAILABLE}{type(exc).__name__}",
                 error=exc,
             )
+            own.board_failed = True
             if not isinstance(exc, Exception):
                 raise
             with self._lock:
@@ -4487,13 +4490,16 @@ class FleetRunner:
         if own.board_episode is None:
             return
         try:
-            if not own.accepted:
+            if not (own.accepted or own.board_failed):
                 # The number goes back, but its board lease ID was issued and is spent.
                 self.stop(f"{_BOARD_UNAVAILABLE}admission failed")
         finally:
             # Must not replace the error that ended the episode. An interrupt still does.
-            with contextlib.suppress(Exception):
+            try:
                 self._board_close(own, failed=True)
+            except Exception as exc:
+                with self._lock:
+                    self._summary.note_cause(exc)
 
     def _board_close(self, own: _Admission, *, failed: bool) -> None:
         board, episode = self._board, own.board_episode

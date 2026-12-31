@@ -1105,19 +1105,23 @@ def replay_fleet(out: str, err: str, code: int, threshold: int) -> tuple[int, Hi
         app.close()
 
 
-def assert_pauses(out: str, err: str, code: int) -> None:
+def assert_pauses(out: str, err: str, code: int) -> list[HillSpec]:
     """The hill of this fleet pauses at its stall limit 4, or at its error limit 2."""
+    hills: list[HillSpec] = []
     for threshold, launches in ((0, 4), (2, 2)):
         started, hill = replay_fleet(out, err, code, threshold)
         assert started == launches == hill.infra_error_count
         assert hill.pause_reason == ("infra_circuit_open" if threshold else "stall_limit")
         assert hill.recent_improvements == hill.backpressure_count == 0
+        hills.append(hill)
+    return hills
 
 
 def test_failing_fleet_is_not_restarted_forever() -> None:
     summary = fleet_runner.FleetSummary(stop_reason="too many consecutive errors", promoted=1)
     out = json.dumps(summary.to_dict()) + "\n"
-    assert_pauses(out, f"error: {summary.stop_reason}\n", 1)
+    for hill in assert_pauses(out, f"error: {summary.stop_reason}\n", 1):
+        assert hill.recent_stderr_tails[-1] == "error: too many consecutive errors"
 
 
 # ---------------------------------------------------------------------------

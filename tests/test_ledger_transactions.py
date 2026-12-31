@@ -735,7 +735,9 @@ def _run_main(
     make: Callable[[], fleet.FleetRunner],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-) -> tuple[int, dict[str, Any], str | None]:
+) -> tuple[int, dict[str, Any], str | None, str | None]:
+    """Exit code, summary, and what the portfolio reads with this code and with code 0."""
+
     def no_config(_args: Any) -> None:
         return None
 
@@ -747,7 +749,12 @@ def _run_main(
     capsys.readouterr()
     code = fleet.main(_signal_cli())
     raw = capsys.readouterr().out.encode()
-    return code, json.loads(raw), portfolio_cli.parse_episode_infra_error(0, raw)
+    summary = json.loads(raw)
+    for returncode in (0, code):
+        improved = portfolio_cli.parse_episode_improved(returncode, raw)
+        assert not improved or summary["promoted"]
+    seen, wire = (portfolio_cli.parse_episode_infra_error(c, raw) for c in (code, 0))
+    return code, summary, seen, wire
 
 
 def _hold_for(root: Path, seconds: float) -> threading.Thread:
@@ -790,11 +797,14 @@ def test_lock_timeout_is_backpressure_only_before_paid_work(
         runner = make()
         make = lambda: runner  # noqa: E731
         monkeypatch.setattr(live, "_replay_ledger", busy)
-    code, summary, reason = _run_main(make, monkeypatch, capsys)
-    paid = when != "startup"  # The agent had started, so a restart would pay again.
-    assert code == int(paid) and isinstance(reason, portfolio_cli._Backpressure) != paid
-    assert summary["infra_error_reason"].startswith("snapshot_lock_timeout")
-    if paid:
+    code, summary, seen, wire = _run_main(make, monkeypatch, capsys)
+    if when == "startup":
+        assert code == 0 and seen == wire == "snapshot_lock_timeout"
+        assert isinstance(seen, portfolio_cli._Backpressure)
+    else:  # The agent had started, so a restart would pay again.
+        assert (code, seen) == (1, "subprocess exited with rc=1")
+        assert wire == "snapshot_lock_timeout_in_paid_run"
+        assert not isinstance(wire, portfolio_cli._Backpressure)
         assert summary["stop_reason"] == "database lock timeout after paid work"
     assert len(LedgerStore(root).list_receipts()) == before
 
