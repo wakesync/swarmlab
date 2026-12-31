@@ -469,9 +469,9 @@ def test_board_failure_stops_before_its_number_is_claimable(
     at_stop: list[int] = []
     stop = runner.stop
 
-    def traced_stop(reason: str = "stopped", *, cancel_replays: bool = False) -> None:
+    def traced_stop(reason: str = "stopped", **kwargs: Any) -> None:
         at_stop.append(runner.summary.episodes_started)
-        stop(reason, cancel_replays=cancel_replays)
+        stop(reason, **kwargs)
 
     def board_open(*args: Any) -> Any:
         raise RuntimeError("board")

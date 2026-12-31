@@ -1067,6 +1067,49 @@ def test_router_probe_integration_and_nonzero_subprocess_circuit() -> None:
         router_srv.server_close()
 
 
+@pytest.mark.parametrize(("threshold", "launches"), [(0, 4), (2, 2)])
+def test_failing_fleet_is_not_restarted_forever(threshold: int, launches: int) -> None:
+    """The child ends like a fleet at its error limit: summary on stdout, one line, exit 1."""
+    summary = fleet_runner.FleetSummary(stop_reason="too many consecutive errors", promoted=1)
+    child = (
+        f"import sys; print({json.dumps(summary.to_dict())!r}); "
+        f"sys.stderr.write('error: {summary.stop_reason}\\n'); sys.exit(1)"
+    )
+    registry = WorkerRegistry()
+    manifest = PortfolioManifest(
+        hills=(
+            HillConfig("h", "p", stall_pause_threshold=4, infra_error_pause_threshold=threshold),
+        ),
+        workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
+    )
+    app_ref: list[PortfolioDaemonApp] = []
+    runner = SubprocessDispatchRunner(
+        {"h": manifest.hills[0]},
+        lambda h, imp, w, ep, did: app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        on_error=lambda h, w, e, d, t: app_ref[0]._on_subprocess_error(h, w, e, d, t),
+        command_template=(sys.executable, "-c", child),
+        epoch_resolver=registry.epoch,
+    )
+    app = PortfolioDaemonApp(
+        manifest, registry=registry, health_poller=_noop_poller(registry), dispatcher=runner
+    )
+    app_ref.append(app)
+    try:
+        started = 0
+        for _ in range(launches + 3):
+            started += len(app.run_tick().dispatched)
+            assert runner.wait_all(timeout_s=20.0)
+        hill = app.supervisor.get_hill("h")
+        assert started == launches == hill.infra_error_count
+        assert hill.pause_reason == ("infra_circuit_open" if threshold else "stall_limit")
+        assert hill.recent_improvements == 0
+        assert hill.recent_stderr_tails[-1] == "error: too many consecutive errors"
+        app.supervisor.resume_hill("h")
+        assert app.run_tick().dispatched and runner.wait_all(timeout_s=20.0)
+    finally:
+        app.close()
+
+
 # ---------------------------------------------------------------------------
 # 5. R2 hardening & contract regression tests
 # ---------------------------------------------------------------------------

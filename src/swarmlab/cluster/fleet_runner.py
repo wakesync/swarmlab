@@ -287,6 +287,24 @@ _JAIL_ERROR = (
     "on /v1/health; start the Witness with --jailed-verify and check --witness-host"
 )
 _STRONG_REASONS = (_JAIL_ERROR, "cluster budget overrun", RUNNER_REPLACED)  # Strongest first.
+_BOARD_UNAVAILABLE = "board unavailable: "  # Followed by an exception class or a fixed text.
+# Any other stop reason is an ordinary end for the CLI, or is listed in main().
+_FAILURE_REASONS = frozenset(
+    {
+        "too many consecutive errors",
+        "too many consecutive source check timeouts",
+        "board integrity failure",
+        "board finalization failed",
+        "witness finalization failed",
+        "scout worker failed",
+        "agent submission failed",
+        "witness reservation failed",
+        "witness release failed",
+        "worker release failed",
+        "gateway release failed",
+        "replay permit failed",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1600,6 +1618,8 @@ class FleetSummary:
     deferred: int = 0
     cost_usd: float = 0.0
     stop_reason: str = ""
+    # A lock timeout caused stop_reason itself. Not printed; older timeouts do not count.
+    retryable_stop: bool = False
     verdicts: dict[str, int] = field(default_factory=dict[str, int])
     legs: list[LegRecord] = field(default_factory=list[LegRecord])
     leg_niches: list[dict[str, object] | None] = field(
@@ -1625,6 +1645,13 @@ class FleetSummary:
     stale_port_succeeded: int = 0
 
     stale_skipped_dominated: int = 0
+
+    @property
+    def failed(self) -> bool:
+        """The run stopped because something broke, and not only on a busy database."""
+        reason = self.stop_reason
+        listed = reason in _FAILURE_REASONS or reason.startswith(_BOARD_UNAVAILABLE)
+        return listed and not self.retryable_stop
 
     def note_infrastructure(self, reason: str) -> None:
         """Keep the first reason, but let a real failure replace backpressure."""
@@ -2275,7 +2302,7 @@ class FleetRunner:
             yield
         except BaseException as exc:
             if not isinstance(exc, clean):
-                self.stop(reason)
+                self.stop(reason, error=exc)
             raise
 
     def _is_replaced(self, *, known: bool = False, log: bool = True) -> bool:
@@ -2291,7 +2318,14 @@ class FleetRunner:
                 logging.getLogger(__name__).warning("Budget stop check skipped: %s", exc)
         return self._replaced
 
-    def stop(self, reason: str = "stopped", *, cancel_replays: bool = False) -> None:
+    def stop(
+        self,
+        reason: str = "stopped",
+        *,
+        cancel_replays: bool = False,
+        error: BaseException | None = None,
+    ) -> None:
+        """End the run. ``error`` is what caused ``reason``, if an exception did."""
         if not cancel_replays:  # Before the stop is visible, so every notice has one effect.
             self._is_replaced(known=reason == RUNNER_REPLACED, log=False)
         with self._lock:
@@ -2306,6 +2340,8 @@ class FleetRunner:
                 self._cancel_replay.set()
             self._scout_done.notify_all()
             try:
+                if error is not None and not self._summary.stop_reason:
+                    self._summary.retryable_stop = lock_timeout(error) is not None
                 self._summary.stop_reason = lifecycle.reason_after(
                     self._summary.stop_reason, reason, *_STRONG_REASONS
                 )
@@ -2949,7 +2985,8 @@ class FleetRunner:
                 if isinstance(exc, BoardIntegrityError)
                 else RUNNER_REPLACED
                 if isinstance(exc, RunnerReplacedError)
-                else f"board unavailable: {type(exc).__name__}"
+                else f"{_BOARD_UNAVAILABLE}{type(exc).__name__}",
+                error=exc,
             )
             if not isinstance(exc, Exception):
                 raise
@@ -3649,7 +3686,7 @@ class FleetRunner:
                 except BaseException as exc:
                     with self._lock:
                         self._replay_error = self._replay_error or exc
-                    self.stop("witness finalization failed")
+                    self.stop("witness finalization failed", error=exc)
                 finally:
                     with self._lock:
                         self._settle_pending(own)
@@ -3718,7 +3755,7 @@ class FleetRunner:
     def _finish(
         self, problem: ProblemSpec, own: _Admission, outcome: LiveRunOutcome, failed: bool
     ) -> LiveRunOutcome:
-        board_failed = False
+        board_error: Exception | None = None
         if own.cut:
             outcome.error = (
                 "begun verification cut off after a runner replacement: --witness-drain-s "
@@ -3727,8 +3764,8 @@ class FleetRunner:
         try:
             if own.board_episode is not None:
                 self._board_after(own, problem.problem_id, outcome, failed=failed)
-        except Exception:
-            board_failed = True
+        except Exception as exc:
+            board_error = exc
             raise
         finally:
             # Preserve the outcome and budget stop reason before the board
@@ -3739,8 +3776,8 @@ class FleetRunner:
                 with contextlib.suppress(Exception):
                     logging.getLogger(__name__).error("%s: %s", own.rollout_id, outcome.error)
             self._budget_stop_check(outcome)
-            if board_failed:
-                self.stop("board finalization failed")
+            if board_error is not None:
+                self.stop("board finalization failed", error=board_error)
         self._complete_scout()
         self.write_status()
         return outcome
@@ -4209,7 +4246,7 @@ class FleetRunner:
                     except BaseException as exc:
                         try:
                             if self._scouting:
-                                self.stop("scout worker failed")
+                                self.stop("scout worker failed", error=exc)
                         finally:
                             self._slot_failed(index, exc)
                         raise
@@ -4397,7 +4434,7 @@ class FleetRunner:
         try:
             if not own.accepted:
                 # The number goes back, but its board lease ID was issued and is spent.
-                self.stop("board unavailable: admission failed")
+                self.stop(f"{_BOARD_UNAVAILABLE}admission failed")
         finally:
             # Must not replace the error that ended the episode. An interrupt still does.
             with contextlib.suppress(Exception):
@@ -6116,12 +6153,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except Exception as exc:
         reason = lock_timeout(exc)
-        if reason is None:
-            raise
-        sys.stderr.write(f"error: {exc}; retry later\n")
         summary = runner.summary
-        summary.note_infrastructure(reason)
-        summary.stop_reason = summary.stop_reason or reason
+        if not summary.failed:
+            if reason is None:
+                raise
+            sys.stderr.write(f"error: {exc}; retry later\n")
+        if reason is not None:
+            summary.note_infrastructure(reason)
+            summary.stop_reason = summary.stop_reason or reason
     finally:
         if server is not None:
             server.stop()
@@ -6129,14 +6168,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if code:
         sys.stderr.write(f"error: {_JAIL_ERROR}\n")
         return code
-    sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
     # Drain normally and keep the summary, but do not report a provider
-    # ceiling violation as a successful completion to the caller.
-    return (
-        1
-        if summary.stop_reason in (*_STRONG_REASONS, _FINAL_BUDGET_TIMEOUT, _FINAL_BUDGET_INVALID)
-        else 0
+    # ceiling violation or a broken run as a successful completion to the caller.
+    failed = summary.failed or summary.stop_reason in (
+        *_STRONG_REASONS,
+        _FINAL_BUDGET_TIMEOUT,
+        _FINAL_BUDGET_INVALID,
     )
+    sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
+    if failed:
+        sys.stderr.write(f"error: {summary.stop_reason}\n")
+    return int(failed)
 
 
 if __name__ == "__main__":
