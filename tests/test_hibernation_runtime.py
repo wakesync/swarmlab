@@ -34,7 +34,7 @@ from swarmlab.sandbox.checkpoint import (
 from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
 from swarmlab.sandbox.hibernation_adapter import FirecrackerHibernationAdapter, Manifest
 from test_s5_engine import image
-from test_s5_runtime_wiring import CONFIG, GOOD, TOKEN, Rig
+from test_s5_runtime_wiring import CONFIG, GOOD, TOKEN, FakeVM, Rig
 
 
 @pytest.fixture
@@ -982,6 +982,110 @@ def test_thawed_residents_stay_charged_until_teardown(
     finally:
         d.close()
     assert not d.sessions and not d._reserved_mem_mib and not d.reserved_disk_bytes()
+
+
+@pytest.fixture
+def mixed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
+    """Two slots, and thawed jails that keep the size of the guest they replace."""
+    monkeypatch.setattr(wd, "_statvfs_mib", Mock(return_value=(100_000, 100_000)))
+    monkeypatch.setattr(wd, "_is_memory_backed_fs", Mock(return_value=False))
+    monkeypatch.setattr(wd, "_read_meminfo_mib", Mock(return_value=(100_000, 100_000)))
+    monkeypatch.setattr(wd, "_read_cgroup_mem_mib", Mock(return_value=(None, None)))
+    # Wanting both slots free lets a lone idle session hibernate.
+    dwell = core.DwellPolicyConfig(plentiful_free_active_tokens=2)
+    config = replace(CONFIG, max_logical_sessions=4, wake_headroom_slots=0, dwell=dwell)
+    worker = Rig(tmp_path, monkeypatch, slots=2, config=config)
+    new_jail = worker.adapter.new_jail
+
+    def sized_jail(template: FakeVM) -> FakeVM:
+        return replace(new_jail(template), mem_mib=template.mem_mib)
+
+    monkeypatch.setattr(worker.adapter, "new_jail", sized_jail)
+    try:
+        yield worker
+    finally:
+        worker.close()
+
+
+def sized(rig: Rig, mem_mib: int, *, sleep: bool = True) -> str:
+    sid = rig.create(mem_mib=mem_mib)
+    rig.vms[-1].mem_mib = mem_mib
+    assert rig.exec(sid, "before").status == 200
+    if sleep:
+        rig.hibernate(sid)
+    return sid
+
+
+@pytest.mark.parametrize("cooldown", [0.05, 60.0])
+def test_refused_large_wake_does_not_block_a_smaller_one(
+    mixed: Rig, monkeypatch: pytest.MonkeyPatch, cooldown: float
+) -> None:
+    monkeypatch.setattr(hib, "_THAW_RETRY_S", cooldown)
+    rig, d = mixed, mixed.daemon
+    large, small, last = sized(rig, 512), sized(rig, 128), sized(rig, 128)
+    resident = sized(rig, 512, sleep=False)
+    # Set after the captures, which need more. 512 MiB fits beside 128, not beside 512.
+    d.max_mem_budget_mib = 700
+    attempts: list[str] = []
+    admitted: list[str] = []
+    reserve = d.reserve_thaw
+
+    def record(sid: str, template: Any) -> None:
+        attempts.append(sid)
+        reserve(sid, template)
+        admitted.append(sid)
+
+    monkeypatch.setattr(d, "reserve_thaw", record)
+    # Both wakes outlive their requests while a verify holds the only free slot.
+    held = rig.hold_verify()
+    assert [rig.exec(sid, "early").status for sid in (large, small)] == [429, 429]
+    assert not attempts
+    rig.verify_gate.set()
+    held.join(10)
+    # One pass is enough: the refusal itself hands the slot to the younger wake.
+    rig.sweep()
+    assert attempts[:2] == [large, small] and admitted == [small]
+    assert set(d.sessions) == {resident, small}
+    assert rig.state(large) == core.HibernationState.HIBERNATED_RAM
+    assert rig.exec(small, "after").body["stdout"] == "before,after"
+
+    # Both slots are taken, so nothing is tried, even with a third wake waiting.
+    tried = len(attempts)
+    assert rig.exec(last, "early").status == 429
+    assert len(attempts) == tried
+
+    # The oldest wake goes first once a resident leaves, however long its cooldown was.
+    assert rig.call("DELETE", f"/v1/sessions/{resident}").status == 200
+    assert rig.ctl.wait_idle()
+    assert attempts[tried:] == [large] and admitted == [small, large]
+    assert set(d.sessions) == {small, large}
+    assert rig.exec(large, "after").body["stdout"] == "before,after"
+    assert rig.state(last) == core.HibernationState.HIBERNATED_RAM
+    rig.check()
+
+
+def test_release_during_a_refusal_skips_the_cooldown(
+    mixed: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hib, "_THAW_RETRY_S", 60.0)
+    rig, d = mixed, mixed.daemon
+    large = sized(rig, 512)
+    resident = sized(rig, 512, sleep=False)
+    d.max_mem_budget_mib = 700
+    attempts: list[str] = []
+    reserve = d.reserve_thaw
+
+    def race(sid: str, template: Any) -> None:
+        attempts.append(sid)
+        try:
+            reserve(sid, template)
+        except wd.HibernationRejected:
+            rig.ctl.delete(resident)
+            raise
+
+    monkeypatch.setattr(d, "reserve_thaw", race)
+    assert rig.exec(large, "after").body["stdout"] == "before,after"
+    assert attempts == [large, large] and set(d.sessions) == {large}
 
 
 def test_stale_reason(rig: Rig) -> None:

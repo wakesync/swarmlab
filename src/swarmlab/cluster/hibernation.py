@@ -449,6 +449,8 @@ class HibernationController[V]:
             )
         )
         self._kick = threading.Event()
+        # Counts resident releases, so a refusal that raced one is not made to cool down.
+        self._releases = 0
         self._thread: threading.Thread | None = None
         self._executor = ThreadPoolExecutor(config.io_workers, thread_name_prefix="hibernation-io")
 
@@ -888,6 +890,7 @@ class HibernationController[V]:
             self.host.release(s.sid)
             # Room opened up, so wakes the host refused may try again at once.
             with self._lock:
+                self._releases += 1
                 for other in self._sessions.values():
                     other.thaw_retry_at = 0.0
                 self._changed.notify_all()
@@ -1078,9 +1081,11 @@ class HibernationController[V]:
         with self._lock:
             queued = self._queued_wakes(self._now())
             free = self._free_slots()
-            # A cooling wake keeps its place, so a younger one cannot starve it.
+            # A wake the host refused holds no slot while it cools, so younger ones may pass.
+            # It keeps its sequence, so it goes first again once the cooldown ends. A wake whose
+            # job is still reserving is not cooling and keeps counting against ``free``.
             now = time.monotonic()
-            ready = [s for s in queued[:free] if now >= s.thaw_retry_at]
+            ready = [s for s in queued if now >= s.thaw_retry_at][:free]
             for s in ready:
                 self._submit(s, self._thaw)
             if len(queued) > len(ready):
@@ -1291,9 +1296,11 @@ class HibernationController[V]:
             )
 
     def _thaw(self, s: _Session[V]) -> bool:
+        """Try one queued wake. True also after a deferral, so the next wake gets the slot."""
         engine, handle, template = self.engine, s.handle, s.template
         with self._lock:
             started = self._now()
+            releases = self._releases
             if (
                 engine is None
                 or handle is None
@@ -1310,8 +1317,8 @@ class HibernationController[V]:
         except Exception as exc:
             if not isinstance(exc, HibernationRejected):
                 logger.warning("thaw reservation failed: %s", type(exc).__name__)
-            self._defer_thaw(s)
-            return False
+            self._defer_thaw(s, releases)
+            return True
         s.host = "reserved"
         with self._lock:
             if not s.deleting:
@@ -1328,8 +1335,8 @@ class HibernationController[V]:
             thawing = self._rec(s).state == HibernationState.THAWING
         if not thawing:
             self._drop_host(s)
-            self._defer_thaw(s)
-            return False
+            self._defer_thaw(s, releases)
+            return True
 
         restored: RestoredCheckpoint | None = None
         resumed = False
@@ -1381,10 +1388,11 @@ class HibernationController[V]:
             self._state = record_rtt_sample(self._state, s.capture_ms + max(0, now - started))
         return True
 
-    def _defer_thaw(self, s: _Session[V]) -> None:
-        """Pace the next try. Finishing this job wakes ``begin_op``, which would retry at once."""
+    def _defer_thaw(self, s: _Session[V], releases: int) -> None:
+        """Pace the next try, unless a resident left since this one read ``releases``."""
         with self._lock:
-            s.thaw_retry_at = time.monotonic() + _THAW_RETRY_S
+            if self._releases == releases:
+                s.thaw_retry_at = time.monotonic() + _THAW_RETRY_S
 
     def _fail_thaw(
         self,
