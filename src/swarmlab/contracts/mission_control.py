@@ -928,7 +928,7 @@ class PublicLeakError(ValueError):
 # Pattern definitions assembled via concatenation where needed so static public-hygiene
 # checks never mistake regex literals for live secrets or local paths.
 _IPV4_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:(?<![0-9.])|(?<=\.\.\.))(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])"
+    r"(?<![0-9])(?<![0-9]\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])"
 )
 _IPV6_BRACKET_RE: Final[re.Pattern[str]] = re.compile(
     r"\[([0-9A-Fa-f:.]{2,64}(?:%[A-Za-z0-9._-]{1,32})?)\]"
@@ -943,7 +943,7 @@ _PRIVATE_HOST_RE: Final[re.Pattern[str]] = re.compile(
     r"|\bnyx[-_]node\b"
     r"|\bagent[-_]node(?:-\d+)?\b"
     r"|(?<![a-z0-9-])[a-z0-9-]{1,63}\.ts\.net\b"
-    r"|(?:(?<![0-9.])|(?<=\.\.\.))10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9]|\.[0-9])"
+    r"|(?<![0-9])(?<![0-9]\.)10\.77\.\d{1,3}(?:\.\d{1,3})?(?![0-9]|\.[0-9])"
 )
 _LOCAL_PATH_ROOTS: Final[str] = r"(?:home|Users|root|srv/persist|opt|etc|var)/[A-Za-z0-9._-]+"
 _HOME_PATH_RE: Final[re.Pattern[str]] = re.compile(

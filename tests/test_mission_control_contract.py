@@ -634,11 +634,16 @@ def _canary_catalog() -> list[tuple[str, str, str]]:
         ("ipv4_suffix_ms", "ipv4_address", "136." + "243.47.243ms"),
         ("ipv4_suffix_abc", "ipv4_address", "136." + "243.47.243abc"),
         ("ipv4_sslip", "ipv4_address", "136." + "243.47.243.sslip.io"),
+        ("ipv4_sslip_sub", "ipv4_address", "app.136." + "243.47.243.sslip.io"),
+        ("ipv4_dot_prefix", "ipv4_address", "ip.136." + "243.47.243"),
+        ("ipv4_double_dot", "ipv4_address", "..136." + "243.47.243"),
+        ("ipv4_hetzner_rdns", "ipv4_address", "static.243." + "47.243.136.clients.your-server.de"),
         ("ipv4_ellipsis", "ipv4_address", "...136." + "243.47.243"),
         ("private_period", "private_hostname", "at 10." + "77.0.42."),
         ("private_suffix_ms", "private_hostname", "10." + "77.0.42ms"),
         ("private_suffix_abc", "private_hostname", "10." + "77.0.42abc"),
         ("private_sslip", "private_hostname", "10." + "77.0.42.sslip.io"),
+        ("private_sslip_sub", "private_hostname", "app.10." + "77.0.42.sslip.io"),
         ("private_ellipsis", "private_hostname", "...10." + "77.0.42"),
         ("prefix_period", "private_hostname", "at 10." + "77.0."),
         ("ipv6_period", "ipv6_address", "2a01:4f8:c2c:1d5a" + "::1."),
@@ -954,6 +959,7 @@ def test_aggregate_curve_limit_and_scanner_capacity() -> None:
     assert len(findings) == 1 and findings[0].rule == "max_nodes_exceeded"
 
 
+# 2.0s gives ~7x headroom over ~0.28s local runs on shared CI while catching O(N^2) (>30s).
 def test_large_valid_mission_scan_time() -> None:
     raw = _sample_mission().model_dump(mode="json")
     stage = {"kind": "patch", "title": "-eyJ" * 512}
