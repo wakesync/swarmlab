@@ -204,6 +204,7 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
+        f"PASS counterexample {HIBERNATION} inv_bounded_tokens_and_debt step=buggyLogicalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_unique_runnable_owner step=buggyDualOwnerStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyStaleThawStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyReadmitAbaStep seed=35 exit=1",

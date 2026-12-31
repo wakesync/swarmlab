@@ -334,6 +334,11 @@ class PressurePolicyConfig:
     io_recover_duration_ms: int = 30_000
     hard_freeze_mem_avail_pct: float = 10.0
     min_ramdisk_free_pct: float = 10.0
+    # Projected mount use: measured bytes plus pending capture reservations. Captures may
+    # reach the first mark, admissions stop at the second, everything freezes at the third.
+    ramdisk_sleep_max_used_pct: float = 70.0
+    ramdisk_admission_stop_used_pct: float = 72.0
+    ramdisk_hard_freeze_used_pct: float = 75.0
     max_psi_age_ms: int = 10_000
     max_recovery_sample_gap_ms: int = 5_000
     max_write_bw_mibs: float = 256.0
@@ -373,6 +378,12 @@ def _validate_pressure_config(cfg: PressurePolicyConfig) -> None:
         and _is_pos_int(cfg.io_recover_duration_ms)
         and _is_valid_pct(cfg.hard_freeze_mem_avail_pct)
         and _is_valid_pct(cfg.min_ramdisk_free_pct)
+        and _is_valid_pct(cfg.ramdisk_sleep_max_used_pct)
+        and _is_valid_pct(cfg.ramdisk_admission_stop_used_pct)
+        and _is_valid_pct(cfg.ramdisk_hard_freeze_used_pct)
+        and cfg.ramdisk_sleep_max_used_pct
+        <= cfg.ramdisk_admission_stop_used_pct
+        <= cfg.ramdisk_hard_freeze_used_pct
         and _is_pos_int(cfg.max_psi_age_ms)
         and _is_pos_int(cfg.max_recovery_sample_gap_ms)
         and _is_pos_finite(cfg.max_write_bw_mibs)
@@ -402,6 +413,8 @@ class HostPressureSample:
     admission_backlog: int = 0
     stale_or_missing_psi: bool = False
     measured_io_bw_mibs: float | None = None
+    # None when the worker has no checkpoint mount. May exceed 100 with reservations.
+    ramdisk_projected_used_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -422,6 +435,7 @@ class PressureControllerState:
     measured_io_bw_known: bool = False
     last_sample_ms: int | None = None
     last_ramdisk_free_pct: float = 0.0
+    last_ramdisk_projected_used_pct: float | None = None
     last_queued_wakes: int = 0
     last_admission_backlog: int = 0
     active_writers: int = 0
@@ -444,6 +458,8 @@ class PressureDecision:
     admission_pressure: bool
     effective_write_rate_mibs: float
     reasons: tuple[str, ...]
+    # Every reason behind an effective hard freeze, including ones derived from ``now_ms``.
+    hard_freeze_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -459,8 +475,10 @@ class DiskWriterLeaseResult:
 def _sample_metrics_valid(sample: HostPressureSample) -> bool:
     bw = sample.measured_io_bw_mibs
     bw_valid = bw is None or _is_nonneg_finite(bw)
+    projected = sample.ramdisk_projected_used_pct
     return (
-        _is_valid_pct(sample.mem_available_pct)
+        (projected is None or _is_nonneg_finite(projected))
+        and _is_valid_pct(sample.mem_available_pct)
         and _is_valid_pct(sample.mem_psi_some_avg10)
         and _is_valid_pct(sample.io_psi_some_avg10)
         and _is_valid_pct(sample.io_psi_full_avg10)
@@ -625,6 +643,9 @@ def update_pressure(
         hard_reasons.append("oom_event")
     if mem_avail < config.hard_freeze_mem_avail_pct:
         hard_reasons.append("mem_below_10pct")
+    projected_used = sample.ramdisk_projected_used_pct if metrics_valid else None
+    if projected_used is not None and projected_used >= config.ramdisk_hard_freeze_used_pct:
+        hard_reasons.append("ramdisk_hard_freeze_watermark")
     hard_freeze_active = bool(hard_reasons)
 
     # Write-rate token bucket: min(256 MiB/s, 20% measured spare BW), 1s burst.
@@ -669,6 +690,7 @@ def update_pressure(
         measured_io_bw_known=bw_known,
         last_sample_ms=sample.timestamp_ms,
         last_ramdisk_free_pct=ramdisk_free,
+        last_ramdisk_projected_used_pct=projected_used,
         last_queued_wakes=sample.queued_wakes if metrics_valid else state.last_queued_wakes,
         last_admission_backlog=(
             sample.admission_backlog if metrics_valid else state.last_admission_backlog
@@ -725,6 +747,17 @@ def pressure_decision(
         and state.last_ramdisk_free_pct < config.min_ramdisk_free_pct
     ):
         reasons.append("ramdisk_space_low")
+    projected_used = state.last_ramdisk_projected_used_pct
+    above_sleep_mark = (
+        projected_used is not None and projected_used >= config.ramdisk_sleep_max_used_pct
+    )
+    above_admission_mark = (
+        projected_used is not None and projected_used >= config.ramdisk_admission_stop_used_pct
+    )
+    if above_sleep_mark:
+        reasons.append("ramdisk_sleep_watermark")
+    if above_admission_mark:
+        reasons.append("ramdisk_admission_watermark")
     if admission_pressure:
         reasons.append("admission_or_wake_backlog")
 
@@ -748,11 +781,12 @@ def pressure_decision(
     allow_ram_tmpfs = (
         not effective_hard_freeze
         and not state.mem_pressure_active
+        and not above_sleep_mark
         and state.last_ramdisk_free_pct >= config.min_ramdisk_free_pct
     )
     return PressureDecision(
         mode=mode,
-        allow_new_admissions=not effective_hard_freeze,
+        allow_new_admissions=not effective_hard_freeze and not above_admission_mark,
         allow_expansion=not effective_hard_freeze,
         allow_disk_capture=allow_disk,
         allow_ram_tmpfs=allow_ram_tmpfs,
@@ -768,6 +802,7 @@ def pressure_decision(
         admission_pressure=admission_pressure,
         effective_write_rate_mibs=0.0 if effective_hard_freeze else state.write_rate_limit_mibs,
         reasons=tuple(reasons),
+        hard_freeze_reasons=tuple(dict.fromkeys((*state.hard_freeze_reasons, *extra_hard_reasons))),
     )
 
 
@@ -1020,6 +1055,7 @@ class AttemptRecord:
 class ControllerState:
     active_capacity: int = 1
     sleep_capacity: int = 2
+    logical_capacity: int | None = None
     active_tokens_free: int = 1
     sleep_tokens_free: int = 2
     unsafe_active_debt: int = 0
@@ -1075,20 +1111,44 @@ class ReclaimPlan:
     candidate_attempt_ids: tuple[str, ...]
 
 
+def effective_logical_capacity(state: ControllerState) -> int:
+    """Return the hard logical session cap (defaults to active + sleep when omitted)."""
+    if state.logical_capacity is None:
+        return state.active_capacity + state.sleep_capacity
+    return state.logical_capacity
+
+
+def logical_session_count(state: ControllerState) -> int:
+    """Count non-terminal attempts plus quarantined attempts holding unsafe debt."""
+    return sum(
+        1 for r in state.attempt_records() if r.state not in TERMINAL_STATES or r.unsafe_debt
+    )
+
+
 def make_controller(
     *,
     active_capacity: int = 1,
     sleep_capacity: int = 2,
+    logical_capacity: int | None = None,
     dwell_config: DwellPolicyConfig = DwellPolicyConfig(),
     pressure_config: PressurePolicyConfig = PressurePolicyConfig(),
 ) -> ControllerState:
     if not _is_pos_int(active_capacity) or not _is_nonneg_int(sleep_capacity):
         raise ValueError("invalid capacity bounds")
+    resolved_logical = (
+        active_capacity + sleep_capacity if logical_capacity is None else logical_capacity
+    )
+    if (
+        not _is_pos_int(resolved_logical)
+        or not active_capacity <= resolved_logical <= active_capacity + sleep_capacity
+    ):
+        raise ValueError("invalid logical capacity bounds")
     _validate_dwell_config(dwell_config)
     _validate_pressure_config(pressure_config)
     return ControllerState(
         active_capacity=active_capacity,
         sleep_capacity=sleep_capacity,
+        logical_capacity=resolved_logical,
         active_tokens_free=active_capacity,
         sleep_tokens_free=sleep_capacity,
         dwell_config=dwell_config,
@@ -1243,6 +1303,12 @@ def _reject(state: ControllerState, reason: str) -> TransitionResult:
     return TransitionResult(state=state, accepted=False, reason=reason, events=())
 
 
+def _shed_reason(decision: PressureDecision) -> str:
+    if decision.mode == PressureMode.HARD_FREEZE:
+        return "hard_freeze_shed_admission"
+    return "ramdisk_watermark_shed_admission"
+
+
 def _double_grace(current_ms: int, cfg: DwellPolicyConfig) -> int:
     return min(cfg.max_grace_ms, max(cfg.initial_hinted_grace_ms, current_ms * 2))
 
@@ -1330,12 +1396,14 @@ def admit_attempt(
         return _reject(state, "invalid_attempt_parameters")
     if state.get_attempt(attempt_id) is not None:
         return _reject(state, "duplicate_attempt_id")
+    if logical_session_count(state) >= effective_logical_capacity(state):
+        return _reject(state, "logical_capacity_exceeded")
     # Hard freeze sheds new interactive admissions before compromising witness or wakes.
     p_decision = pressure_decision(
         state.pressure, now_ms=now_ms, config=state.pressure_config, max_psi_age_ms=max_psi_age_ms
     )
     if not p_decision.allow_new_admissions and not capabilities.is_witness:
-        return _reject(state, "hard_freeze_shed_admission")
+        return _reject(state, _shed_reason(p_decision))
 
     rec = AttemptRecord(
         attempt_id=attempt_id,
@@ -1403,7 +1471,7 @@ def stage_warm_ready(
         state.pressure, now_ms=now_ms, config=state.pressure_config, max_psi_age_ms=max_psi_age_ms
     )
     if not p_decision.allow_new_admissions and not rec.capabilities.is_witness:
-        return _reject(state, "hard_freeze_shed_admission")
+        return _reject(state, _shed_reason(p_decision))
     if not state.base_exists:
         return _reject(state, "missing_base_dependency")
     if state.active_tokens_free < 1:
@@ -3907,10 +3975,19 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
                 f"{r.restored_mem_epoch} != {r.latest_generation}"
             )
 
-    # 3. Bounded active/sleep token counts, unsafe resource debt, and disk writer leases
+    # 3. Bounded active/sleep/logical counts, unsafe resource debt, and disk writer leases
     active_held = sum(1 for r in recs if r.active_token_held)
     sleep_held = sum(r.sleep_tokens_held for r in recs)
     debt_count = sum(1 for r in recs if r.unsafe_debt)
+    logical_cap = effective_logical_capacity(state)
+    logical_held = logical_session_count(state)
+    if (
+        not _is_pos_int(logical_cap)
+        or not state.active_capacity <= logical_cap <= state.active_capacity + state.sleep_capacity
+    ):
+        violations.append("inv_bounded_tokens_and_debt: logical_capacity out of bounds")
+    if logical_held > logical_cap:
+        violations.append("inv_bounded_tokens_and_debt: logical sessions exceed logical_capacity")
     if not (0 <= state.active_tokens_free <= state.active_capacity):
         violations.append("inv_bounded_tokens_and_debt: active_tokens_free out of bounds")
     if not (0 <= state.sleep_tokens_free <= state.sleep_capacity):

@@ -184,6 +184,8 @@ class SnapshotStore:
                 raise IntegrityError("unverified L2")
             self.roots[Tier.L2] = zram / "cold"
         self.entries: dict[str, Entry] = {}
+        # Bumped under the ledger lock by every save. Readable without it to detect changes.
+        self.revision = 0
         self.ledger = root / "ledger"
         self.tmp = root / "ledger.new"
         if initialize:
@@ -195,12 +197,13 @@ class SnapshotStore:
             self.save()
 
     @contextmanager
-    def transaction(self) -> Generator[None]:
+    def transaction(self, *, wait: bool = True) -> Generator[None]:
+        """Hold the exclusive ledger lock. ``wait=False`` raises BlockingIOError if it is held."""
         try:
             secure_dir(self.root)
             fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
                 for path in self.roots.values():
                     secure_dir(path)
                 raw = read(self.ledger, bounds.MAX_JSON_BYTES + 32)
@@ -251,6 +254,8 @@ class SnapshotStore:
         if len(payload) > bounds.MAX_JSON_BYTES or len(self.entries) > bounds.MAX_ENTRIES:
             raise IntegrityError("ledger limit")
         write(self.tmp, hmac.digest(self.key, payload, "sha256") + payload)
+        # Before the rename, so no reader can pair a new ledger with an old revision.
+        self.revision += 1
         os.replace(self.tmp, self.ledger)
         sync(self.root)
 
