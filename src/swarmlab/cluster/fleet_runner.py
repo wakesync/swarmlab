@@ -4274,10 +4274,17 @@ class FleetRunner:
                                 self._apply_final_budget("cluster budget overrun")
                     with self._lock:
                         final = self._summary.to_dict()
-                    self._emit(
-                        "run.lifecycle",
-                        {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
-                    )
+                    finish: dict[str, object] = {
+                        "phase": "finished",
+                        "fleet_phase": "fleet_finished",
+                        "summary": final,
+                    }
+                    # A takeover during finalization can be hidden by an overrun or jail failure.
+                    if self._telemetry is not None and self._is_replaced(
+                        known=final["stop_reason"] == RUNNER_REPLACED, log=False
+                    ):
+                        finish["replaced"] = True
+                    self._emit("run.lifecycle", finish)
                     if config.status_path is None or self._terminal_budget is not None:
                         self.write_status()
                 except BaseException as cleanup_error:
