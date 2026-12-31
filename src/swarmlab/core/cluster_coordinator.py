@@ -249,6 +249,11 @@ def owns(owner: str | None, run: str) -> bool:
     return owner is None or owner == run
 
 
+def current_runner(stored: int | None, held: int | None) -> bool:
+    """Only the exact epoch writes. A run without an epoch has no managed runner."""
+    return stored == held
+
+
 def reclaimable(held: Lease, wanted: Lease, now: float) -> bool:
     """A scoped owner may expire its own rows and exclusive rows, never a scoped peer's."""
     return (
@@ -479,6 +484,14 @@ class Action:
     id: int = 0
     key: str = ""
     n: int = 0
+    held: int = 1
+
+    def scoped_write(self) -> bool:
+        return (
+            self.who in RUNS
+            and self.key != "exclusive"
+            and self.op not in ("restart", "reopen", "takeover", "mismatch")
+        )
 
 
 @dataclass(frozen=True)
@@ -496,6 +509,7 @@ class World:
     """Reducer state plus history variables that the invariants compare against."""
 
     state: State = State(0)
+    runners: tuple[int, int] = (1, 1)
     epochs: tuple[int, int] = (0, 0)
     reopened: tuple[int, int] = (0, 0)
     charged: tuple[int, int] = (0, 0)
@@ -557,6 +571,12 @@ class Lifecycle:
         return World()
 
     def actions(self, state: World) -> Iterable[Action]:
+        for action in self._actions(state):
+            yield action
+            if action.scoped_write() and state.runners[RUNS.index(action.who)] == 2:
+                yield replace(action, held=2)
+
+    def _actions(self, state: World) -> Iterable[Action]:
         s, top = state.state, self.bounds
         if s.now < top.now:
             yield Action("tick")
@@ -568,6 +588,8 @@ class Lifecycle:
             if len(s.leases) < top.leases:
                 yield Action("acquire", run, key="scoped")
                 yield Action("acquire", run, key="exclusive")
+            if state.runners[i] == 1:
+                yield Action("takeover", run)
             if state.reopened[i] < top.restarts:
                 yield Action("reopen", run)
             if state.epochs[i] < top.restarts:
@@ -592,6 +614,15 @@ class Lifecycle:
         seen = replace(state, last=action, outcome=OK, before=len(state.authors))
         if action.op == "tick":
             return replace(seen, state=replace(s, now=s.now + 1))
+        if action.op == "takeover":
+            # A fresh pair opens together. A normal restart/reopen joins the current epoch.
+            restarted = self.step(state, Action("restart", action.who))
+            opened = self.step(restarted, Action("reopen", action.who))
+            return replace(opened, last=action, runners=bump(state.runners, action.who))
+        if action.scoped_write():
+            stored = state.runners[RUNS.index(action.who)]
+            if not current_runner(stored, action.held):
+                return replace(seen, outcome="replaced")
         decision = transition(s, event_for(s, action))
         after = decision.state
         if not decision.accepted:
@@ -634,6 +665,7 @@ class Lifecycle:
                 "spent": shard.spent if shard else 0,
                 "charged": state.charged[i],
                 "count": s.board(name).count,
+                "runner": state.runners[i],
                 "epoch": state.epochs[i],
                 "reopened": state.reopened[i],
             }
@@ -683,6 +715,7 @@ class Lifecycle:
                     "id": state.last.id,
                     "key": state.last.key,
                     "n": state.last.n,
+                    "held": state.last.held,
                 },
                 "outcome": state.outcome,
                 "before": state.before,

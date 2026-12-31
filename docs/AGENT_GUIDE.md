@@ -40,7 +40,7 @@ The last command must exit `0` before you change anything. If it fails on a clea
 There are two frontiers:
 
 - **Engineering frontier:** open tasks in [board/tasks/](../board/tasks/). A task is claimable when `status: open` and every `depends_on` task has `status: completed` (`uv run swarmlab board list --ready`).
-- **Research frontier:** the verified best metric per problem, derived deterministically from `ledger/attempts/` and `ledger/receipts/` (`uv run swarmlab frontier --ledger ledger --problem-id <id>`). That command replays without an evidence floor and can show a best value from a receipt with a broken proof, labelled `UNTESTED` in the history. `uv run swarmlab replay` reports such receipts. Only Witness receipts count. Self-reported numbers in PR text, commit messages, or chat do not.
+- **Research frontier:** the raw replayed best metric per problem, derived deterministically from `ledger/attempts/` and `ledger/receipts/` (`uv run swarmlab frontier --ledger ledger --problem-id <id>`). That command replays without an evidence floor and can show a best value from a receipt with a broken proof, labelled `UNTESTED` in the history. A first result without a baseline has no history entry. `uv run swarmlab replay` reports such receipts. Only Witness receipts count. Self-reported numbers in PR text, commit messages, or chat do not.
 
 ## 4. Claim a Task
 

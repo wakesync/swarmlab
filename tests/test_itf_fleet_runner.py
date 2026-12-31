@@ -1,9 +1,13 @@
 """Independent transcription of the Quint relation, plus actual Rust ITF traces."""
 
+import json
+import re
 import shutil
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -15,9 +19,13 @@ def expected(s: Fleet) -> set[Fleet]:
     verifying = s.work in {"verifying_async", "verifying_sync"}
     cancellable = verifying or s.work in {"queued", "waiting_admission", "committing"}
     pending = cancellable or s.work == "uncertain"
-    ordinary = s.reason in {"signal", "budget"}
+    ordinary = s.reason in {"signal", "budget", "replaced"}
+    owned = s.begun or not s.replaced
+    assert not s.late or s.begun
     assert s.receipts <= 1
-    assert s.work not in {"cancelled", "ended"} or (s.receipts == 0 and s.usage == 1)
+    assert s.work not in {"cancelled", "dropped", "cut", "ended"} or (
+        s.receipts == 0 and s.usage == 1
+    )
     assert s.visible == (2 if s.receipts else 0)
     assert s.held == (s.work in {"committing", "uncertain"})
     assert not s.fatal or (s.reason == "strict_jail_error" and s.code == 2)
@@ -40,12 +48,21 @@ def expected(s: Fleet) -> set[Fleet]:
     if s.work == "waiting_admission":
         result.update(replace(s, work=w) for w in ("verifying_async", "infrastructure_timeout"))
     if verifying:
-        result.update(replace(s, work=w) for w in ("waiting_admission", "ended"))
-        result.add(replace(s, work="committing", held=True))
+        result.update(
+            replace(s, work=w) for w in ("waiting_admission", "ended" if owned else "dropped")
+        )
+        if owned:
+            result.add(replace(s, work="committing", held=True))
+        if not s.begun and not s.replaced:
+            result.add(replace(s, begun=True))
     if s.work == "committing":
-        landed = replace(s, visible=2, receipts=s.receipts + 1, grace=ordinary)
-        result.add(replace(landed, work="published", held=False))
-        result.add(replace(landed, work="uncertain"))
+        late = 2 if s.expired else int(s.replaced)
+        landed = replace(s, visible=2, receipts=s.receipts + 1, grace=ordinary, late=late)
+        if owned:
+            result.add(replace(landed, work="published", held=False))
+            result.add(replace(landed, work="uncertain"))
+        else:
+            result.add(replace(s, work="dropped", held=False))
         result.add(replace(s, work="infrastructure_error", held=False))
     if s.work == "uncertain":
         result.add(replace(s, work="published", held=False))
@@ -55,6 +72,15 @@ def expected(s: Fleet) -> set[Fleet]:
         result.update(replace(s, phase="draining_stop", reason=r) for r in ("signal", "budget"))
     else:
         result.add(s)
+    if not s.replaced:
+        phase = s.phase if s.phase == "escalated" else "draining_stop"
+        reason = s.reason if s.fatal else "replaced"
+        result.add(replace(s, replaced=True, phase=phase, reason=reason))
+    elif s.phase == "draining_stop" and not s.expired:
+        cut = cancellable and s.work != "committing"
+        result.add(
+            replace(s, expired=True, work=("cut" if s.begun else "dropped") if cut else s.work)
+        )
     if not s.fatal:
         result.add(
             replace(
@@ -117,11 +143,13 @@ def test_mutant(fault: str) -> None:
         explore(Broken())
 
 
-def test_replay(tmp_path: Path) -> None:
-    spec = Path(__file__).resolve().parents[1] / "specs/quint/fleet_runner_lifecycle.qnt"
+SPEC = Path(__file__).resolve().parents[1] / "specs/quint/fleet_runner_lifecycle.qnt"
+
+
+def simulate(*args: str, spec: Path = SPEC) -> subprocess.CompletedProcess[str]:
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     assert quint
-    subprocess.run(
+    return subprocess.run(
         [
             quint,
             "run",
@@ -129,15 +157,86 @@ def test_replay(tmp_path: Path) -> None:
             "--backend=rust",
             "--n-threads=1",
             "--seed=35",
-            "--max-samples=300",
             "--max-steps=40",
-            "--n-traces=300",
-            f"--out-itf={tmp_path}/trace_{{seq}}.json",
-            "--verbosity=0",
+            *args,
         ],
-        check=True,
+        text=True,
+        capture_output=True,
+        check=False,
         timeout=90,
     )
+
+
+def test_relation(tmp_path: Path) -> None:
+    """Compare all enabled successors, not just the sampled edge."""
+    oracle = tmp_path / SPEC.name
+    oracle.write_text(
+        SPEC.read_text().rsplit("}", 1)[0]
+        + """
+  var edges: Set[Fleet]
+  action exportInit = all { init, edges' = Set() }
+  action exportStep = all { step, edges' = successors }
+}
+"""
+    )
+    simulate(
+        "--init=exportInit",
+        "--step=exportStep",
+        "--max-samples=40",
+        "--n-traces=40",
+        f"--out-itf={tmp_path}/edges_{{seq}}.json",
+        spec=oracle,
+    ).check_returncode()
+    files = list(tmp_path.glob("edges_*.json"))
+    assert len(files) == 40
+    machine = Lifecycle()
+
+    def number(d: dict[str, Any]) -> Any:
+        return int(d["#bigint"]) if "#bigint" in d else d
+
+    for path in files:
+        trace = cast(
+            list[dict[str, Any]], json.loads(path.read_text(), object_hook=number)["states"]
+        )
+        state = machine.initial()
+        for source, target in pairwise(trace):
+            assert machine.project(state)["s"] == source["s"]
+            actual = parity(machine, state)
+            assert actual == {Fleet(**s) for s in target["edges"]["#set"]}
+            state = next(s for s in actual if machine.project(s)["s"] == target["s"])
+
+
+@pytest.mark.parametrize("fault", ["lateReplacedStep", "lateReplyStep"])
+def test_replaced_mutants(tmp_path: Path, fault: str) -> None:
+    path = tmp_path / "fault.json"
+    invariants = re.findall(r"val (inv_\w+)", SPEC.read_text())
+    assert len(invariants) == 8
+    proc = simulate(
+        "--max-samples=2000",
+        f"--step={fault}",
+        f"--out-itf={path}",
+        "--verbosity=1",
+        "--invariants",
+        *invariants,
+    )
+    assert proc.returncode == 1 and "[violation]" in proc.stdout, proc.stderr
+    assert re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE) == [
+        "inv_no_publish_after_cancel"
+    ]
+    good: list[Fleet] = []
+    with pytest.raises(ValueError, match="step "):
+        replay_itf_trace(Lifecycle(), path.read_text(), visit=good.append)
+    assert len(good) + 1 == len(json.loads(path.read_text())["states"])
+    assert good[-1].replaced and good[-1].begun == (fault == "lateReplyStep")
+
+
+def test_replay(tmp_path: Path) -> None:
+    simulate(
+        "--max-samples=300",
+        "--n-traces=300",
+        f"--out-itf={tmp_path}/trace_{{seq}}.json",
+        "--verbosity=0",
+    ).check_returncode()
     paths = list(tmp_path.glob("*.json"))
     assert len(paths) == 300
     machine = Lifecycle()
@@ -147,9 +246,24 @@ def test_replay(tmp_path: Path) -> None:
         parity(machine, s)
         seen.append(s)
 
+    edges: set[tuple[Fleet, Fleet]] = set()
     for path in paths:
+        start = len(seen)
         replay_itf_trace(machine, path.read_text(), visit=visit)
+        edges.update(pairwise(seen[start:]))
     assert len(seen) == 12300
+    assert any(
+        a.replaced and not a.begun and a.work != b.work and b.work == "dropped" for a, b in edges
+    )
+    assert any(a.begun and not a.expired and b.work == "cut" for a, b in edges)
+    assert any(
+        a.begun and a.expired and a.work == "committing" and b.work == "cancelled" for a, b in edges
+    )
+    assert {b.late for a, b in edges if a.work == "committing" and b.work == "published"} == {
+        0,
+        1,
+        2,
+    }
     assert any(s.work == "waiting_admission" for s in seen)
     assert any(s.phase == "draining_normal" and s.work == "queued" for s in seen)
     assert any(s.grace for s in seen)

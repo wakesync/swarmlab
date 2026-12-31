@@ -59,6 +59,7 @@ PLANS: dict[str, tuple[int, tuple[str, ...], dict[str, int]]] = {
         ),
         {"killed": 15},
     ),
+    "concurrent": (1, ("paused", "refused_dedupe"), {}),
     "server": (2, ("http_200", "http_401", "http_403", "node_expired", "server_restart"), {}),
     "fleet": (
         6,
@@ -122,11 +123,11 @@ def test_a_process_of_somebody_else_survives(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("seed", range(len(dst_board_sim.OWNER_ONLY)), ids=dst_board_sim.OWNER_ONLY)
 def test_only_the_current_owner_writes(seed: int, tmp_path: Path) -> None:
-    """The replaced owner takes part once ``ONE_RUNNER_PER_RUN`` is set, see P2-BUG-03."""
+    """Every replaced owner must be refused, even on otherwise valid requests."""
     kind = dst_board_sim.OWNER_ONLY[seed]
     counts = run_seeds("owner", range(seed, seed + 1), tmp_path)
     assert counts[f"{kind}_ok"] == 1
-    assert counts[f"{kind}_refused"] == int(dst_board_sim.ONE_RUNNER_PER_RUN)
+    assert counts[f"{kind}_refused"] == 1
 
 
 def test_a_refused_run_is_accepted_only_if_it_never_spent(tmp_path: Path) -> None:
@@ -151,16 +152,23 @@ def test_a_refused_run_is_accepted_only_if_it_never_spent(tmp_path: Path) -> Non
     assert not accepted()
 
 
+def test_killed_after_reservation_before_request(tmp_path: Path) -> None:
+    """The committed ceiling survives even though the provider never saw this call."""
+    counts = run_seeds("reservation", range(1), tmp_path)
+    assert counts["killed"] == counts["unrequested"] == 1
+    assert counts["model_ok"]  # The successor also reconciled the old hold.
+
+
 def test_an_unsaved_overrun_is_the_only_allowance(tmp_path: Path) -> None:
     """In this seed a process dies in the settlement of a bill above its reservation."""
-    counts = run_seeds("crash", range(232, 233), tmp_path)
+    counts = run_seeds("unsaved", range(48, 49), tmp_path)
     assert (counts["killed"], counts["unsaved_overrun"], counts["saved_overrun"]) == (2, 1, 0)
     assert counts["model_ok"]  # The successor goes on.
 
 
 def test_a_saved_overrun_gets_no_allowance(tmp_path: Path) -> None:
     """The same seed, killed right after the commit of that settlement instead of before it."""
-    counts = run_seeds("saved", range(232, 233), tmp_path)
+    counts = run_seeds("saved", range(48, 49), tmp_path)
     assert (counts["killed"], counts["unsaved_overrun"], counts["saved_overrun"]) == (2, 0, 1)
     assert counts["killed_after_saved_overrun"] == 1
     assert counts["stop: cluster budget overrun"] == 1
@@ -284,7 +292,7 @@ def replays(
 
 
 # The first seeds of a campaign run in two other interpreters, which must agree on every trace.
-REPLAYED = {"store": 3, "server": 1, "fleet": 2, "crash": 2, "meter": 4}
+REPLAYED = {"concurrent": 1, "store": 3, "server": 1, "fleet": 2, "crash": 2, "meter": 4}
 
 
 @pytest.mark.parametrize("name", PLANS)
@@ -323,7 +331,7 @@ FAULTS: dict[str, Fault] = {
     "post without a transaction": Fault(
         "crash",
         "store",
-        4,
+        2,
         BOARD,
         """\
         with self._write_tx():
@@ -380,7 +388,7 @@ FAULTS: dict[str, Fault] = {
     "lease judged before the lock": Fault(
         "lease",
         "store",
-        6,
+        0,
         BOARD,
         """\
         with self._write_tx():
@@ -414,7 +422,7 @@ FAULTS: dict[str, Fault] = {
     ),
     "duplicate check outside the lock": Fault(
         "dedupe",
-        "store",
+        "concurrent",
         0,
         BOARD,
         """\
@@ -455,7 +463,7 @@ FAULTS: dict[str, Fault] = {
     "new placement forgets spend": Fault(
         "budget",
         "store",
-        0,
+        2,
         CORE,
         "    spent = old.spent if old is not None else 0\n",
         "    spent = 0\n",
@@ -465,30 +473,30 @@ FAULTS: dict[str, Fault] = {
         "crash",
         1,
         BUDGET,
-        "                    balance.cap = Fraction(str(cap))\n",
-        "                    balance.cap, balance.spent = Fraction(str(cap)), Fraction()\n",
+        "        state.cap = self._new_cap\n",
+        "        state.cap, state.spent = self._new_cap, Fraction()\n",
     ),
-    # Nobody is killed in this seed: a runner saves its overrun and ends, the next one loses it.
+    # A runner saves its overrun; the next one must not resume spending.
     "restart loses a settled overrun": Fault(
         "budget",
         "crash",
-        44,
+        32,
         BUDGET,
-        "                    balance.cap = Fraction(str(cap))\n",
+        "        state.cap = self._new_cap\n",
         """\
-                    balance.cap = Fraction(str(cap))
-                    balance.spent, balance.overrun = balance.spent - balance.overrun, Fraction()
+        state.cap = self._new_cap
+        state.spent, state.overrun = state.spent - state.overrun, Fraction()
 """,
     ),
     "restart refunds open calls": Fault(
         "budget",
         "crash",
-        2,
+        5,
         BUDGET,
-        "                    balance.cap = Fraction(str(cap))\n",
+        "        state.cap = self._new_cap\n",
         """\
-                    balance.cap = Fraction(str(cap))
-                    balance.spent -= balance.held
+        state.cap = self._new_cap
+        state.spent -= state.held
 """,
     ),
     "restart adds a charge": Fault(
@@ -496,17 +504,17 @@ FAULTS: dict[str, Fault] = {
         "crash",
         0,
         BUDGET,
-        "                    balance.cap = Fraction(str(cap))\n",
+        "        state.cap = self._new_cap\n",
         """\
-                    balance.cap = Fraction(str(cap))
-                    if row is not None:
-                        balance.spent += Fraction(1, 1000)
+        state.cap = self._new_cap
+        if state.epoch > 1:
+            state.spent += Fraction(1, 1000)
 """,
     ),
     "allowance for a saved overrun": Fault(
         "budget",
         "saved",
-        232,
+        1,
         SIMULATION,
         "                        if replied is not None and replied[1] == message[2]:\n",
         "                        if replied is not None:\n",
@@ -534,14 +542,15 @@ FAULTS: dict[str, Fault] = {
     "admission outside the lock": Fault(
         "budget",
         "meter",
-        1,
+        2,
         BUDGET,
         """\
         with self._mutex:
             if self._unconfirmed:
                 return False
-            with self._balance(write=True) as state:
-                if state.overrun or state.spent + amount > state.cap:
+            with self._owned() as state:
+                current = self._epoch is None or current_runner(state.epoch, self._epoch)
+                if not current or state.overrun or state.spent + amount > state.cap:
                     return False
 """,
         """\
@@ -550,7 +559,10 @@ FAULTS: dict[str, Fault] = {
         with self._mutex:
             if self._unconfirmed:
                 return False
-            with self._balance(write=True) as state:
+            with self._owned() as state:
+                current = self._epoch is None or current_runner(state.epoch, self._epoch)
+                if not current or state.overrun:
+                    return False
 """,
     ),
     "lost reply is free": Fault(
@@ -613,7 +625,7 @@ FAULTS: dict[str, Fault] = {
     "verifier ignores the checkpoint head": Fault(
         "chain",
         "store",
-        0,
+        3,
         BOARD,
         "    return digest == checkpoint.head_sha256\n",
         "    return True\n",
@@ -621,7 +633,7 @@ FAULTS: dict[str, Fault] = {
     "verifier ignores the links": Fault(
         "chain",
         "store",
-        0,
+        3,
         BOARD,
         "        if post.run_id != checkpoint.run_id or post.prev_post_sha256 != digest:\n",
         "        if post.run_id != checkpoint.run_id:\n",
@@ -637,7 +649,7 @@ FAULTS: dict[str, Fault] = {
     "tags in hash order": Fault(
         "replay",
         "store",
-        0,
+        1,
         BOARD,
         "        return channel, tuple(cleaned)\n",
         "        return channel, tuple(set(cleaned))\n",

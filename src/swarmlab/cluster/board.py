@@ -30,11 +30,13 @@ from swarmlab.contracts.board import (
     BoardIntegrityError,
     BoardRateLimitError,
     BoardValidationError,
+    RunnerReplacedError,
 )
 from swarmlab.contracts.cohort import BoardScope, CohortRole
 from swarmlab.contracts.models import Verdict
 from swarmlab.core import cluster_coordinator as core
 
+from .coordinator import RUNNER_EPOCHS, require_runner, runner_row
 from .ed25519 import Ed25519KeyPair, generate_keypair, verify
 
 _BOARD_POST_DOMAIN = "swarmlab:board-post:v2"
@@ -281,6 +283,7 @@ class BoardStore:
         clock: Callable[[], float] | None = None,
         utc_now: Callable[[], datetime] | None = None,
         spectator_token: str | None = None,
+        epoch: int | None = None,
     ) -> None:
         _ensure_utf8_text(run_id, "run_id")
         if not run_id.strip() or len(run_id) > 64:
@@ -310,6 +313,7 @@ class BoardStore:
                 raise BoardValidationError("spectator_token cannot be blank")
             self._spectator_digest = _token_digest(cleaned)
 
+        self._epoch = epoch
         self._db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -330,10 +334,16 @@ class BoardStore:
         return self._keypair.public_key_hex
 
     @contextlib.contextmanager
-    def _transaction(self, *, write: bool = True) -> Generator[None]:
+    def _transaction(self, *, write: bool = True, opening: bool = False) -> Generator[None]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
+                if opening:
+                    self._conn.execute(RUNNER_EPOCHS)
+                    if self._epoch is None:
+                        self._epoch = runner_row(self._conn, self.run_id)[0]
+                if write:
+                    require_runner(self._conn, self.run_id, self._epoch)
                 yield
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -343,7 +353,7 @@ class BoardStore:
     _write_tx = _transaction
 
     def _init_schema_and_bind_key(self) -> None:
-        with self._write_tx():
+        with self._write_tx(opening=True):
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS board_meta ("
                 "run_id TEXT PRIMARY KEY, pubkey_hex TEXT NOT NULL, post_count INTEGER NOT NULL "
@@ -605,11 +615,12 @@ class BoardStore:
         return self._revoke("agent_id = ?", agent_id, core.Revoke(self.run_id, agent=agent_id))
 
     def _revoke(self, where: str, key: str, event: core.Revoke) -> bool:
-        with self._write_tx():
+        with contextlib.suppress(RunnerReplacedError), self._write_tx():
             before = core.State(self._clock(), tokens=self._load_tokens(where, (key,)))
             decision = core.transition(before, event)
             self._store_revocations(before, decision.state)
             return decision.accepted
+        return False
 
     def resolve_slot(self, slot_token: str) -> SlotIdentity | None:
         """Resolve an active ephemeral slot token to its server-bound SlotIdentity."""

@@ -367,6 +367,8 @@ def test_a_quorum_of_another_submission_does_not_count(tmp_path: Path) -> None:
 
 
 MALFORMED: list[Json] = [
+    {"quorum_version": True},
+    {"quorum_version": 1.0},
     {"quorum_version": 2},
     {"quorum_version": "1"},
     {"summary": {"evidence_level": 4}},
@@ -483,7 +485,51 @@ def test_a_quorum_has_a_size_limit(tmp_path: Path, parked: bool) -> None:
 
     receipt, best = judge(tmp_path / "a", text(MAX_QUORUM_BYTES - 6000), parked=parked)
     assert (receipt["verdict"], best) == ("pass", 55)
-    refused(*judge(tmp_path / "b", text(MAX_QUORUM_BYTES)), "too large")
+    refused(*judge(tmp_path / "b", text(MAX_QUORUM_BYTES), parked=parked), "too large")
+
+
+def test_the_waiting_envelope_does_not_use_the_receipt_budget(tmp_path: Path) -> None:
+    def fill_limit(service: BountyService) -> None:
+        samples = [VerificationReceipt.model_validate(row) for row in stored(service)]
+        room = MAX_QUORUM_BYTES - sum(len(r.model_dump_json().encode()) for r in samples)
+        first = samples[0].model_copy(update={"allow_unsandboxed_reason": "x" * (room + 1)})
+        samples[0] = seal(first)
+        encoded = [r.model_dump_json() for r in samples]
+        assert sum(len(row.encode()) for row in encoded) == MAX_QUORUM_BYTES
+        raw = '{"quorum_version":1,"replicates":[' + ",".join(encoded) + "]}"
+        execute(service, "UPDATE leases SET pending_json = ? WHERE state = 'pending'", raw)
+
+    samples = [plain(allow_unsandboxed_reason="x")] * 3
+    receipt, best = judge(tmp_path, samples, parked=True, between=fill_limit)
+    assert (receipt["verdict"], best) == ("pass", 55)
+
+
+@pytest.mark.parametrize("damage", ["bytes", "count"])
+def test_waiting_limits_precede_receipt_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("checked a receipt from an over-limit quorum")
+
+    def damage_waiting(service: BountyService) -> None:
+        samples = stored(service)
+        if damage == "bytes":
+            # Multibyte text exceeds the byte limit but not the character limit.
+            samples[0]["allow_unsandboxed_reason"] = "\u00e9" * (MAX_QUORUM_BYTES // 2)
+            raw = json.dumps({"quorum_version": 1, "replicates": samples}, ensure_ascii=False)
+            assert len(raw) < MAX_QUORUM_BYTES < len(raw.encode())
+            execute(service, "UPDATE leases SET pending_json = ? WHERE state = 'pending'", raw)
+            monkeypatch.setattr(
+                "swarmlab.mcp.service._WaitingQuorum.model_validate_json", unexpected
+            )
+            monkeypatch.setattr(VerificationReceipt, "model_validate_json", unexpected)
+        else:
+            # Even an unreadable extra sample must hit the count check before model validation.
+            write(service, [*samples, {}])
+        monkeypatch.setattr(BountyService, "_refusal", unexpected)
+
+    reason = "unreadable stored result" if damage == "bytes" else "wrong number of replicates"
+    refused(*judge(tmp_path, [signed()] * 3, parked=True, between=damage_waiting), reason)
 
 
 # An older server on the new database -------------------------------------------
@@ -499,7 +545,7 @@ def old(tmp_path_factory: pytest.TempPathFactory) -> Settle:
     """Start the real old server. Needs full git history (CI fetches it)."""
     src = tmp_path_factory.mktemp("old")
     archive = subprocess.run(
-        ["git", "archive", OLD_SHA, "src"], cwd=ROOT, check=True, capture_output=True
+        ["git", "archive", OLD_SHA, "src"], cwd=ROOT, check=True, capture_output=True, timeout=60
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(src, filter="data")
@@ -511,6 +557,7 @@ def old(tmp_path_factory: pytest.TempPathFactory) -> Settle:
             check=True,
             capture_output=True,
             text=True,
+            timeout=60,
         )
         out = json.loads(done.stdout)
         assert Path(out.pop("source")).is_relative_to(src)

@@ -225,8 +225,8 @@ class TelemetryStore:
 
         ``lost`` leaves that many numbers unused: the gap is the lasting mark of lost events.
         ``opening`` is for the first event of a writer. It leaves one more number unused if the
-        run's last event is not a finish, because an earlier writer may have lost events or may
-        still be writing. The width of a gap is no exact count.
+        run's last event is not a clean finish: a previous writer may have lost events or
+        overlapped this writer. The width of a gap is no exact count.
         """
         if type(lost) is not int or not 0 <= lost <= MAX_INT64:
             raise TelemetryStoreError("lost must be an int between 0 and MAX_INT64")
@@ -296,7 +296,7 @@ class TelemetryStore:
         return event
 
     def _unfinished(self, run_id: str) -> bool:
-        """Whether the run has events and the last one is not the finish of a runner."""
+        """A replaced runner can finish before its successor stores even one event."""
         row = self._conn.execute(
             "SELECT event_json, event_sha256 FROM events WHERE run_id = ? "
             "ORDER BY seq DESC LIMIT 1",
@@ -305,7 +305,11 @@ class TelemetryStore:
         if row is None:
             return False
         last = self._decode(row[0], row[1], expected_run_id=run_id)
-        return last.kind is not EventKind.RUN_LIFECYCLE or last.payload.get("phase") != "finished"
+        return (
+            last.kind is not EventKind.RUN_LIFECYCLE
+            or last.payload.get("phase") != "finished"
+            or last.payload.get("replaced") is True
+        )
 
     def _undo(self) -> None:
         """End a failed standalone append, or give up the store.

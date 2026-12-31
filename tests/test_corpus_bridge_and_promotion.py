@@ -2575,12 +2575,17 @@ def test_publication_veto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     source.write_text(json.dumps(_make_trace_dict(tool_trace=_episode("ls"))))
     out = tmp_path / "out"
 
+    build_corpus(source, out)
+    assert len(list(out.iterdir())) == 6
+
     # Simulate a missed credential introduced after all redaction.
     def unsafe(_: object) -> bytes:
         return b'{"text":"DB_PWD: canary"}\n'
 
     monkeypatch.setattr(b, "_serialize_jsonl", unsafe)
-    with pytest.raises(ValueError, match=r"^unsafe serialized training artifact$"):
+    with pytest.raises(
+        ValueError, match=r"^unsafe serialized training artifact; check for short secrets$"
+    ):
         build_corpus(source, out)
     assert not list(out.iterdir())
 

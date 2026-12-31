@@ -1,6 +1,7 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: d07864b3655c432de89906fac1b902152ad89bd7c9a41ca5764676b23662fd25
-// Both exhaustion and overrun drain as budget stops. code is the lifecycle
+// last_checked_digest: 4dee758f605f48c1682ca8cf969417048980669298f95c436006df89099efe48
+// budget models exhaustion. Only the CLI reports a replacement or overrun
+// as exit 1; their relative rank is tested in Python. code is the lifecycle
 // jail check; after it passes, the CLI reports overrun or unavailable final
 // budget state separately (exit 1). The final budget read follows the drain;
 // it cannot admit work or change publication evidence. reason identifies
@@ -19,7 +20,10 @@
 // stays spent and nothing is held.
 // Frontier refreshes before lane release and at accounting are reads after
 // publication, not another commit. The lane is not the evidence held here.
-// One accepted episode. A deadline and a second signal share the force edge.
+// One episode. Replacement permits completion only after a real dispatch.
+// A replacement deadline cuts pending verification but not a completed batch;
+// a second signal can still cancel that batch before commit. No clocks or retry
+// counters here: real waits and the retry cap are exercised in Python.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
 // COMMIT makes both visible. A quorum stop record commits with the receipts and is
 // part of them here. What it means for a later draw is in relay_lineage.
@@ -27,58 +31,92 @@
 // lookup resolves it. Busy retries are stutters.
 module fleet_runner_lifecycle {
   type Fleet = { phase: str, reason: str, grace: bool, overridden: bool, fatal: bool, code: int, work: str,
-    usage: int, held: bool, visible: int, receipts: int, pipe_open: bool, reader_owner: str, reader_closed: int }
+    usage: int, held: bool, visible: int, receipts: int, pipe_open: bool, reader_owner: str, reader_closed: int,
+    replaced: bool, begun: bool, expired: bool, late: int }
   var s: Fleet
   action init = s' = { phase: "running", reason: "none", grace: false, overridden: false, fatal: false, code: 0,
-    work: "idle", usage: 0, held: false, visible: 0, receipts: 0, pipe_open: true, reader_owner: "none", reader_closed: 0 }
+    work: "idle", usage: 0, held: false, visible: 0, receipts: 0, pipe_open: true, reader_owner: "none", reader_closed: 0,
+    replaced: false, begun: false, expired: false, late: 0 }
   val verifying = Set("verifying_sync", "verifying_async").contains(s.work)
   val publishing = Set("committing", "uncertain").contains(s.work)
   val waiting = s.work == "waiting_admission"
   val cancellable = verifying or waiting or Set("queued", "committing").contains(s.work)
   val pending = cancellable or s.work == "uncertain"
   val accepting = s.phase == "running" and s.work == "idle"
-  val ordinary = Set("signal", "budget").contains(s.reason)
+  val ordinary = Set("signal", "budget", "replaced").contains(s.reason)
   def reason_after(requested: str): str =
-    if (requested == "strict_jail_error" or s.reason == "none") requested else s.reason
-  action stop(requested: str): bool = {
+    if (requested == "strict_jail_error" or s.reason == "none") requested
+    else if (requested == "replaced" and s.reason != "strict_jail_error") requested else s.reason
+  val owned = s.begun or not(s.replaced)
+  def stop(requested: str): Fleet = {
     val jail = requested == "strict_jail_error"
     val reason = reason_after(requested)
-    s' = { ...s, phase: if (s.phase == "escalated") s.phase else "draining_stop",
+    { ...s, phase: if (s.phase == "escalated") s.phase else "draining_stop",
       reason: reason, code: if (reason == "strict_jail_error") 2 else 0,
       fatal: s.fatal or jail, overridden: s.overridden or (ordinary and jail) }
   }
-  action advance = any {
-    all { accepting, s' = { ...s, work: "queued", usage: 1 } },
-    all { accepting, s' = { ...s, work: "verifying_sync", usage: 1 } },
-    all { s.work == "queued", s' = s.with("work", "verifying_async") },
-    all { verifying, s' = s.with("work", "waiting_admission") },
-    all { waiting, s' = s.with("work", "verifying_async") },
-    all { waiting, s' = s.with("work", "infrastructure_timeout") },
-    all { verifying, s' = s.with("work", "ended") },
-    all { verifying, s' = { ...s, work: "committing", held: true } },
-    all { s.work == "committing", s' = { ...s, work: "published", held: false, visible: 2,
-      grace: ordinary, receipts: s.receipts + 1 } },
-    all { s.work == "committing", s' = { ...s, work: "uncertain", visible: 2,
-      grace: ordinary, receipts: s.receipts + 1 } },
-    all { s.work == "committing", s' = { ...s, work: "infrastructure_error", held: false } },
-    all { s.work == "uncertain", s' = { ...s, work: "published", held: false } },
-    all { s.phase == "running", s' = s.with("phase", "draining_normal") },
-    stop("signal"), stop("budget"), stop("strict_jail_error"),
-    all { s.phase == "draining_stop", s' = { ...s, phase: "escalated",
-      work: if (cancellable) "cancelled" else s.work, held: s.work == "uncertain" } },
-    all { s.phase != "running", not(pending), s' = s.with("phase", "stopped") }
+  val lateness = if (s.expired) 2 else if (s.replaced) 1 else 0
+  // A newer runner committed its takeover. The ledger lock orders this against a publication.
+  val replaceRunner = {
+    val reason = reason_after("replaced")
+    { ...s, replaced: true, reason: reason, code: if (reason == "strict_jail_error") 2 else 0,
+      phase: if (s.phase == "escalated") s.phase else "draining_stop" }
   }
+  // Export this very relation in ITF, not a second transcription of enabled moves.
+  pure def when(guard: bool, dst: Fleet): Set[Fleet] = if (guard) Set(dst) else Set()
+  val advancing = Set(
+    when(accepting, { ...s, work: "queued", usage: 1 }),
+    when(accepting, { ...s, work: "verifying_sync", usage: 1 }),
+    when(s.work == "queued", s.with("work", "verifying_async")),
+    when(verifying, s.with("work", "waiting_admission")),
+    when(waiting, s.with("work", "verifying_async")),
+    when(waiting, s.with("work", "infrastructure_timeout")),
+    when(verifying, s.with("work", if (owned) "ended" else "dropped")),
+    when(verifying and not(s.begun or s.replaced), s.with("begun", true)),
+    when(verifying and owned, { ...s, work: "committing", held: true }),
+    when(s.work == "committing" and not(owned), { ...s, work: "dropped", held: false }),
+    when(not(s.replaced), replaceRunner),
+    when(s.replaced and not(s.expired) and s.phase == "draining_stop", { ...s, expired: true,
+      work: if (cancellable and s.work != "committing") (if (s.begun) "cut" else "dropped") else s.work }),
+    when(s.work == "committing" and owned, { ...s, work: "published", held: false, visible: 2, late: lateness,
+      grace: ordinary, receipts: s.receipts + 1 }),
+    when(s.work == "committing" and owned, { ...s, work: "uncertain", visible: 2, late: lateness,
+      grace: ordinary, receipts: s.receipts + 1 }),
+    when(s.work == "committing", { ...s, work: "infrastructure_error", held: false }),
+    when(s.work == "uncertain", { ...s, work: "published", held: false }),
+    when(s.phase == "running", s.with("phase", "draining_normal")),
+    Set(stop("signal"), stop("budget"), stop("strict_jail_error")),
+    when(s.phase == "draining_stop", { ...s, phase: "escalated",
+      work: if (cancellable) "cancelled" else s.work, held: s.work == "uncertain" }),
+    when(s.phase != "running" and not(pending), s.with("phase", "stopped"))
+  ).flatten()
   // Signal context surrounds the runner and may unwind before run even starts.
-  action step = any {
-    if (s.phase == "stopped") s' = s else advance,
-    all { s.pipe_open, s.reader_owner == "none", s' = s.with("reader_owner", "dispatcher") },
-    all { s.pipe_open, s.reader_owner == "none", s' = s.with("reader_owner", "cleanup") },
-    all { s.pipe_open, s.reader_owner != "none", s' = s },
-    all { s.pipe_open, s.reader_owner != "none",
-      s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } }
+  val successors = Set(
+    if (s.phase == "stopped") Set(s) else advancing,
+    when(s.pipe_open and s.reader_owner == "none", s.with("reader_owner", "dispatcher")),
+    when(s.pipe_open and s.reader_owner == "none", s.with("reader_owner", "cleanup")),
+    when(s.pipe_open and s.reader_owner != "none", s),
+    when(s.pipe_open and s.reader_owner != "none",
+      { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 })
+  ).flatten()
+  // Bias some draws toward a started verification and its publication race.
+  // Every successor remains enabled on every step.
+  action step = {
+    nondet race = Set(true, false).oneOf()
+    val focus = successors.filter(t =>
+      if (accepting) t.usage == 1
+      else if (verifying and not(s.begun)) t.begun
+      else if (s.begun and not(s.replaced)) t.replaced
+      else if (s.begun and not(s.expired)) t.expired or t.work == "committing"
+      else t.work == "published" or t.work == "cancelled")
+    nondet nextState = (if (race and focus != Set()) focus else successors).oneOf()
+    s' = nextState
   }
   val inv_at_most_once_publish = s.receipts <= 1
-  val inv_no_publish_after_cancel = not(Set("cancelled", "infrastructure_timeout", "waiting_admission", "ended").contains(s.work)) or (s.receipts == 0 and s.usage == 1)
+  val inv_no_publish_after_cancel = and {
+    not(Set("dropped", "cancelled", "cut", "infrastructure_timeout", "waiting_admission", "ended").contains(s.work)) or (s.receipts == 0 and s.usage == 1),
+    s.late == 0 or s.begun
+  }
   val inv_batch_all_or_nothing = s.visible == (if (s.receipts == 0) 0 else 2)
   val inv_evidence_held_until_settled = s.held == publishing
   val inv_strict_jail_precedence = not(s.fatal) or (s.reason == "strict_jail_error" and s.code == 2)
@@ -114,6 +152,10 @@ module fleet_runner_lifecycle {
       work: if (cancellable) "cancelled" else s.work, held: s.work == "uncertain" } else step
   action buggyCloseStep = if (not(s.pipe_open) and s.reader_owner == "dispatcher")
     s' = { ...s, reader_owner: "cleanup", reader_closed: s.reader_closed + 1 } else step
+  action lateReplacedStep = if (verifying and not(owned))
+    s' = { ...s, work: "published", visible: 2, receipts: s.receipts + 1, late: 1 } else step
+  action lateReplyStep = if (s.begun and s.work == "cut" and s.phase != "stopped")
+    s' = { ...s, visible: 2, receipts: s.receipts + 1, late: 2 } else step
   action buggyLeakStep = if (s.phase == "draining_normal" and pending)
     s' = s.with("phase", "stopped") else step
 }
