@@ -84,7 +84,7 @@ def check_directory(root: Path, files: Mapping[str, bytes]) -> None:
     except OSError as exc:
         raise StaticExportError(
             f"the bundle does not match its verified files ({type(exc).__name__})"
-        ) from exc
+        ) from None
 
 
 def _loss_curve_files(view: LossCurveView) -> dict[str, bytes]:
@@ -112,7 +112,7 @@ def export_public_loss_curve(
     except PublicLeakError as exc:
         raise StaticExportLeakError(f"loss-curve export refused: {exc}") from None
     except LossCurveError as exc:
-        raise StaticExportError(f"loss-curve export refused: {exc}") from exc
+        raise StaticExportError(f"loss-curve export refused: {exc}") from None
     files = _loss_curve_files(view)
     publish_new_directory(files, output_dir)
     check_directory(output_dir, files)
@@ -123,10 +123,10 @@ def load_public_loss_curve(codec: LossCurveCodec, root: Path) -> LossCurveView:
     """Verify a directory from :func:`export_public_loss_curve` and return the checked bytes."""
     try:
         view = read_view(codec, root)
-        check_public_files(view.dashboard_json, view.page, view.inbox_json)
+        check_public_files(view.dashboard_json, view.page, view.inbox_json, codec=codec)
     except PublicLeakError as exc:
         raise StaticExportLeakError(f"public loss curve refused: {exc}") from None
     except LossCurveError as exc:
-        raise StaticExportError(f"public loss curve refused: {exc}") from exc
+        raise StaticExportError(f"public loss curve refused: {exc}") from None
     check_directory(root, _loss_curve_files(view))
     return view

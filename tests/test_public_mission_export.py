@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import traceback
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +23,7 @@ from swarmlab.contracts import (
     mission_control,
 )
 from swarmlab.contracts.mission_control import (
+    MAX_VOCABULARY_BYTES,
     ExhibitDocument,
     ExhibitSignatureCheck,
     ExhibitStage,
@@ -31,6 +34,7 @@ from swarmlab.contracts.mission_control import (
     canonical_mission_bytes,
     parse_public_vocabulary,
 )
+from swarmlab.contracts.secret_guard import classify_credential_key
 from swarmlab.dashboard import (
     DvrSource,
     WitnessEvidence,
@@ -45,6 +49,7 @@ from swarmlab.dashboard import (
 from swarmlab.dashboard.loss_curve import (
     MAX_PUBLIC_POINTS,
     MAX_PUBLIC_POINTS_PER_SERIES,
+    LossCurveCodec,
     LossCurveError,
     check_public_files,
 )
@@ -61,6 +66,7 @@ from swarmlab.dashboard.static_export import (
     SCHEMA_VERSION,
     StaticExportError,
     StaticExportLeakError,
+    publish_new_directory,
 )
 from swarmlab.telemetry import (
     DetailLevel,
@@ -101,9 +107,9 @@ def _sha256_text(text: str) -> str:
     return _sha256_bytes(text.encode("utf-8"))
 
 
-def _flip_byte(path: Path) -> None:
+def _flip_byte(path: Path, index: int = -1) -> None:
     raw = bytearray(path.read_bytes())
-    raw[-1] ^= 0x01
+    raw[index] ^= 0x01
     path.write_bytes(bytes(raw))
 
 
@@ -271,8 +277,14 @@ def _signed_witness_evidence(
     key: ed25519.Ed25519KeyPair = WITNESS_KEY,
     public_key_hex: str | None = None,
     use_runner_key: bool = True,
+    base_sha: str | None = BASE_SHA,
+    security_acceptance: bool = True,
+    runner: dict[str, Any] | None = None,
 ) -> WitnessEvidence:
-    """Create a real signed Witness /v1/verify envelope containing private node fields."""
+    """Create a real signed Witness /v1/verify envelope containing private node fields.
+
+    ``runner`` overrides receipt fields before signing, so the signatures stay valid.
+    """
     request: dict[str, Any] = {
         "verify_cmd": command,
         "problem_id": "demo-verifier-cpu",
@@ -284,10 +296,10 @@ def _signed_witness_evidence(
         "node": node,
         "daemon_id": daemon_id,
         "environment_digest": ENV_DIGEST,
-        "base_sha": BASE_SHA,
+        "base_sha": base_sha,
         "patch_sha256": patch_sha256,
         "verify_cmd_sha256": _sha256_text(command),
-        "security_acceptance": True,
+        "security_acceptance": security_acceptance,
         "request_nonce": nonce,
         "problem_id": "demo-verifier-cpu",
         "runner_receipt": {
@@ -301,6 +313,7 @@ def _signed_witness_evidence(
             "guest_uid": 1000,
             "network_interfaces": 0,
             "firecracker_rc": 0,
+            **(runner or {}),
         },
     }
     sign_reply(request, envelope, key=key)
@@ -966,7 +979,7 @@ def test_public_exhibit_signature_and_node_alias_enforcement(tmp_path: Path) -> 
     with pytest.raises(StaticExportError, match="did not pass"):
         build_public_exhibit(exhibit, evidence=(failing_ev,))
 
-    # Duplicate nonce cannot satisfy two rerun stages.
+    # One envelope, also when it is repeated, cannot satisfy two rerun stages.
     two_reruns = exhibit.model_copy(
         update={
             "stages": (
@@ -977,9 +990,17 @@ def test_public_exhibit_signature_and_node_alias_enforcement(tmp_path: Path) -> 
     )
     dup_ev = _signed_witness_evidence(nonce="same-nonce")
     with pytest.raises(StaticExportError, match="one Witness envelope for each rerun"):
+        build_public_exhibit(two_reruns, evidence=(dup_ev,))
+    with pytest.raises(StaticExportError, match="share one request nonce"):
         build_public_exhibit(two_reruns, evidence=(dup_ev, dup_ev))
     ev_a = _signed_witness_evidence(nonce="nonce-a", run_id="run-a")
-    ev_b = _signed_witness_evidence(nonce="nonce-b", run_id="run-b", use_runner_key=False)
+    ev_b = _signed_witness_evidence(
+        nonce="nonce-b",
+        run_id="run-b",
+        node="robot-swarm-4.tail999.ts.net",
+        daemon_id="daemon-private-11223344",
+        use_runner_key=False,
+    )
     assert build_public_exhibit(two_reruns, evidence=(ev_a, ev_b)).exhibit == two_reruns
 
     # UNVERIFIED exhibit refuses ignored evidence.
@@ -1082,6 +1103,478 @@ def test_refused_loss_curve_never_prints_inbox_text(tmp_path: Path) -> None:
     shown = "".join(traceback.format_exception(exc_info.value))
     for private in ("launch_rlvr.py", "robot-swarm-4", "dec-v1e06-spend"):
         assert private not in shown
+
+
+# ---------------------------------------------------------------------------
+# 4. Round 1 review findings
+# ---------------------------------------------------------------------------
+
+_SOURCE_ROW: dict[str, Any] = {"path": "events.jsonl", "row": 1, "clock": "game_ms"}
+# Every public field of the event kinds that _flush_dvr does not cover.
+_ALL_KIND_PAYLOADS: tuple[tuple[EventKind, dict[str, Any]], ...] = (
+    (EventKind.RUN_LIFECYCLE, {"phase": "started", "source": _SOURCE_ROW}),
+    (EventKind.VM_LIFECYCLE, {"state": "running"}),
+    (
+        EventKind.LLM_TURN,
+        {
+            "prompt_tokens": 1200,
+            "completion_tokens": 340,
+            "cached_tokens": 800,
+            "latency_ms": 950,
+            "cost_usd": 0.012,
+            "spend_provenance": "reported",
+            "source": _SOURCE_ROW,
+            "turn_index": 1,
+            "stop_reason": "tool_use",
+            "refusal_detected": False,
+        },
+    ),
+    (
+        EventKind.TOOL_EXEC,
+        {"tool": "bash", "category": "shell", "exit_code": 0, "duration_ms": 40},
+    ),
+    (
+        EventKind.BOARD_POST,
+        {"post_id": "post-1", "seq": 1, "channel": "main", "reply_to_seq": 0, "tag": "FINDING"},
+    ),
+    (
+        EventKind.BOARD_READ,
+        {"after_seq": 0, "kind_filter": "all", "count": 1, "source": "digest"},
+    ),
+    (EventKind.ORACLE_VERDICT, {"verdict": "pass", "problem_id": "fp2"}),
+    (EventKind.FRONTIER_UPDATE, {"problem_id": "fp2", "value": 1.895, "step": 1}),
+    (
+        EventKind.LEG_COMPLETED,
+        {
+            "problem_id": "fp2",
+            "leg_id": "leg-1",
+            "attempt_id": "attempt-2",
+            "parent_attempt_id": "attempt-1",
+            "seed_attempt_id": "attempt-1",
+            "handoff": "code+notes",
+            "stretch_tier": "medium",
+            "stretch_target": 1.5,
+            "metric": 1.895,
+            "promoted": True,
+            "stalls": 0,
+            "replicates": 2,
+        },
+    ),
+    (EventKind.METRIC_SAMPLE, {"name": "verify_wall_s", "value": 1.895, "step": 1}),
+    (
+        EventKind.ARENA_SIGNAL,
+        {
+            "source": _SOURCE_ROW,
+            "signal": "score",
+            "unknown_subtype_count": 0,
+            "dropped_field_count": 0,
+            "message": {"chars": 12, "has_recipient": False},
+            "data": {"points": 1.0, "score": 2.0, "step": 1, "frame": 3},
+        },
+    ),
+)
+
+
+def test_real_summary_bundle_with_every_event_kind_is_publishable(tmp_path: Path) -> None:
+    assert {kind for kind, _ in _ALL_KIND_PAYLOADS} == set(EventKind)
+    events = [
+        build_event(
+            run_id="run-all-kinds",
+            seq=seq,
+            tick=seq,
+            ts_ms=seq * 1000,
+            kind=kind,
+            node_id="robot-swarm-3",
+            vm_id="vm-01",
+            agent_id="agent-1",
+            cohort="solo",
+            model_id="model-a",
+            payload=payload,
+        )
+        for seq, (kind, payload) in enumerate(_ALL_KIND_PAYLOADS, 1)
+    ]
+    src = tmp_path / "dvr"
+    manifest = flusher.flush_bundle(
+        events, src, "run-all-kinds", detail_level=DetailLevel.SUMMARY_ONLY, max_events_per_chunk=4
+    )
+    verified = flusher.load_and_verify_bundle(src, manifest.run_id)
+    # The projection drops unknown fields, so prove that nothing was dropped here.
+    for event, (_, payload) in zip(verified.events, _ALL_KIND_PAYLOADS, strict=True):
+        assert event.payload.keys() == payload.keys()
+    exhibit = _sample_exhibit(
+        dvr_manifest_sha256=manifest.manifest_sha256, signature_check=UNVERIFIED
+    )
+    out = tmp_path / "out"
+    bundle = export_public_exhibit(exhibit, out, dvr=DvrSource(flusher, src, manifest.run_id))
+    assert load_public_exhibit(out, flusher) == bundle
+
+
+def test_only_the_exact_usage_counters_are_benign_keys() -> None:
+    for key in ("completion_tokens", "cached_tokens", "cachedTokens"):
+        assert classify_credential_key(key) == "none"
+    for key in (
+        "completion_token",
+        "cached_token",
+        "cached_api_tokens",
+        "user_cached_tokens",
+        "completion_tokens_secret",
+        "cached_access_token",
+        "cached_secrets",
+    ):
+        assert classify_credential_key(key) == "strong", key
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"security_acceptance": False},
+        {"runner": {"firecracker_rc": 1}},
+        {"runner": {"network_mode": "host"}},
+        {"runner": {"rootfs_read_only": False}},
+        {"runner": {"guest_uid": 0}},
+        {"runner": {"network_interfaces": 1}},
+    ],
+    ids=lambda changes: str(changes),
+)
+def test_signed_envelope_from_an_unsealed_sandbox_is_refused(changes: dict[str, Any]) -> None:
+    exhibit = _sample_exhibit(
+        dvr_manifest_sha256=None, signature_check=PUBLISHER_CHECK, with_seq=False
+    )
+    evidence = _signed_witness_evidence(**changes)
+    with pytest.raises(StaticExportError, match="not from a sealed sandbox"):
+        check_witness_evidence(evidence, PATCH_SHA)
+    with pytest.raises(StaticExportError, match="not from a sealed sandbox"):
+        build_public_exhibit(exhibit, evidence=(evidence,))
+
+
+def test_reruns_need_distinct_nodes_and_one_shared_source_and_command() -> None:
+    exhibit = _sample_exhibit(
+        dvr_manifest_sha256=None, signature_check=PUBLISHER_CHECK, with_seq=False
+    ).model_copy(
+        update={
+            "stages": (
+                ExhibitStage(kind="rerun", node="node-03"),
+                ExhibitStage(kind="rerun", node="node-04"),
+            )
+        }
+    )
+    first = _signed_witness_evidence(nonce="nonce-a")
+
+    def second(**changes: Any) -> WitnessEvidence:
+        fields: dict[str, Any] = {"nonce": "nonce-b", "node": "other", "daemon_id": "other-daemon"}
+        return _signed_witness_evidence(**{**fields, **changes})
+
+    assert build_public_exhibit(exhibit, evidence=(first, second())).exhibit == exhibit
+    refused: list[tuple[str, WitnessEvidence]] = [
+        ("share one request nonce", second(nonce="nonce-a")),
+        # A restarted daemon has a new id, but it is still the same node.
+        ("more nodes than", second(node="robot-swarm-3.tail999.ts.net")),
+        ("more nodes than", second(node="")),
+        ("more nodes than", second(daemon_id="")),
+        ("one source and command", second(base_sha="2" * 40)),
+        ("one source and command", second(base_sha=None)),
+        ("one source and command", second(base_sha="")),
+        ("one source and command", second(command=VERIFY_CMD + " ")),
+    ]
+    for message, evidence in refused:
+        with pytest.raises(StaticExportError, match=message):
+            build_public_exhibit(exhibit, evidence=(first, evidence))
+    # Without a base_sha the source is unknown, also when all envelopes agree on that.
+    one = exhibit.model_copy(update={"stages": exhibit.stages[:1]})
+    with pytest.raises(StaticExportError, match="one source and command"):
+        build_public_exhibit(one, evidence=(_signed_witness_evidence(base_sha=None),))
+
+
+SECRET_KEY = "sk-live-" + "secretkey9876543210"
+
+
+def test_refused_loss_curve_traceback_hides_keys_and_paths(tmp_path: Path) -> None:
+    src = _export_loss_curve(tmp_path)
+    path = src / "dashboard.json"
+    clean = path.read_bytes()
+    payload = json.loads(clean)
+    payload["dashboard"]["inbox"]["items"][0][SECRET_KEY] = "x"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    ledger = _seed_ledger(tmp_path / "ledger")
+    out = tmp_path / "out"
+
+    def export_all(source: Path) -> list[Callable[[], object]]:
+        return [
+            lambda: export_public_loss_curve(loss_curve_inbox, source, out),
+            lambda: load_public_loss_curve(loss_curve_inbox, source),
+            lambda: export_static_frontier(
+                ledger, out, loss_curve_dir=source, loss_curve_codec=loss_curve_inbox
+            ),
+        ]
+
+    def shown(call: Callable[[], object]) -> str:
+        try:
+            call()
+        except StaticExportError:
+            return traceback.format_exc()
+        raise AssertionError("not refused")
+
+    for call in export_all(src):
+        assert SECRET_KEY not in shown(call)
+
+    # The missing directory is named like a private home, and an OSError would print it.
+    private = Path("/" + "home") / "operator-canary" / "loss"
+    calls = export_all(private)
+    calls.append(
+        lambda: export_static_frontier(
+            ledger, out, mission_path=private / "m.json", mission_codec=mission_control
+        )
+    )
+    for call in calls:
+        assert "operator-canary" not in shown(call)
+    assert not out.exists()
+
+
+def _public_files(tmp_path: Path) -> tuple[bytes, bytes, bytes]:
+    src = _export_loss_curve(tmp_path)
+    view = export_public_loss_curve(loss_curve_inbox, src, tmp_path / "public")
+    return view.dashboard_json, view.page, view.inbox_json
+
+
+def _replaced(data: bytes, old: bytes, new: bytes) -> bytes:
+    assert data.count(old) == 1, old
+    return data.replace(old, new)
+
+
+def test_public_files_are_parsed_strictly(tmp_path: Path) -> None:
+    dashboard, page, inbox = _public_files(tmp_path)
+    check_public_files(dashboard, page, inbox)
+    check_public_files(dashboard, page, inbox, codec=loss_curve_inbox)
+
+    shadow = b'"items": [{"command": "' + SECRET_KEY.encode() + b'"}], "items": []'
+    score = b'"score": 1.895'
+    cases = [
+        (_replaced(dashboard, b'"items": []', shadow), inbox),
+        (dashboard, _replaced(inbox, b'"items": []', shadow)),
+        *(
+            (_replaced(dashboard, score, b'"score": ' + number), inbox)
+            for number in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b"9" * 40)
+        ),
+        (dashboard, _replaced(inbox, b'"pending": 0', b'"pending": NaN')),
+        (_replaced(dashboard, b'"capacity": 64', b'"capacity": 65'), inbox),
+        (_replaced(dashboard, b'"capacity": 64', b'"capacity": true'), inbox),
+        (_replaced(dashboard, b'"items": []', b'"items": {}'), inbox),
+        (_replaced(dashboard, b'"items": []', b'"extra": 1, "items": []'), inbox),
+        (b"[]", inbox),
+        (dashboard, b"[]"),
+    ]
+    codecs: tuple[LossCurveCodec | None, ...] = (None, loss_curve_inbox)
+    for changed_dashboard, changed_inbox in cases:
+        for codec in codecs:
+            with pytest.raises(LossCurveError, match="malformed") as exc_info:
+                check_public_files(changed_dashboard, page, changed_inbox, codec=codec)
+            assert SECRET_KEY not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize("series", [{}, [1], [{}], [{"points": {}}], [{"points": "abc"}]])
+def test_public_files_need_series_with_point_arrays(tmp_path: Path, series: object) -> None:
+    dashboard, page, inbox = _public_files(tmp_path)
+    payload = json.loads(dashboard)
+    payload["dashboard"]["series"] = series
+    with pytest.raises(LossCurveError, match="malformed"):
+        check_public_files(json.dumps(payload).encode(), page, inbox)
+
+
+def test_codec_refuses_public_files_that_only_look_right(tmp_path: Path) -> None:
+    dashboard, page, inbox = _public_files(tmp_path)
+    # The outer structure is fine, so only the codec schema can refuse these.
+    bad_point = _replaced(dashboard, b'"score": 1.895', b'"score": "fast"')
+    check_public_files(bad_point, page, inbox)
+    with pytest.raises(LossCurveError, match="does not verify"):
+        check_public_files(bad_point, page, inbox, codec=loss_curve_inbox)
+    wrong_origin = _replaced(inbox, b'"origin": "dashboard"', b'"origin": "elsewhere"')
+    check_public_files(dashboard, page, wrong_origin)
+    with pytest.raises(LossCurveError, match="does not match its own data"):
+        check_public_files(dashboard, page, wrong_origin, codec=loss_curve_inbox)
+    wrong_page = page + b"\n"
+    check_public_files(dashboard, wrong_page, inbox)
+    with pytest.raises(LossCurveError, match="does not match its own data"):
+        check_public_files(dashboard, wrong_page, inbox, codec=loss_curve_inbox)
+
+
+def test_mission_bundle_with_a_loss_curve_needs_the_codec_to_verify(tmp_path: Path) -> None:
+    mission_src = tmp_path / "mission.json"
+    _write_canonical_mission(mission_src)
+    out = tmp_path / "site"
+    export_static_frontier(
+        _seed_ledger(tmp_path / "ledger"),
+        out,
+        loss_curve_dir=_export_loss_curve(tmp_path),
+        loss_curve_codec=loss_curve_inbox,
+        mission_path=mission_src,
+        mission_codec=mission_control,
+    )
+    assert verify_static_bundle(out, loss_curve_codec=loss_curve_inbox) == []
+    assert verify_static_bundle(out, loss_curve_codec=None) == [
+        "loss-curve: cannot be verified without a loss_curve_codec"
+    ]
+
+
+type _Change = Callable[[dict[str, Any], dict[str, bytes]], bytes | None]
+
+
+def _tampered_dvr(source: DvrSource, change: _Change) -> DvrSource:
+    """A codec that vouches for a manifest and artifacts which ``change`` has edited.
+
+    ``change`` may return the exact manifest bytes to use instead.
+    """
+    real = flusher.load_and_verify_bundle(source.directory, source.run_id)
+    artifacts = dict(real.artifacts)
+    manifest = json.loads(artifacts["manifest.json"])
+    raw = change(manifest, artifacts)
+    artifacts["manifest.json"] = json.dumps(manifest).encode() if raw is None else raw
+    verified = SimpleNamespace(artifacts=artifacts, events=real.events, keyframes=real.keyframes)
+
+    class Codec:
+        def load_and_verify_bundle(self, bundle_dir: Path | str, run_id: str) -> Any:
+            return verified
+
+    return DvrSource(Codec(), source.directory, manifest["run_id"])
+
+
+def test_replay_from_a_lying_codec_is_refused(tmp_path: Path) -> None:
+    run_id, manifest_sha, _ = _flush_dvr(tmp_path / "dvr")
+    source = DvrSource(flusher, tmp_path / "dvr", run_id)
+    exhibit = _sample_exhibit(dvr_manifest_sha256=manifest_sha, signature_check=UNVERIFIED)
+
+    def move(path: str) -> _Change:
+        def change(manifest: dict[str, Any], artifacts: dict[str, bytes]) -> None:
+            ref = manifest["chunks"][0]
+            artifacts[path] = artifacts.pop(ref["path"])
+            ref["path"] = path
+
+        return change
+
+    def repeat(manifest: dict[str, Any], artifacts: dict[str, bytes]) -> None:
+        manifest["chunks"].append(manifest["chunks"][0])
+
+    def miscount(manifest: dict[str, Any], artifacts: dict[str, bytes]) -> None:
+        manifest["keyframes"][0]["bytes"] += 1
+
+    def rename_run(name: str) -> _Change:
+        return lambda manifest, artifacts: manifest.update(run_id=name)
+
+    def append(suffix: str) -> _Change:
+        return lambda manifest, artifacts: (json.dumps(manifest)[:-1] + suffix).encode()
+
+    honest = _tampered_dvr(source, lambda manifest, artifacts: None)
+    assert build_public_exhibit(exhibit, dvr=honest).replay_publishable
+    changes = [
+        *(move(p) for p in ("../../../escape", "/tmp/escape", "chunks/../x", "chunks/a\0b", "")),
+        repeat,
+        miscount,
+        *(rename_run(name) for name in ("..", "../up", "a..b", "", "a/b")),
+        append(', "run_id": "' + run_id + '"}'),
+        append(', "extra": NaN}'),
+    ]
+    for change in changes:
+        lying = _tampered_dvr(source, change)
+        with pytest.raises(StaticExportError, match="DVR bundle"):
+            export_public_exhibit(exhibit, tmp_path / "site" / "out", dvr=lying)
+    assert not (tmp_path / "site").exists()
+
+
+@pytest.mark.parametrize("rel", ["", "/abs", "../up", "a/../b", "./a", "a//b", "a/", "a\0b"])
+def test_staging_refuses_unsafe_relative_paths(tmp_path: Path, rel: str) -> None:
+    parent = tmp_path / "parent"
+    with pytest.raises(StaticExportError, match="plain relative path"):
+        publish_new_directory({"ok.txt": b"ok", rel: b"bad"}, parent / "out")
+    assert list(parent.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [parent]
+
+
+def test_public_mission_page_and_data_pass_the_public_leak_gate(tmp_path: Path) -> None:
+    ledger = _seed_ledger(tmp_path / "ledger")
+    mission_src = tmp_path / "mission.json"
+    _write_canonical_mission(mission_src)
+    title = "Run on robot-swarm-3 (203.0.113.42)"
+    out = tmp_path / "site"
+    with pytest.raises(StaticExportLeakError) as exc_info:
+        export_static_frontier(
+            ledger, out, title=title, mission_path=mission_src, mission_codec=mission_control
+        )
+    shown = "".join(traceback.format_exception(exc_info.value))
+    assert "robot-swarm-3" not in shown
+    assert "203.0.113.42" not in shown
+    assert not out.exists()
+    with pytest.raises(StaticExportLeakError):
+        export_static_frontier(
+            ledger,
+            out,
+            title=title,
+            loss_curve_dir=_export_loss_curve(tmp_path),
+            loss_curve_codec=loss_curve_inbox,
+            public_loss_curve=True,
+        )
+    assert not out.exists()
+
+    # A private bundle may hold the title. Adding a mission to it by hand is still caught.
+    export_static_frontier(ledger, out, title=title)
+    assert verify_static_bundle(out) == []
+    mission = mission_src.read_bytes()
+    (out / MISSION_FILE).write_bytes(mission)
+    manifest = json.loads((out / MANIFEST_FILE).read_bytes())
+    manifest["files"][MISSION_FILE] = {"bytes": len(mission), "sha256": _sha256_bytes(mission)}
+    (out / MANIFEST_FILE).write_text(json.dumps(manifest), encoding="utf-8")
+    problems = verify_static_bundle(out)
+    assert any("private_hostname" in problem for problem in problems)
+    assert "robot-swarm-3" not in "".join(problems)
+
+
+def test_symlinks_are_not_followed_when_optional_files_are_looked_up(tmp_path: Path) -> None:
+    mission_src = tmp_path / "mission.json"
+    _write_canonical_mission(mission_src)
+    site = tmp_path / "site"
+    export_static_frontier(
+        _seed_ledger(tmp_path / "ledger"),
+        site,
+        mission_path=mission_src,
+        mission_codec=mission_control,
+    )
+    (site / "data").rename(tmp_path / "moved")
+    os.symlink(tmp_path / "moved", site / "data")
+    problems = verify_static_bundle(site)
+    assert "data: symlink inside bundle" in problems
+    # The file behind the link is not part of the expected set.
+    assert not any(MISSION_FILE in problem for problem in problems)
+
+    exhibit = _sample_exhibit(dvr_manifest_sha256=None, signature_check=UNVERIFIED, with_seq=False)
+    out = tmp_path / "exhibit"
+    export_public_exhibit(exhibit, out)
+    for target in (tmp_path / "absent", mission_src):
+        os.symlink(target, out / "vocabulary.json")
+        with pytest.raises(StaticExportError, match="unreadable"):
+            load_public_exhibit(out, flusher)
+        (out / "vocabulary.json").unlink()
+    (out / "vocabulary.json").write_bytes(b" " * (MAX_VOCABULARY_BYTES + 1))
+    with pytest.raises(StaticExportError, match="unreadable"):
+        load_public_exhibit(out, flusher)
+
+
+@pytest.mark.parametrize("pattern", ["manifest.json", "chunks/*.gz", "keyframes/*.gz"])
+def test_changed_interior_byte_of_a_dvr_file_is_refused(tmp_path: Path, pattern: str) -> None:
+    run_id, manifest_sha, vocab = _flush_dvr(tmp_path / "dvr")
+    exhibit = _sample_exhibit(dvr_manifest_sha256=manifest_sha, signature_check=UNVERIFIED)
+    out = tmp_path / "out"
+    bundle = export_public_exhibit(
+        exhibit, out, dvr=DvrSource(flusher, tmp_path / "dvr", run_id), vocabulary=vocab
+    )
+    targets = sorted((out / "dvr" / "runs" / run_id).glob(pattern))
+    assert targets
+    for target in targets:
+        clean = target.read_bytes()
+        # Byte 4 is the gzip timestamp, which decompression ignores.
+        for index in (4, len(clean) // 3, len(clean) // 2, len(clean) - 9):
+            _flip_byte(target, index)
+            with pytest.raises(StaticExportError):
+                load_public_exhibit(out, flusher)
+            target.write_bytes(clean)
+    assert load_public_exhibit(out, flusher) == bundle
 
 
 def test_public_export_files_have_no_em_dash() -> None:

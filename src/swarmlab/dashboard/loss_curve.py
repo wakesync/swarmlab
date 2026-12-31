@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ MAX_DASHBOARD_HTML_BYTES: Final = 32 * 1024 * 1024
 MAX_INBOX_BYTES: Final = 8 * 1024 * 1024
 MAX_PUBLIC_POINTS_PER_SERIES: Final = 512
 MAX_PUBLIC_POINTS: Final = 2048
+MAX_PUBLIC_INBOX_CAPACITY: Final = 64
+_MAX_JSON_INT: Final = 2**63 - 1
 # Copied from the source dashboard. Anything else, the inbox above all, keeps its empty default.
 _PUBLIC_FIELDS: Final = ("title", "source", "as_of", "series")
 _EMPTY_DERIVED_INBOX: Final[dict[str, object]] = {
@@ -52,6 +55,15 @@ _EMPTY_DERIVED_INBOX: Final[dict[str, object]] = {
     "pending": 0,
     "pending_cost_usd_micros": 0,
 }
+
+_DASHBOARD_FILE_FIELDS: Final = frozenset({"dashboard", "derived", "schema"})
+_DASHBOARD_FIELDS: Final = frozenset({*_PUBLIC_FIELDS, "inbox"})
+_DERIVED_FIELDS: Final = frozenset({"inbox", "series"})
+_INBOX_FIELDS: Final = frozenset({"capacity", "items"})
+_INBOX_VIEW_FIELDS: Final = frozenset({"as_of", "derived", "inbox", "origin", "schema"})
+_SERIES_FIELDS: Final = frozenset(
+    {"ablation_group", "metric", "model_version", "points", "run_kind", "series_id"}
+)
 
 # The page allows its own inline style and script by hash, and nothing else.
 _HASH = r"'sha256-[A-Za-z0-9+/]{43}='"
@@ -96,6 +108,59 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _finite_float(text: str) -> float:
+    # A literal such as 1e999 is valid JSON, but Python reads it as infinity.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
+
+
+def _bounded_int(text: str) -> int:
+    value = int(text)
+    if abs(value) > _MAX_JSON_INT:
+        raise ValueError("integer out of range")
+    return value
+
+
+def _no_constant(_name: str) -> object:
+    raise ValueError("non-finite number")
+
+
+def loads_strict(data: bytes) -> object:
+    """Parse UTF-8 JSON. Duplicate keys and numbers that are not finite are a ``ValueError``."""
+    return cast(
+        object,
+        json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_no_constant,
+            parse_float=_finite_float,
+            parse_int=_bounded_int,
+        ),
+    )
+
+
+def _object(value: object, allowed: frozenset[str]) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("expected an object")
+    fields = cast(dict[str, object], value)
+    if not fields.keys() <= allowed:
+        raise ValueError("unexpected field")
+    return fields
+
+
+def _array(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError("expected an array")
+    return cast(list[object], value)
+
+
+def _same_json(first: object, second: object) -> bool:
+    # Python says that 0 == False, JSON does not.
+    return json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
 def _inbox_json(rendered: str, origin: str) -> bytes:
     payload = json.loads(rendered)
     view = {
@@ -115,9 +180,10 @@ def verify_view(codec: LossCurveCodec, dashboard_json: bytes, page: bytes) -> Lo
         board = codec.load_dashboard_json(text)
         expected = codec.render_dashboard_html(board)
         inbox = _inbox_json(text, "dashboard")
-    except Exception as exc:
-        # The input is untrusted and the codec is injected, so any failure is a refusal.
-        raise LossCurveError(f"{DASHBOARD_JSON} does not verify") from exc
+    except Exception:
+        # The input is untrusted and the codec is injected, so any failure is a refusal. Its
+        # error can hold the input, so it is not chained. The same holds for every error below.
+        raise LossCurveError(f"{DASHBOARD_JSON} does not verify") from None
     if expected.encode() != page:
         raise LossCurveError(f"{DASHBOARD_HTML} does not match {DASHBOARD_JSON}")
     policies = _CSP_META.findall(expected)
@@ -131,7 +197,7 @@ def verify_view(codec: LossCurveCodec, dashboard_json: bytes, page: bytes) -> Lo
 def verify_inbox(codec: LossCurveCodec, data: bytes) -> bytes:
     """Validate one ``DecisionInbox`` object and return its public JSON view."""
     try:
-        raw: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+        raw = loads_strict(data)
         if not isinstance(raw, dict):
             raise ValueError("expected an object")
         # An empty board around the inbox gets the codec's validation, leak check and digests.
@@ -143,8 +209,8 @@ def verify_inbox(codec: LossCurveCodec, data: bytes) -> bytes:
         }
         board = codec.LossCurveDashboard.model_validate_json(json.dumps(shell), strict=True)
         return _inbox_json(codec.render_dashboard_json(board), "inbox_file")
-    except Exception as exc:
-        raise LossCurveError("the decision inbox does not verify") from exc
+    except Exception:
+        raise LossCurveError("the decision inbox does not verify") from None
 
 
 def read_view(codec: LossCurveCodec, directory: Path) -> LossCurveView:
@@ -167,32 +233,63 @@ def read_public_view(codec: LossCurveCodec, directory: Path) -> LossCurveView:
         )
         public_json = codec.render_dashboard_json(public).encode()
         public_page = codec.render_dashboard_html(public).encode()
-    except Exception as exc:
-        raise LossCurveError("the public dashboard cannot be built") from exc
+    except Exception:
+        raise LossCurveError("the public dashboard cannot be built") from None
     view = verify_view(codec, public_json, public_page)
-    check_public_files(view.dashboard_json, view.page, view.inbox_json)
+    check_public_files(view.dashboard_json, view.page, view.inbox_json, codec=codec)
     return view
 
 
-def check_public_files(dashboard_json: bytes, page: bytes, inbox_json: bytes) -> None:
-    """Require an empty inbox, bounded series and no private text in the three public files."""
+def check_public_files(
+    dashboard_json: bytes,
+    page: bytes,
+    inbox_json: bytes,
+    *,
+    codec: LossCurveCodec | None = None,
+) -> None:
+    """Require an empty inbox, bounded series and no private text in the three public files.
+
+    With ``codec`` both JSON files must also be exactly what the codec writes for their data.
+    Without it only their outer structure is checked.
+    """
     try:
-        payload = json.loads(dashboard_json)
-        view = json.loads(inbox_json)
-        inbox = payload["dashboard"]["inbox"]
-        derived = payload["derived"]["inbox"]
-        empty = inbox["items"] == [] and derived == _EMPTY_DERIVED_INBOX
-        same = view["inbox"] == inbox and view["derived"] == derived
-        counts = [len(series["points"]) for series in payload["dashboard"]["series"]]
+        payload = _object(loads_strict(dashboard_json), _DASHBOARD_FILE_FIELDS)
+        view = _object(loads_strict(inbox_json), _INBOX_VIEW_FIELDS)
+        dashboard = _object(payload["dashboard"], _DASHBOARD_FIELDS)
+        derived = _object(payload["derived"], _DERIVED_FIELDS)["inbox"]
+        inbox = _object(dashboard["inbox"], _INBOX_FIELDS)
+        capacity = inbox["capacity"]
+        if type(capacity) is not int or not 1 <= capacity <= MAX_PUBLIC_INBOX_CAPACITY:
+            raise ValueError("inbox capacity out of range")
+        empty = not _array(inbox["items"]) and _same_json(derived, _EMPTY_DERIVED_INBOX)
+        same = _same_json(view["inbox"], inbox) and _same_json(view["derived"], derived)
+        counts = [
+            len(_array(_object(series, _SERIES_FIELDS)["points"]))
+            for series in _array(dashboard["series"])
+        ]
         text = page.decode("utf-8")
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
-        raise LossCurveError("the public dashboard is malformed") from exc
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise LossCurveError("the public dashboard is malformed") from None
     if not empty or not same:
         raise LossCurveError("the public decision inbox is not empty")
     if max(counts, default=0) > MAX_PUBLIC_POINTS_PER_SERIES or sum(counts) > MAX_PUBLIC_POINTS:
         raise LossCurveError("the public dashboard has too many points")
     for public in (payload, view, text):
         assert_public_safe(public)
+    if codec is not None:
+        try:
+            board = codec.load_dashboard_json(dashboard_json.decode("utf-8"))
+            rendered = codec.render_dashboard_json(board)
+            rendered_page = codec.render_dashboard_html(board)
+            exact = (
+                rendered.encode() == dashboard_json
+                and rendered_page.encode() == page
+                and _inbox_json(rendered, "dashboard") == inbox_json
+            )
+        except Exception:
+            raise LossCurveError("the public dashboard does not verify") from None
+        if not exact:
+            raise LossCurveError("the public dashboard does not match its own data")
 
 
 def _read_export(directory: Path) -> tuple[bytes, bytes]:
@@ -203,8 +300,8 @@ def _read_export(directory: Path) -> tuple[bytes, bytes]:
                 read_at(fd, (DASHBOARD_JSON,), MAX_DASHBOARD_JSON_BYTES),
                 read_at(fd, (DASHBOARD_HTML,), MAX_DASHBOARD_HTML_BYTES),
             )
-    except (OSError, ValueError) as exc:
-        raise LossCurveError("the loss-curve export cannot be read") from exc
+    except (OSError, ValueError):
+        raise LossCurveError("the loss-curve export cannot be read") from None
 
 
 def _digest(*parts: bytes) -> tuple[bytes, ...]:
@@ -250,8 +347,8 @@ class LossCurveSource:
             try:
                 with open_directory(path.parent) as fd:
                     data = read_at(fd, (path.name,), MAX_INBOX_BYTES)
-            except (OSError, ValueError) as exc:
-                raise LossCurveError("the decision inbox cannot be read") from exc
+            except (OSError, ValueError):
+                raise LossCurveError("the decision inbox cannot be read") from None
             key = _digest(data)
             if self._inbox is None or self._inbox[0] != key:
                 self._inbox = (key, verify_inbox(self._codec, data))

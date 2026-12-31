@@ -17,14 +17,14 @@ in. The module ``swarmlab.telemetry.flusher`` satisfies :class:`DvrCodec` as it 
   not say which receipt belongs to a verdict, so a player must not have to guess.
 - ``checked_by: publisher`` needs the original signed Witness envelopes. They hold private node
   details, so they are checked here and never copied. A reader cannot repeat that check and has to
-  trust the publisher for it.
+  trust the publisher for it. Every envelope must come from a sealed sandbox, all of them must
+  cover the same source and command, and reruns on several nodes need as many Witness nodes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -56,6 +56,7 @@ from swarmlab.contracts.models import (
 )
 from swarmlab.contracts.witness_output import observe_verifier_output
 from swarmlab.dashboard.bounded_io import open_directory, read_at
+from swarmlab.dashboard.loss_curve import loads_strict
 from swarmlab.dashboard.public_bundle import check_directory, seal
 from swarmlab.dashboard.static_export import (
     StaticExportError,
@@ -85,6 +86,10 @@ DVR_MANIFEST: Final = "manifest.json"
 SUMMARY_ONLY: Final = "summary_only"
 _HEX64_RE: Final = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _HEX128_RE: Final = re.compile(r"^[0-9a-f]{128}$", re.ASCII)
+# The path forms of the DVR schema. None of them allows a separator or dot segment in a name.
+_RUN_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
+_CHUNK_PATH_RE: Final = re.compile(r"chunks/[0-9]{6}-[0-9a-f]{64}\.ndjson\.gz", re.ASCII)
+_KEYFRAME_PATH_RE: Final = re.compile(r"keyframes/[0-9]{6}-[0-9a-f]{64}\.json\.gz", re.ASCII)
 _DIR_NOFOLLOW_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
 # Witness keys are not pinned yet and browsers cannot see the signed envelope, so a public
@@ -188,9 +193,27 @@ def _sha(text: str) -> str:
 def check_witness_evidence(evidence: WitnessEvidence, patch_sha256: str) -> WitnessOutcome:
     """Verify both signatures of one envelope for ``patch_sha256`` and return its outcome.
 
-    A valid signature can cover a failed run, so read the outcome. An error never repeats
-    envelope content.
+    The signed run must have used a sealed sandbox. A valid signature can cover a failed run, so
+    read the outcome. An error never repeats envelope content.
     """
+    return _verify_evidence(evidence, patch_sha256)[1]
+
+
+def _is_sealed(envelope: _Envelope) -> bool:
+    run = envelope.runner
+    return (
+        envelope.security_acceptance
+        and run.firecracker_rc == 0
+        and run.network_mode == "none"
+        and run.rootfs_read_only
+        and run.guest_uid > 0
+        and run.network_interfaces == 0
+    )
+
+
+def _verify_evidence(
+    evidence: WitnessEvidence, patch_sha256: str
+) -> tuple[_Envelope, WitnessOutcome]:
     try:
         envelope = _Envelope.model_validate(dict(evidence.envelope))
         run = envelope.runner
@@ -274,7 +297,9 @@ def check_witness_evidence(evidence: WitnessEvidence, patch_sha256: str) -> Witn
         raise StaticExportError("a Witness envelope is for another key, patch or command")
     if not signed:
         raise StaticExportError("a Witness envelope has no valid signature")
-    return observed.outcome
+    if not _is_sealed(envelope):
+        raise StaticExportError("a Witness envelope is not from a sealed sandbox")
+    return envelope, observed.outcome
 
 
 def _check_signature_claim(exhibit: ExhibitDocument, evidence: Sequence[WitnessEvidence]) -> None:
@@ -282,14 +307,33 @@ def _check_signature_claim(exhibit: ExhibitDocument, evidence: Sequence[WitnessE
         if evidence:
             raise StaticExportError("the exhibit ignores its Witness envelopes")
         return
+    envelopes: list[_Envelope] = []
     for item in evidence:
+        envelope, outcome = _verify_evidence(item, exhibit.patch_sha256)
         # The public exhibit has no field for a failed rerun, so it must not hide one.
-        if check_witness_evidence(item, exhibit.patch_sha256) != "pass":
+        if outcome != "pass":
             raise StaticExportError("a Witness envelope reports a run that did not pass")
+        envelopes.append(envelope)
+    if len({envelope.request_nonce for envelope in envelopes}) != len(envelopes):
+        raise StaticExportError("two Witness envelopes share one request nonce")
     # Every rerun is shown as checked, so each one needs an envelope of its own.
-    reruns = sum(stage.kind == "rerun" for stage in exhibit.stages)
-    if len({str(item.envelope["request_nonce"]) for item in evidence}) < max(1, reruns):
+    reruns = [stage for stage in exhibit.stages if stage.kind == "rerun"]
+    if len(envelopes) < max(1, len(reruns)):
         raise StaticExportError("a publisher check needs one Witness envelope for each rerun")
+    # The public aliases cannot be compared with the private names, but their number can.
+    aliases = {stage.node for stage in reruns if stage.node is not None}
+    nodes = {envelope.node for envelope in envelopes if envelope.node}
+    daemons = {
+        (envelope.node, envelope.daemon_id)
+        for envelope in envelopes
+        if envelope.node and envelope.daemon_id
+    }
+    if len(nodes) < len(aliases) or len(daemons) < len(aliases):
+        raise StaticExportError("the reruns name more nodes than the Witness envelopes")
+    if not all(envelope.base_sha and envelope.verify_cmd_sha256 for envelope in envelopes) or (
+        len({(envelope.base_sha, envelope.verify_cmd_sha256) for envelope in envelopes}) != 1
+    ):
+        raise StaticExportError("the Witness envelopes do not share one source and command")
 
 
 # DVR replay ----------------------------------------------------------------
@@ -331,19 +375,49 @@ def _check_replay_text(documents: Iterable[object]) -> None:
                 raise PublicLeakError([LeakFinding(f.rule, DVR_DIR) for f in findings])
 
 
+def _references(entries: object, pattern: re.Pattern[str]) -> list[dict[str, Any]]:
+    """Read one reference list of a DVR manifest. Every path must have its fixed safe form."""
+    if not isinstance(entries, list):
+        raise ValueError("expected an array")
+    refs: list[dict[str, Any]] = []
+    for entry in cast(list[object], entries):
+        if not isinstance(entry, dict):
+            raise ValueError("expected an object")
+        ref = cast(dict[str, Any], entry)
+        path = ref.get("path")
+        if not isinstance(path, str) or not pattern.fullmatch(path):
+            raise ValueError("unsafe artifact path")
+        refs.append(ref)
+    return refs
+
+
 def _read_replay(source: DvrSource) -> _Replay:
+    # The codec is injected, so its result is checked again before a path or byte is used.
     try:
         verified = source.codec.load_and_verify_bundle(source.directory, source.run_id)
         artifacts = dict(cast(Mapping[str, bytes], verified.artifacts))
-        manifest = json.loads(artifacts[DVR_MANIFEST])
+        manifest = cast(dict[str, Any], loads_strict(artifacts[DVR_MANIFEST]))
         level = manifest["detail_level"]
-        refs = {ref["path"]: ref["sha256"] for ref in manifest["chunks"] + manifest["keyframes"]}
-        intact = artifacts.keys() == {DVR_MANIFEST, *refs} and all(
-            hashlib.sha256(artifacts[path]).hexdigest() == digest for path, digest in refs.items()
+        refs = [
+            *_references(manifest["chunks"], _CHUNK_PATH_RE),
+            *_references(manifest["keyframes"], _KEYFRAME_PATH_RE),
+        ]
+        paths = {ref["path"] for ref in refs}
+        intact = (
+            len(paths) == len(refs)
+            and artifacts.keys() == {DVR_MANIFEST, *paths}
+            and all(
+                type(ref["bytes"]) is int
+                and ref["bytes"] == len(artifacts[ref["path"]])
+                and ref["sha256"] == hashlib.sha256(artifacts[ref["path"]]).hexdigest()
+                for ref in refs
+            )
         )
         events = [event.model_dump(mode="json") for event in verified.events]
         keyframes = [keyframe.model_dump(mode="json") for keyframe in verified.keyframes]
         digest, run_id = str(manifest["manifest_sha256"]), str(manifest["run_id"])
+        if not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
+            raise ValueError("unsafe run_id")
         seqs = frozenset(int(event["seq"]) for event in events)
         names = frozenset(
             (name, str(event["payload"][name]))
@@ -466,9 +540,10 @@ def load_public_exhibit(root: Path, codec: DvrCodec) -> PublicExhibitBundle:
     try:
         with open_directory(root) as directory:
             exhibit_json = read_at(directory, (EXHIBIT_FILE,), MAX_EXHIBIT_BYTES)
-            vocabulary_json = None
-            if os.path.lexists(root / VOCABULARY_FILE):
+            try:
                 vocabulary_json = read_at(directory, (VOCABULARY_FILE,), MAX_VOCABULARY_BYTES)
+            except FileNotFoundError:
+                vocabulary_json = None
             exhibit = parse_exhibit_document(exhibit_json)
             vocabulary = (
                 None if vocabulary_json is None else parse_public_vocabulary(vocabulary_json)
