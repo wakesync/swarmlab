@@ -399,17 +399,45 @@ def parse_usd(value: str) -> Decimal:
         raise argparse.ArgumentTypeError("invalid decimal") from None
 
 
+def parse_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid seconds") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("invalid seconds")
+    return seconds
+
+
+def parse_requests(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid request count") from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--seconds", type=float, default=0)
+    parser.add_argument("--seconds", type=parse_seconds, default=0)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--allow-live", action="store_true")
     parser.add_argument("--max-live-usd", type=parse_usd, default=Decimal(0))
-    parser.add_argument("--max-live-requests", type=int, default=0)
+    parser.add_argument("--max-live-requests", type=parse_requests, default=0)
     parser.add_argument("--approval-receipt", type=Path)
     args = parser.parse_args(argv)
     if args.allow_live or args.max_live_usd or args.max_live_requests or args.approval_receipt:
         parser.error("live disabled: no trusted pricing, quotas or transport configured")
+    if args.output:
+        try:
+            with sb.output_directory(args.output) as directory:
+                try:
+                    os.stat(args.output.name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    parser.error("receipt output already exists")
+        except (OSError, ValueError):
+            parser.error("invalid receipt output")
     receipt = soak(args.seconds)
     if args.output:
         write_receipt(args.output, receipt)

@@ -417,3 +417,62 @@ def test_canonical_types() -> None:
     for value in ([1], 1, {"controls": [{Key("passed"): True}]}):
         with pytest.raises(ValueError):
             sc.canonical(value)
+
+
+def test_bounded_control_records() -> None:
+    module = sc.gw._load_mock_upstream_module()
+    server = module.MockPoolUpstreamServer
+    instances: list[Any] = []
+
+    def bounded(config: Any, **kwargs: Any) -> Any:
+        assert kwargs.pop("max_request_records") == 1024
+        mock = server(config, max_request_records=2, **kwargs)
+        instances.append(mock)
+        return mock
+
+    with patch.object(module, "MockPoolUpstreamServer", bounded):
+        result = sc.gw.offline_control(4, 0, Mock())
+    mock = instances[0]
+    assert result["oracle_passed"] and not result["extra_calls"] and not result["double_charged"]
+    assert len(mock.records()) == 2
+    assert mock.request_count == mock.billed_requests == 17 + 4 + 4  # probe, oracle, clients
+    assert mock.total_prompt_tokens == mock.request_count * mock.config.prompt_tokens
+    assert mock.total_completion_tokens == mock.request_count * mock.config.completion_tokens
+    assert mock.total_tokens == mock.total_prompt_tokens + mock.total_completion_tokens
+
+
+def test_gateway_599() -> None:
+    send = sc.gw.send_gateway_turn
+
+    def timeout(*args: Any, **kwargs: Any) -> Any:
+        return replace(send(*args, **kwargs), status_code=599, latency_ms=3210.5)
+
+    with patch.object(sc.gw, "send_gateway_turn", timeout):
+        receipt = sc.soak()
+    assert not receipt["passed"] and len(receipt["stages"]) == 1
+    assert receipt["controls"][0]["censored_ms"] == [3210]
+    assert len(receipt["stages"][0]["cleanup"]) == 6
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--seconds", "private-canary"),
+        ("--seconds", "nan"),
+        ("--seconds", "-1"),
+        ("--max-live-requests", "private-canary"),
+    ],
+)
+def test_invalid_numbers(flag: str, value: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as err:
+        sc.main([flag, value])
+    assert err.value.code == 2 and "private-canary" not in capsys.readouterr().err
+
+
+def test_existing_output_preflight(tmp_path: Path) -> None:
+    path = tmp_path / "receipt"
+    path.touch()
+    with patch.object(sc, "soak") as soak, pytest.raises(SystemExit) as err:
+        sc.main(["--output", str(path)])
+    assert err.value.code == 2
+    soak.assert_not_called()

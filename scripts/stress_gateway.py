@@ -2161,7 +2161,10 @@ def offline_control(
 
     with (
         mock.MockPoolUpstreamServer(
-            mock.MockPoolUpstreamConfig(), gate_event=release, on_request_started=on_start
+            mock.MockPoolUpstreamConfig(),
+            max_request_records=1024,
+            gate_event=release,
+            on_request_started=on_start,
         ) as upstream,
         InferenceGatewayServer(
             InferenceGatewayConfig(
@@ -2246,7 +2249,7 @@ def offline_control(
             stats.total_completion_tokens - upstream.total_completion_tokens
         )
         return dict(
-            oracle_passed=oracle.passed,
+            oracle_passed=oracle.passed and upstream.billed_requests == upstream.request_count,
             pending_status=pending,
             evicted_status=evicted,
             conflict_status=oracle.conflict_status_code,
