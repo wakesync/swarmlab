@@ -834,6 +834,7 @@ _LEDGER_REASONS = (
     "ledger database busy",
     "ledger database unavailable",
     "invalid ledger database",
+    "invalid quorum stop record",
 )
 # These hold only a path or a limit, never a value from the database.
 _LEDGER_PLAIN = (
@@ -918,8 +919,6 @@ def _safe_error(
     kind = next((known for known in kinds if isinstance(exc, known)), ValueError)
     if isinstance(exc, LedgerError | LedgerDatabaseError):
         return kind(_ledger_reason(str(exc), secrets))
-    if str(exc).startswith("invalid literal for int()"):  # The position of a ledger stop.
-        return kind("a stored number is not an integer")
     return kind(redact_secrets(str(exc), secrets))
 
 

@@ -46,6 +46,8 @@ from swarmlab.contracts.ledger import (
 )
 from swarmlab.contracts.ledger_db import (
     DB_NAME,
+    MAX_LEDGER_BYTES,
+    MAX_RECORD_BYTES,
     SCHEMA,
     SCHEMA_VERSION,
     STARTUP_LOCK_TIMEOUT_S,
@@ -61,9 +63,6 @@ RELAY_DIR = "relay"
 ARTIFACT_DIRS = ("trajectories", "transcripts")
 # Per directory on import, per table on export.
 MAX_ENTRIES: Final[int] = 1_000_000
-MAX_RECORD_BYTES: Final[int] = 64 * 1024 * 1024
-# An import and an export both hold the whole ledger in memory.
-MAX_LEDGER_BYTES: Final[int] = 4 * 1024 * 1024 * 1024
 MAX_ARTIFACT_DEPTH: Final[int] = 16
 MAX_TIMEOUT_S: Final[float] = 86_400.0
 _BATCHES = TypeAdapter(list[list[str]])
