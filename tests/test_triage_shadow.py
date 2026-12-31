@@ -402,6 +402,33 @@ def test_unsupported_evidence_trains_nothing(level: EvidenceLevel, kind: str) ->
     assert (model.excluded_pass_attempts, model.receipts_seen) == (1, 2)
 
 
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, EvidenceLevel.VERIFIED_ORACLE])
+@pytest.mark.parametrize("moved", ["patch", "command", "base", "blank base", None])
+def test_a_foreign_receipt_wins_no_trusted_frontier(
+    level: EvidenceLevel, moved: str | None
+) -> None:
+    (a, other), _ = _history(2)
+    problem, signed_for, base = _PROBLEM, a, _BASE
+    if moved == "patch":
+        signed_for = other
+    elif moved == "command":
+        verifier = _PROBLEM.verifier.model_copy(update={"command": ("another",)})
+        problem = _PROBLEM.model_copy(update={"verifier": verifier})
+    elif moved is not None:
+        base = "f" * 40 if moved == "base" else " " * 7
+    draft = _receipt(a, 50, level).model_copy(update={"replayed_from_base_sha": base})
+    foreign = sign_receipt(draft, problem, signed_for, hostile=(REJECT_CMD,))
+    later = _signed(a, 5).model_copy(update={"verified_at": _START + timedelta(days=1)})
+    alone = compute_trusted_frontier(_PROBLEM, [a, other], [foreign])
+    both = compute_trusted_frontier(_PROBLEM, [a, other], [foreign, later])
+    if moved is None:
+        assert alone.best_metric == both.best_metric == 50
+        return
+    assert (alone.best_metric, alone.best_attempt_id, alone.passed_attempts) == (0, None, 0)
+    # It also does not hide the honest receipt of the same attempt.
+    assert (both.best_metric, both.best_attempt_id) == (5, a.attempt_id)
+
+
 @pytest.mark.parametrize("kind", [k for k in SandboxKind if k != "openswarm_firecracker"])
 def test_only_firecracker_receipts_train(kind: SandboxKind) -> None:
     a, _ = _history(2)

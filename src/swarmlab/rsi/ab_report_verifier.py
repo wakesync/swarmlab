@@ -1,5 +1,11 @@
 """Audit closed Phase 1 directories, not Witness signatures or experimental provenance.
 
+The input holds no receipts, so every score here is unverified telemetry, whatever
+evidence level it states. The verdict is INCONCLUSIVE or REFUSED, never a verified win
+or tie. If the records agree and the tests below pass, telemetry_outcome says
+UNVERIFIED_WIN or UNVERIFIED_TIE. In this text a win or TIE means only that outcome.
+A leg without a recorded evidence level or acceptance has no score.
+
 The external runner and write_report are not in this repository. The compact
 schema uses stop_reason=verified; FleetRunner instead joins submitted legs to
 oracle.verdict by attempt_id and scores the verified candidate median. An
@@ -84,9 +90,13 @@ Evidence contract for a win:
   from the completion usage, or write unknown without a cost.
   Trust completeness: calls that were neither emitted nor booked on a leg
   cannot be checked, nor can the model behind a referee charge that names none.
-  Writer prerequisite: FleetRunner does not yet write either name on llm.turn,
-  or judge_calls, cost_usd and cost_source on referee events. Until it does, its
-  recordings cannot certify a win or TIE. Earlier recordings never can.
+  Writer: FleetRunner writes both names on llm.turn only if the reply names one
+  identical model without doubt. They stay absent if a name is missing, a
+  placeholder or a tier, if the names differ, or if the reply is disputed. A
+  failed model check is written as provider_model_verified false. Its referee
+  events always carry cost_source. If that is unknown, cost_usd is absent, and
+  judge_calls too if the calls cannot be counted. Such recordings, and older
+  ones without these fields, cannot support a win or TIE.
   Requested names and run or leg declarations never supply turn evidence.
 * Trusted, not authenticated: arm assignment, block independence, completeness,
   clock, IDs and accurate recording of event order; caller direction and
@@ -119,7 +129,7 @@ endpoint of every difference, even a tie: replacing a small loss with zero
 could reduce p. A flip of a subset reaches the observed sum iff that subset sums
 to <= 0, so lowering differences conservatively includes borderline subsets.
 One-sided paired sign flips on the sum,
-Bonferroni 1/40 each against A and B. Require better mean final verified scores
+Bonferroni 1/40 each against A and B. Require better mean final scores
 too. Exact tied-rank Mann-Whitney tails are descriptive only (ignore pairing).
 At least six blocks even for TIE (overlapping areas and equal final scores
 in every block with comparable model evidence). A TIE does not show that the
@@ -201,8 +211,16 @@ COUNTED_KINDS = (
     "board.read",
     *REFEREE,
 )
+SCORE_EVIDENCE = "unverified_telemetry"
+# Output names. Internally, and in a supplied report.json, the old names remain.
+PUBLIC_NAMES = {
+    "verified": "unverified_passes",
+    "verified_pass_rate": "unverified_pass_rate",
+    "best_verified_s": "best_unverified_s",
+}
 NOTE = (
-    "VERIFIED_WIN means unsigned records agree and both paired tests passed. "
+    "All scores are unverified telemetry, whatever evidence level they state. This audit reads no receipts, so its verdict is never a verified win or tie. "
+    "telemetry_outcome UNVERIFIED_WIN means unsigned records agree and both paired tests passed. A win or TIE below means only that outcome. "
     "No Witness signatures checked. Router deltas include other traffic; cost uses leg spend. "
     "Each delta is positive for improvement. C vs control divides the gain by C router dollars. "
     "Model identifiers are SHA-256 fingerprints, not names. Free-text verdict_detail is unchecked. "
@@ -214,13 +232,13 @@ NOTE = (
     "Each referee event must record judge_calls, cost_usd and cost_source consistent with its gate, before its leg completed; otherwise it withholds either verdict. Matching copies count once and differing copies are refused. A pricing cost is derived from tokens, not a confirmed invoice. "
     "Every llm.turn needs cost_source provider or pricing; held, unknown or absent sources withhold either verdict. Writer trust limit: a held timeout reservation mislabelled provider or pricing cannot be detected, because the leg books the same amount. "
     "Calls neither emitted nor booked on a leg are not checked. "
-    "Writer prerequisite: FleetRunner does not yet write either model name on llm.turn, or judge_calls, cost_usd and cost_source on referee events, so its recordings cannot certify a win or TIE until it does. "
-    "TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
+    "Writer: FleetRunner writes both model names on llm.turn only if the reply names one identical model without doubt, and judge_calls, cost_usd and cost_source on referee events as far as they are known; an unknown cost has cost_source unknown and no cost_usd. Recordings where these fields are absent or unknown, including older ones, cannot support a win or TIE. "
+    "UNVERIFIED_TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
     "Fleet totals allow 1e-7 USD rounding error."
 )
 RULE = (
-    "VERIFIED_WIN and TIE both require clear, identical model evidence as described in scope. "
-    "C needs a better mean verified best and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
+    "UNVERIFIED_WIN and UNVERIFIED_TIE both require clear, identical model evidence as described in scope. "
+    "C needs a better mean best score and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
     "Block independence is assumed, not verified. Paired differences must be symmetric about zero under the null. "
     "A win does not establish a better population mean under skew. "
     "Shifted copies of one-leg blocks are not detected. AUPC radius is 1e-7 USD times absolute improvement divided by cap. "
@@ -854,8 +872,9 @@ def _score(leg: Row, oracle: Row | None, flags: set[str]) -> tuple[str, Fraction
     elif reason == "verified":
         _require(leg.get("verified", True) is True)
         if (
-            leg.get("security_acceptance", True) is not True
-            or _count(leg.get("evidence_level", 4)) != 4
+            leg.get("security_acceptance") is not True
+            or "evidence_level" not in leg
+            or _count(leg["evidence_level"]) != 4
         ):
             flags.add("insufficient_oracle_evidence")
             return reason, None
@@ -1092,7 +1111,7 @@ def _compute(
     if best is None and passes:
         best = baseline
     if best is None:
-        flags.add("no_verified_score")
+        flags.add("no_score")
     if cap is not None:
         _require(spend <= cap + COST_EPS)
     aupc = (
@@ -1678,6 +1697,8 @@ def _public(result: Row) -> Row:
     # Never expose raw reasons, niche identifiers, paths, models or exception text.
     for block in result["blocks"]:
         for arm in block:
+            for name, public in PUBLIC_NAMES.items():
+                arm[public] = arm.pop(name)
             for point in arm["curve"]:
                 del point["stop_reason"], point["result_niche_key"]
     return json.loads(json.dumps(result, default=str))
@@ -1691,7 +1712,8 @@ def audit(
     allow_unmatched: bool = False,
 ) -> Row:
     """Return deterministic, path-free JSON data. Fractions are rational strings."""
-    result: Row = dict(verdict="REFUSED", scope=NOTE, rule=RULE, blocks=[])
+    label: Row = dict(score_evidence=SCORE_EVIDENCE, telemetry_outcome=None)
+    result: Row = dict(verdict="REFUSED", **label, scope=NOTE, rule=RULE, blocks=[])
     context: Row = dict(file="arguments")
     disagreements: set[str] = set()
     try:
@@ -1758,14 +1780,14 @@ def audit(
                 result["comparisons"] = tests
                 if len(blocks) >= 6 and not any(arm["model_issues"] for arm in arms):
                     if all(t["significant"] for t in tests.values()):
-                        result["verdict"] = "VERIFIED_WIN"
+                        result["telemetry_outcome"] = "UNVERIFIED_WIN"
                     elif all(
                         a["best_verified_s"] == b["best_verified_s"]
                         and abs(a["aupc"] - b["aupc"]) <= a["aupc_radius"] + b["aupc_radius"]
                         for block in blocks
                         for a, b in itertools.combinations(block, 2)
                     ):
-                        result["verdict"] = "TIE"
+                        result["telemetry_outcome"] = "UNVERIFIED_TIE"
         return _public(result)
     except (
         ValueError,
@@ -1779,6 +1801,7 @@ def audit(
     ):
         return dict(
             verdict="REFUSED",
+            **label,
             scope=NOTE,
             rule=RULE,
             errors=["invalid_artifact_or_argument"],
@@ -1799,12 +1822,14 @@ def emit(out: Path, result: Row) -> None:
             )
         else:
             lines.append(
-                f"- C vs {name}: {t['wins']} wins, {t['losses']} losses, {t['ties']} ties, sign-flip p={t['sign_flip_p']}, mean best gain {t['mean_best_gain']}."
+                f"- C vs {name} (unverified telemetry): {t['wins']} wins, {t['losses']} losses, {t['ties']} ties, sign-flip p={t['sign_flip_p']}, mean best gain {t['mean_best_gain']}."
             )
     markdown = (
         "# Phase 1 audit: "
         + result["verdict"]
-        + "\n\n"
+        + "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
+        + (result["telemetry_outcome"] or "none")
+        + ".\n\n"
         + NOTE
         + "\n\n"
         + RULE

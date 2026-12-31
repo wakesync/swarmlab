@@ -17,6 +17,7 @@ from swarmlab.cluster import replay_drift_audit as drift
 from swarmlab.cluster.replay_drift_audit import MAX_BYTES, Limits, Report, audit
 from swarmlab.contracts import (
     Attempt,
+    EvidenceLevel,
     LedgerStore,
     MetricDirection,
     ModelInfo,
@@ -27,7 +28,7 @@ from swarmlab.contracts import (
     VerifierSpec,
 )
 from swarmlab.contracts.hashing import sha256_text
-from witness_signing import WITNESS_KEY, seal, sign_receipt
+from witness_signing import REJECT_CMD, WITNESS_KEY, seal, sign_receipt
 
 OTHER = ed25519.keypair_from_seed(bytes(range(32)))
 PINS = {"one": WITNESS_KEY.public_key_hex, "two": OTHER.public_key_hex}
@@ -52,6 +53,8 @@ def _receipt(
     samples: tuple[float, ...] | None = None,
     nonce: str | None = None,
     hostile: tuple[str, ...] = (),
+    level: EvidenceLevel = EvidenceLevel.UNTESTED,
+    legacy: bool = False,
 ) -> VerificationReceipt:
     problem = ProblemSpec(
         problem_id=task,
@@ -79,6 +82,7 @@ def _receipt(
         problem_id=task,
         verdict=verdict,
         metric_value=score,
+        evidence_level=level,
         metrics={} if wall is None else {"verify_wall_s": wall},
         sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
         security_acceptance=secure,
@@ -99,6 +103,7 @@ def _receipt(
         nonce=nonce or f"{index:032d}",
         run_id=run or f"run-{index}",
         hostile=hostile,
+        legacy=legacy,
     )
 
 
@@ -184,6 +189,33 @@ def test_signed_mutant_proof(tmp_path: Path) -> None:
     stripped = seal(second.model_copy(update={"hostile_attestations": None}))
     assert "SIGNATURE_REFUSED" in _check(tmp_path, first, stripped).findings
     assert "HOSTILE_SET_SKEW" in _check(tmp_path, first, _receipt(2)).findings
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE])
+def test_high_level_needs_current_pinned_proof(tmp_path: Path, level: EvidenceLevel) -> None:
+    def proven(index: int, daemon: str = "one", legacy: bool = False) -> VerificationReceipt:
+        return _receipt(index, daemon=daemon, hostile=(REJECT_CMD,), level=level, legacy=legacy)
+
+    first, second = proven(1), proven(2)
+    stable = _check(tmp_path, first, second)
+    assert stable.exit_code == 0 and stable.groups[0].verified_rows == 2
+    unsigned: dict[str, object] = {
+        "signature_hex": None,
+        "signer_pubkey_hex": None,
+        "hostile_set_sha256": None,
+        "hostile_attestations": None,
+    }
+    for bad in (
+        seal(second.model_copy(update=unsigned)),
+        proven(2, legacy=True),
+        seal(_receipt(2).model_copy(update={"evidence_level": level})),
+        seal(second.model_copy(update={"signature_hex": "1" * 128})),
+        proven(2, daemon="unknown"),
+    ):
+        report = _check(tmp_path, first, bad)
+        assert "SIGNATURE_REFUSED" in report.findings and report.exit_code == 1
+        assert report.unverified_verdicts == {"pass": 1}
+        assert [group.verified_rows for group in report.groups] == [1]
 
 
 def test_grouping_and_replay_identity(tmp_path: Path) -> None:

@@ -169,7 +169,7 @@ uv run swarmlab doctor
 - `swarmlab doctor`: print installed SwarmLab and Python versions.
 - `swarmlab gc [--apply] [--root DIR ...] [--path DIR ...] [--thin-pool VG/LV]`: report storage watermarks (warning at 85%, critical at 92%) and collect stale host scratch. `--worker URL ...` calls `POST /v1/gc` on worker daemons instead, with the token from `SWARMLAB_WORKER_TOKEN`. Dry run unless `--apply` is given. See [storage hygiene](docs/ARCHITECTURE.md#storage-hygiene).
 - `swarmlab-bakeoff SPEC --dry-run`: [paired fleet experiments and offline scoring](docs/playbooks/bakeoff.md).
-- `swarmlab frontier --ledger <dir> --problem-id <id>`: compute deterministic `FrontierSnapshot`.
+- `swarmlab frontier --ledger <dir> --problem-id <id>`: compute deterministic `FrontierSnapshot`. This is a raw replay without an evidence floor: `best_metric` can come from a receipt whose proof is broken. `frontier_history` then shows it as `evidence_level` 0 (`UNTESTED`), except for a first result without a baseline, which has no history entry. Use `swarmlab replay` to check the evidence.
 - `swarmlab verify --problem <json> --attempt <json> --repo <dir> (--backend docker --docker-image <tag> | --allow-unsandboxed-reason <reason>)`: execute independent Witness replay (default `local` backend requires `--allow-unsandboxed-reason`).
 - `swarmlab replay --ledger <dir> --problem-id <id>`: audit Layer 0 invariants, lineage, receipt integrity, and frontier determinism.
 - `swarmlab board {list,claim,complete,release}`: manage git-native YAML tasks under `board/tasks/`.

@@ -2,13 +2,22 @@ import contextlib
 import json
 import sqlite3
 import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from swarmlab.contracts import Attempt, VerificationReceipt, compute_attempt_id, compute_receipt_id
+from swarmlab.cluster import ed25519
+from swarmlab.contracts import (
+    Attempt,
+    EvidenceLevel,
+    ProblemSpec,
+    VerificationReceipt,
+    compute_attempt_id,
+)
+from swarmlab.rsi import bakeoff
 from swarmlab.rsi.bakeoff import (
     InvalidPool,
     Job,
@@ -28,6 +37,9 @@ from swarmlab.rsi.bakeoff import (
     write_report,
 )
 from swarmlab.telemetry import TelemetryStore
+from witness_signing import REJECT_CMD, WITNESS_KEY, seal, sign_receipt
+
+type Edit = Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt]
 
 
 def spec() -> Spec:
@@ -86,13 +98,16 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
             Spec.model_validate({**s.model_dump(by_alias=True), **change})
 
 
-def problem(p: Pack) -> dict[str, Any]:
+BASE = "a" * 40
+
+
+def problem(p: Pack, base: str | None = BASE) -> dict[str, Any]:
     return dict(
         problem_id=p.name,
         title="p",
         description="d",
         repo_url="test",
-        base_sha="a" * 40,
+        base_sha=base,
         baseline_metric=p.baseline,
         verifier=dict(direction=p.direction, command=["check"], metric_key="x"),
     )
@@ -107,14 +122,18 @@ def artifact(
     replay: str | None = None,
     quorum: int = 3,
     omit: str = "",
+    edit: Edit | None = None,
+    batch: Sequence[tuple[float, Edit]] = (),
+    base: str | None = BASE,
 ) -> bool:
+    """Run one fake pool. ``batch`` gives each replicate its own receipt, the middle one selected."""
     d = j.directory
 
     def fleet(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         for directory in ("attempts", "receipts", "problems", "transcripts", "relay"):
             (d / "ledger" / directory).mkdir(parents=True)
         (d / "router").mkdir()
-        (d / "ledger/problems" / f"{j.pack}.json").write_text(json.dumps(problem(p)))
+        (d / "ledger/problems" / f"{j.pack}.json").write_text(json.dumps(problem(p, base)))
         ts = "2026-01-01T00:00:00Z"
         blank = "0" * 64
         model = j.models[0]
@@ -122,7 +141,7 @@ def artifact(
             dict(
                 attempt_id=blank,
                 problem_id=j.pack,
-                base_sha="a" * 40,
+                base_sha=base,
                 contributor_id="test",
                 model=dict(family="test", model_name=model),
                 hypothesis=identity or j.run_id,
@@ -152,15 +171,30 @@ def artifact(
                 verified_at=ts,
             )
         )
-        key = compute_receipt_id(r)
-        (d / f"ledger/receipts/{key}.json").write_text(
-            r.model_copy(update={"receipt_id": key}).model_dump_json()
-        )
+        contract = ProblemSpec.model_validate(problem(p, base))
+        if edit is not None:
+            r = edit(r, contract, a)
+        samples = [
+            seal(change(r.model_copy(update=dict(metric_value=value)), contract, a))
+            for value, change in batch
+        ] or [seal(r)] * quorum
+        for sample in samples:
+            (d / f"ledger/receipts/{sample.receipt_id}.json").write_text(sample.model_dump_json())
+        r = samples[len(samples) // 2]
+        key = r.receipt_id
         runs = [
-            dict(run_id=f"{replay or j.run_id}-{i}", receipt_id=key, metric=metric)
-            for i in range(quorum)
+            dict(
+                # The live transcript names the run that a signed receipt names.
+                run_id=sample.run_id
+                if sample.run_id and (batch or i == 0)
+                else f"{replay or j.run_id}-{i}",
+                receipt_id=sample.receipt_id,
+                metric=sample.metric_value,
+            )
+            for i, sample in enumerate(samples)
         ]
-        (d / f"ledger/relay/{j.pack}.json").write_text(json.dumps([[key] * quorum]))
+        relay = [[sample.receipt_id for sample in samples]]
+        (d / f"ledger/relay/{j.pack}.json").write_text(json.dumps(relay))
         (d / f"ledger/transcripts/{aid}.json").write_text(
             json.dumps(
                 dict(
@@ -169,7 +203,7 @@ def artifact(
                     attempt_id=aid,
                     receipt_id=key,
                     problem_id=j.pack,
-                    replicates=quorum,
+                    replicates=len(samples),
                     transcript=dict(witness_runs=runs),
                 )
             )
@@ -195,10 +229,10 @@ def artifact(
                     attempt_id=aid,
                     receipt_id=key,
                     verdict="pass",
-                    metric_value=metric,
+                    metric_value=r.metric_value,
                     security_acceptance=True,
-                    evidence_level=2,
-                    replicates=quorum,
+                    evidence_level=int(r.evidence_level),
+                    replicates=len(samples),
                 ),
             ),
             ("vm.lifecycle", dict(phase="deleted")),
@@ -232,7 +266,7 @@ def artifact(
         return subprocess.CompletedProcess(j.argv, 0)
 
     with patch("swarmlab.rsi.bakeoff.subprocess.run", side_effect=fleet):
-        return execute(j, p, _problem(problem(p), p))
+        return execute(j, p, _problem(problem(p, base), p))
 
 
 @pytest.mark.parametrize("transfer", [False, True])
@@ -536,3 +570,214 @@ def test_failed_variant_no_better_than_zero_gain(tmp_path: Path) -> None:
             assert artifact(j, p, 400 if j.arm == "base" else 100)
     comparison = report(s, tmp_path)["comparisons"]["new"]
     assert comparison["pack_deltas"][p.name][:2] == [-3, -3]
+
+
+# Signed evidence -----------------------------------------------------------
+
+OTHER_KEY = ed25519.keypair_from_seed(b"\x08" * 32)
+HIGH = (EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE)
+SIGNATURE = ("signature_hex", "signer_pubkey_hex", "hostile_set_sha256", "hostile_attestations")
+
+
+def gains(
+    tmp_path: Path,
+    edit: Edit,
+    floor: str = "limited",
+    pins: tuple[str, ...] = (),
+    base: str | None = BASE,
+) -> int:
+    """Run one pool whose only receipt went through ``edit``, and count its verified gains."""
+    s = spec()
+    p = s.packs[0].model_copy(update=dict(evidence_floor=floor))
+    extra = tuple(arg for pin in pins for arg in ("--witness-pubkey", pin))
+    j = plan(s.model_copy(update=dict(packs=(p,), extra_args=extra)), tmp_path)[0]
+    assert artifact(j, p, 90, quorum=1, edit=edit, base=base)
+    before = {f: f.read_bytes() for f in (j.directory / "ledger").rglob("*.json")}
+    row = ingest(j, p)
+    assert before == {f: f.read_bytes() for f in (j.directory / "ledger").rglob("*.json")}
+    assert row["submits"] == 1 and row["solves"] == row["verified_gains"]
+    return row["verified_gains"]
+
+
+def level_to(level: EvidenceLevel) -> Edit:
+    return lambda r, _p, _a: r.model_copy(update=dict(evidence_level=level))
+
+
+def signing(level: EvidenceLevel, run: str = "run", **options: Any) -> Edit:
+    """An honest signed receipt at ``level``, unless ``options`` say otherwise."""
+    options = dict(hostile=(REJECT_CMD,), run_id=run) | options
+
+    def edit(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return sign_receipt(r.model_copy(update=dict(evidence_level=level)), p, a, **options)
+
+    return edit
+
+
+def then(edit: Edit, **changes: object) -> Edit:
+    return lambda r, p, a: seal(edit(r, p, a).model_copy(update=changes))
+
+
+@pytest.mark.parametrize("level", HIGH)
+def test_current_proof_counts_at_every_floor(tmp_path: Path, level: EvidenceLevel) -> None:
+    pinned = (WITNESS_KEY.public_key_hex,)
+    for i, pins in enumerate(((), pinned, (f"Witness-A.={pinned[0]}",))):
+        for floor in ("limited", level.name.lower()):
+            assert gains(tmp_path / f"{i}{floor}", signing(level), floor, pins) == 1
+
+
+@pytest.mark.parametrize("level", HIGH)
+@pytest.mark.parametrize("floor", ["limited", "same"])
+def test_unproven_high_level_earns_nothing(
+    tmp_path: Path, level: EvidenceLevel, floor: str
+) -> None:
+    good, limited = signing(level), signing(EvidenceLevel.LIMITED, hostile=())
+    cases = dict(
+        unsigned=level_to(level),
+        legacy=signing(level, legacy=True),
+        stripped=then(good, **dict.fromkeys(SIGNATURE)),
+        no_proof=then(good, hostile_attestations=None),
+        tampered_label=then(limited, evidence_level=level),
+        tampered_signature=then(good, signature_hex="1" * 128),
+    )
+    want = level.name.lower() if floor == "same" else floor
+    found = {name: gains(tmp_path / name, edit, want) for name, edit in cases.items()}
+    assert found == dict.fromkeys(cases, 0)
+
+
+def test_limited_evidence_keeps_its_rule(tmp_path: Path) -> None:
+    limited = EvidenceLevel.LIMITED
+    pins = (WITNESS_KEY.public_key_hex,)
+    plain, signed = level_to(limited), signing(limited, hostile=())
+    assert gains(tmp_path / "unsigned", plain) == 1
+    assert gains(tmp_path / "signed", signed, pins=pins) == 1
+    # With pins fleet requires a signature at every level, and so does the score.
+    assert gains(tmp_path / "unsigned-pinned", plain, pins=pins) == 0
+    # A present signature must be valid, and a committed suite needs its results.
+    assert gains(tmp_path / "broken", then(signed, signature_hex="1" * 128)) == 0
+    assert gains(tmp_path / "legacy", signing(limited, legacy=True)) == 0
+
+
+@pytest.mark.parametrize("level", (EvidenceLevel.LIMITED, *HIGH))
+def test_only_a_pinned_key_counts(tmp_path: Path, level: EvidenceLevel) -> None:
+    foreign = signing(level, key=OTHER_KEY)
+    trusted, daemon = WITNESS_KEY.public_key_hex, "d" * 32
+    assert gains(tmp_path / "unpinned", foreign) == 1
+    for i, pins in enumerate(
+        (
+            (trusted,),
+            (f"host={trusted}",),
+            # A pin for this daemon is not excused by another host that has the key.
+            (f"{daemon}={trusted}", f"host={OTHER_KEY.public_key_hex}"),
+        )
+    ):
+        assert gains(tmp_path / str(i), foreign, pins=pins) == 0
+    assert gains(tmp_path / "two", foreign, pins=(trusted, OTHER_KEY.public_key_hex)) == 1
+
+
+@pytest.mark.parametrize("level", (EvidenceLevel.LIMITED, *HIGH))
+def test_proof_is_bound_to_its_patch_and_command(tmp_path: Path, level: EvidenceLevel) -> None:
+    """The signature does not cover attempt_id, so a valid proof can be moved to another patch."""
+
+    def other_patch(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        return signing(level)(r, p, a.model_copy(update=dict(patch_diff="another change")))
+
+    def other_command(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+        weak = p.verifier.model_copy(update=dict(command=("true",)))
+        return signing(level)(r, p.model_copy(update=dict(verifier=weak)), a)
+
+    assert gains(tmp_path / "patch", other_patch) == 0
+    assert gains(tmp_path / "command", other_command) == 0
+
+
+def skip_base_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load records with any base, as ``model_construct`` would."""
+    for model in (ProblemSpec, Attempt, VerificationReceipt):
+        name = "replayed_from_base_sha" if model is VerificationReceipt else "base_sha"
+        real: Callable[[object], Any] = model.model_validate
+
+        def load(raw: Any, model: Any = model, name: str = name, real: Any = real) -> Any:
+            fields = dict(raw)
+            return model.model_construct(
+                **{**dict(real({**fields, name: BASE})), name: fields[name]}
+            )
+
+        def load_json(raw: str | bytes, load: Any = load) -> Any:
+            return load(json.loads(raw))
+
+        monkeypatch.setattr(model, "model_validate", load)
+        monkeypatch.setattr(model, "model_validate_json", load_json)
+
+
+@pytest.mark.parametrize("level", (EvidenceLevel.LIMITED, *HIGH))
+def test_a_blank_base_earns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: EvidenceLevel
+) -> None:
+    edits = dict(signed=signing(level), plain=level_to(EvidenceLevel.LIMITED))
+    # Seven spaces are long enough for the models themselves.
+    for name, edit in edits.items():
+        assert gains(tmp_path / name, edit, base=" " * 7) == 0
+    skip_base_checks(monkeypatch)
+    for name, edit in edits.items():
+        assert gains(tmp_path / f"{name}-control", edit) == 1
+        for index, base in enumerate(("", None)):
+            assert gains(tmp_path / f"{name}-{index}", edit, base=base) == 0
+
+
+def test_one_signed_run_cannot_fill_a_quorum(tmp_path: Path) -> None:
+    s = spec()
+    p = s.packs[0].model_copy(update=dict(min_witness_replicates=3))
+    j = plan(s.model_copy(update=dict(packs=(p,))), tmp_path)[0]
+    assert not artifact(j, p, 90, edit=signing(EvidenceLevel.VERIFIED_ORACLE))
+    with pytest.raises(ValueError, match="replay outcome mismatch"):
+        ingest(j, p)
+
+
+@pytest.mark.parametrize("level", HIGH)
+def test_signed_quorum_needs_every_sample(tmp_path: Path, level: EvidenceLevel) -> None:
+    s = spec()
+    floor = level.name.lower()
+    p = s.packs[0].model_copy(update=dict(min_witness_replicates=3, evidence_floor=floor))
+    s = s.model_copy(update=dict(packs=(p,)))
+
+    def score(name: str, bad: Edit | None = None, at: int = 0) -> tuple[int, int, float]:
+        j = plan(s, tmp_path / name)[0]
+        batch = [(value, signing(level, f"run-{value}")) for value in (88.0, 90.0, 92.0)]
+        if bad is not None:
+            batch[at] = (batch[at][0], bad)
+        assert artifact(j, p, 90, batch=batch)
+        assert len(list((j.directory / "ledger/receipts").glob("*.json"))) == 3
+        row = ingest(j, p)
+        return row["solves"], row["verified_gains"], row["best_metric"]
+
+    assert score("good") == (1, 1, 90)
+    # The fleet reports the middle sample, so its valid proof must not cover for the others.
+    for at in (0, 2):
+        assert score(f"unsigned{at}", level_to(level), at) == (0, 0, 100)
+        assert score(f"legacy{at}", signing(level, "old", legacy=True), at) == (0, 0, 100)
+
+
+def test_pool_sealed_before_the_check_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def trusting(_receipt: VerificationReceipt, *, trusted_pubkeys: object) -> bool:
+        return True
+
+    s = spec()
+    j, p = plan(s, tmp_path)[0], s.packs[0]
+    with monkeypatch.context() as old:
+        old.setattr(bakeoff, "receipt_evidence_supported", trusting)
+        assert artifact(j, p, 90, quorum=1, edit=level_to(EvidenceLevel.VERIFIED_ORACLE))
+        assert ingest(j, p)["verified_gains"] == 1
+    row = report(s, tmp_path)["pools"][0]
+    assert not row["valid"] and "observations changed" in row["failure"]
+
+
+@pytest.mark.parametrize(
+    "pins", [("--witness-pubkey",), ("--witness-pubkey", "a=1", "--witness-pubkey", "b")]
+)
+def test_unreadable_pins_are_refused(tmp_path: Path, pins: tuple[str, ...]) -> None:
+    s = spec()
+    j, p = plan(s, tmp_path)[0], s.packs[0]
+    assert not artifact(j.model_copy(update=dict(argv=(*j.argv, *pins))), p, 90)
+    sealed = json.loads(j.manifest.read_text().splitlines()[-1])
+    assert sealed == {"failure": "invalid Witness key pin"}

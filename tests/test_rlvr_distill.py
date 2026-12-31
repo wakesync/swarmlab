@@ -6,10 +6,11 @@ from pathlib import Path
 import pytest
 
 from swarmlab.contracts.hashing import compute_receipt_id, sha256_text
-from swarmlab.contracts.models import VerificationReceipt
+from swarmlab.contracts.models import Attempt, EvidenceLevel, ProblemSpec, VerificationReceipt
 from swarmlab.contracts.open_weight import open_identity
 from swarmlab.harness import live_agent
 from swarmlab.rlvr import distill as d
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 
 @pytest.mark.parametrize(
@@ -1098,6 +1099,72 @@ def test_receipt_binding(tmp_path: Path) -> None:
     for malformed in ({}, dict(receipt, receipt_id="0" * 64), dict(receipt, patch_sha256="0" * 64)):
         with pytest.raises(ValueError):
             d.attest_witness_receipts([row], [receipt, malformed])
+
+
+@pytest.mark.parametrize(
+    "level", [EvidenceLevel.LIMITED, EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+)
+def test_receipt_claim_needs_its_proof(level: EvidenceLevel) -> None:
+    problem = ProblemSpec.model_validate(
+        dict(
+            problem_id="query",
+            title="p",
+            description="d",
+            repo_url="test",
+            base_sha="2" * 40,
+            verifier=dict(direction="maximize", command=["check"], metric_key="x"),
+        )
+    ).model_copy(update={"problem_id": "oss-ticket-pack-v1:query"})  # Only receipts allow a colon.
+    attempt = Attempt.model_validate(
+        dict(
+            attempt_id=ATTEMPT,
+            problem_id=problem.problem_id,
+            base_sha=problem.base_sha,
+            contributor_id="test",
+            model=dict(family="test", model_name="m"),
+            hypothesis="h",
+            patch_diff=PATCH,
+            created_at="2026-01-01T00:00:00Z",
+        )
+    )
+    row: d.Row = dict(problem_id=problem.problem_id, attempt_id=ATTEMPT, diff=PATCH)
+    draft = VerificationReceipt.model_validate(witness(evidence_level=level))
+    good = sign_receipt(draft, problem, attempt, hostile=(REJECT_CMD,))
+    limited = sign_receipt(
+        draft.model_copy(update={"evidence_level": EvidenceLevel.LIMITED}),
+        problem,
+        attempt,
+        hostile=(),
+    )
+
+    def verified(receipt: VerificationReceipt) -> bool:
+        return d.attest_witness_receipts([row], [receipt.model_dump(mode="json")])[0][
+            "witness_verified"
+        ]
+
+    assert verified(good) and verified(limited)
+    # Unsigned receipts stay as good as the store the operator trusts, up to LIMITED.
+    assert verified(draft) is (level is EvidenceLevel.LIMITED)
+    assert not verified(sign_receipt(draft, problem, attempt, hostile=(REJECT_CMD,), legacy=True))
+    assert not verified(seal(good.model_copy(update={"signature_hex": "1" * 128})))
+    if level is not EvidenceLevel.LIMITED:
+        assert not verified(seal(limited.model_copy(update={"evidence_level": level})))
+    # A row that names its base takes no proof from another one.
+    for base, found in ((problem.base_sha, True), ("f" * 40, False)):
+        for place in ({"base_sha": base}, {"metadata": {"base_sha": base}}):
+            (result,) = d.attest_witness_receipts([{**row, **place}], [good])
+            assert result["witness_verified"] is found
+    # A blank base is no base, even if both sides agree on it.
+    blank = sign_receipt(
+        draft.model_copy(update={"replayed_from_base_sha": " " * 7}),
+        problem,
+        attempt,
+        hostile=(REJECT_CMD,),
+    )
+    assert not verified(blank)
+    for base in (" " * 7, ""):
+        (result,) = d.attest_witness_receipts([{**row, "base_sha": base}], [good, blank])
+        assert not result["witness_verified"]
 
 
 @pytest.mark.parametrize(

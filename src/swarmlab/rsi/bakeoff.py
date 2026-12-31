@@ -9,11 +9,12 @@ import math
 import os
 import random
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
@@ -35,8 +36,11 @@ from swarmlab.contracts import (
     canonical_sha256,
     compute_attempt_id,
     compute_receipt_id,
+    sha256_text,
 )
+from swarmlab.contracts.frontier import is_real_base
 from swarmlab.contracts.ledger_import import file_view
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.core.relay import SeedCandidate, can_promote_frontier, witnessed_median
 from swarmlab.rsi import _bounded
 
@@ -495,8 +499,32 @@ def _problem(raw: Row, p: Pack, *, fallback: float | None = None) -> str:
     return canonical_sha256(problem.model_dump(mode="json"))
 
 
+type Pins = Mapping[str, str] | tuple[str, ...]
+
+
+def _witness_pins(argv: Sequence[str]) -> Pins | None:
+    """The Witness keys that the planned fleet command trusts, or None if it pins none."""
+    # Like fleet, accept a unique prefix. A command that fleet refused left no evidence.
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("--witness-pubkey", action="append", default=[])
+    try:
+        values: list[str] = parser.parse_known_args(argv)[0].witness_pubkey
+    except argparse.ArgumentError as exc:
+        raise InvalidPool("invalid Witness key pin") from exc
+    hosts = dict(value.split("=", 1) for value in values if "=" in value)
+    if hosts and len(hosts) != len(values):
+        raise InvalidPool("invalid Witness key pin")
+    return hosts or tuple(values) or None
+
+
 def _frontier(
-    root: Path, p: Pack, digest: str, verdicts: dict[str, Row], *, fallback: float | None = None
+    root: Path,
+    p: Pack,
+    digest: str,
+    verdicts: dict[str, Row],
+    *,
+    fallback: float | None = None,
+    pins: Pins | None = None,
 ) -> Row:
     # No submission means fleet may not have created a ledger at all.
     pack_path = _safe(root / "problems" / f"{p.name}.json")
@@ -554,6 +582,7 @@ def _frontier(
     ):
         raise InvalidPool("invalid relay batches")
     best = p.baseline
+    command = sha256_text(shlex.join(problem["verifier"]["command"])) if problem else None
     minimize = p.direction == "minimize"
     solves = 0
     gains: list[Row] = []
@@ -588,6 +617,8 @@ def _frontier(
             ):
                 raise InvalidPool("replay outcome mismatch")
             wid = run["run_id"]
+            if r.run_id not in (None, wid):
+                raise InvalidPool("replay outcome mismatch")
             if wid is None and r.verdict != "pass":
                 continue  # static rejection before a Witness RPC
             if not isinstance(wid, str) or not wid.strip() or wid in replay_ids:
@@ -599,6 +630,7 @@ def _frontier(
             witness_runs=[run["run_id"] for run in runs],
         )
         a = attempts[aid]
+        patch = sha256_text(a.patch_diff)
         if len(samples) < p.min_witness_replicates or not all(
             r.verdict == "pass"
             and r.security_acceptance
@@ -606,8 +638,13 @@ def _frontier(
             and r.evidence_level >= FLOORS[p.evidence_floor]
             and r.environment_digest == selected.environment_digest
             and r.replayed_from_base_sha == a.base_sha
+            and is_real_base(a.base_sha)
             and r.metric_value is not None
             and math.isfinite(r.metric_value)
+            # As in fleet: a stored level is only a claim, and a proof covers one patch.
+            and r.patch_sha256 in (None, patch)
+            and r.command_sha256 in (None, command)
+            and receipt_evidence_supported(r, trusted_pubkeys=pins)
             for r in samples
         ):
             continue
@@ -695,7 +732,9 @@ def observe_pool(
     if summary["submitted"] != len(verdicts):
         raise InvalidPool("missing oracle verdicts")
     with file_view(_safe(job.directory / "ledger")) as ledger:
-        score = _frontier(ledger, p, digest, verdicts, fallback=fallback)
+        score = _frontier(
+            ledger, p, digest, verdicts, fallback=fallback, pins=_witness_pins(job.argv)
+        )
     return dict(
         **score,
         **telemetry,

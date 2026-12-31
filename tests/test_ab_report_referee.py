@@ -16,7 +16,19 @@ from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.rsi.ab_report_verifier import ARMS, REFEREE
 from swarmlab.telemetry.schema import EventKind
 from swarmlab.telemetry.store import TelemetryStore
-from test_ab_report_verifier import Row, _events, _save, _turns, check, fixture, get
+from test_ab_report_verifier import (
+    TIE,
+    WIN,
+    Row,
+    _events,
+    _save,
+    _turns,
+    check,
+    fixture,
+    get,
+    inconclusive,
+    outcome,
+)
 
 
 def _judge(reply: str) -> Callable[[list[dict[str, object]]], str]:
@@ -109,8 +121,8 @@ def _expect(
     roots: list[Path], tied: bool, issues: Sequence[str], flags: Sequence[str] = ()
 ) -> None:
     result = check(roots)
-    certified = "TIE" if tied else "VERIFIED_WIN"
-    assert result["verdict"] == ("INCONCLUSIVE" if issues or flags else certified)
+    certified = TIE if tied else WIN
+    assert outcome(result) == (None if issues or flags else certified)
     assert result["flags"] == list(flags) and not result["report_disagreements"]
     assert all(arm["model_issues"] == list(issues) for block in result["blocks"] for arm in block)
 
@@ -342,7 +354,7 @@ def test_event_must_name_its_rollout(tmp_path: Path, tied: bool, name: str | Non
             payload["rollout_id"] = name
         _save(path, rows)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE"
+    assert inconclusive(result)
     for arm in (arm for block in result["blocks"] for arm in block):
         assert {MISPLACED, GAP} <= set(arm["model_issues"])
 
@@ -807,5 +819,5 @@ def test_model_turn_needs_a_settled_cost(
         _expect(roots, tied, [])
     label(source)
     result = check(roots)
-    assert result["verdict"] == "INCONCLUSIVE" and not result["flags"]
+    assert inconclusive(result) and not result["flags"]
     assert result["blocks"][-1][2]["model_issues"] == ["unsettled_turn_cost"]

@@ -10,7 +10,8 @@ Replay rules:
    ignored because they cannot be attributed to a contributor.
 2. Identical duplicate records are collapsed. Two different records that share
    an ``attempt_id`` or ``receipt_id`` raise :class:`LedgerIntegrityError`.
-3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` can move the
+3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` that name no
+   other command, patch or base than their attempt and problem can move the
    frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, ``REJECTED_HOSTILE``, and
    ``REJECTED_VACUOUS`` earn ``0.0``.
 4. Only the earliest eligible PASS receipt per ``attempt_id`` counts, ordered by
@@ -78,12 +79,14 @@ from __future__ import annotations
 
 import math
 import random
+import shlex
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final
 
 from swarmlab.contracts._bounded import require_int, require_len
+from swarmlab.contracts.hashing import sha256_text
 from swarmlab.contracts.ledger import LedgerIntegrityError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
@@ -95,12 +98,14 @@ from swarmlab.contracts.models import (
     ProblemSpec,
     Verdict,
     VerificationReceipt,
+    receipt_evidence_supported,
 )
 
 __all__ = [
     "FrontierDeterminismError",
     "compute_frontier",
     "compute_marginal_delta",
+    "is_real_base",
     "is_strict_improvement",
     "receipt_replay_key",
     "replay_frontier",
@@ -245,6 +250,48 @@ def _total_credit(deltas: Sequence[float]) -> float:
         raise ValueError("total marginal delta overflowed; metrics are out of range") from exc
 
 
+@dataclass
+class _Known:
+    """Earlier answers for one problem and its attempts, by receipt ID."""
+
+    bound: dict[str, bool] = field(default_factory=dict[str, bool])
+    levels: dict[str, EvidenceLevel | None] = field(default_factory=dict[str, EvidenceLevel | None])
+
+
+def is_real_base(base: object) -> bool:
+    """Whether ``base`` names a revision. Equal blank values on all records prove nothing."""
+    return isinstance(base, str) and bool(base.strip())
+
+
+def _is_bound(
+    receipt: VerificationReceipt, problem: ProblemSpec, attempt: Attempt, known: _Known
+) -> bool:
+    """Whether the receipt does not name another command, patch or base.
+
+    ``attempt_id`` is not signed, so a valid proof can stand next to the wrong attempt.
+    """
+    if receipt.receipt_id not in known.bound:
+        known.bound[receipt.receipt_id] = (
+            is_real_base(problem.base_sha)
+            and {receipt.replayed_from_base_sha, attempt.base_sha} == {problem.base_sha}
+            and receipt.patch_sha256 in (None, sha256_text(attempt.patch_diff))
+            and receipt.command_sha256 in (None, sha256_text(shlex.join(problem.verifier.command)))
+        )
+    return known.bound[receipt.receipt_id]
+
+
+def _proven_level(receipt: VerificationReceipt, known: _Known) -> EvidenceLevel | None:
+    """The stored level if it is proven, else at most ``LIMITED``. None if a proof is broken."""
+    if receipt.receipt_id not in known.levels:
+        level: EvidenceLevel | None = receipt.evidence_level
+        if not receipt_evidence_supported(receipt):
+            level = min(receipt.evidence_level, EvidenceLevel.LIMITED)
+            lowered = receipt.model_copy(update={"evidence_level": level})
+            level = level if receipt_evidence_supported(lowered) else None
+        known.levels[receipt.receipt_id] = level
+    return known.levels[receipt.receipt_id]
+
+
 def compute_frontier(
     problem: ProblemSpec,
     attempts: Sequence[Attempt],
@@ -258,7 +305,37 @@ def compute_frontier(
     By default include exploratory results. Trust filters apply after integrity
     checks but before selecting a winner for each attempt. Excluded receipts
     earn no passes or credit; their attempts still count toward totals.
+
+    A receipt that names another command, patch or base than its attempt and problem never
+    counts, and neither does one on a blank base.
+
+    A stored evidence level is only a claim. Without valid proof it counts as at most
+    ``LIMITED``, for ``min_evidence_level`` and in the history. A receipt with a broken
+    signature or proof meets no floor. Without a floor it still counts, but the history shows it
+    as ``UNTESTED``: ledgers from before ``hostile_rejected_v1`` hold honest results whose
+    proof no longer verifies. No keys are pinned here: a valid proof shows that a receipt is
+    intact, not who signed it. A caller with trusted keys filters first.
     """
+    return _replay(
+        problem,
+        attempts,
+        receipts,
+        _Known(),
+        require_security_acceptance=require_security_acceptance,
+        min_evidence_level=min_evidence_level,
+    )
+
+
+def _replay(
+    problem: ProblemSpec,
+    attempts: Sequence[Attempt],
+    receipts: Sequence[VerificationReceipt],
+    known: _Known,
+    *,
+    require_security_acceptance: bool,
+    min_evidence_level: EvidenceLevel | None,
+) -> FrontierSnapshot:
+    """``compute_frontier`` that shares ``known`` between orders of the same records."""
     require_len("attempts", attempts, MAX_FRONTIER_RECORDS)
     require_len("receipts", receipts, MAX_FRONTIER_RECORDS)
     direction = problem.verifier.direction
@@ -281,9 +358,15 @@ def compute_frontier(
             continue
         if require_security_acceptance and receipt.security_acceptance is not True:
             continue
-        if min_evidence_level is not None and receipt.evidence_level < min_evidence_level:
+        if receipt.attempt_id in first_pass:
             continue
-        first_pass.setdefault(receipt.attempt_id, receipt)
+        if not _is_bound(receipt, problem, attempts_by_id[receipt.attempt_id], known):
+            continue
+        if min_evidence_level is not None:
+            level = _proven_level(receipt, known)
+            if level is None or level < min_evidence_level:
+                continue
+        first_pass[receipt.attempt_id] = receipt
 
     tallies: dict[str, _Tally] = {}
     for attempt in attempts_by_id.values():
@@ -316,7 +399,7 @@ def compute_frontier(
                 contributor_id=attempt.contributor_id,
                 metric_value=value,
                 marginal_delta=delta,
-                evidence_level=receipt.evidence_level,
+                evidence_level=_proven_level(receipt, known) or EvidenceLevel.UNTESTED,
                 verified_at=receipt.verified_at.astimezone(UTC),
             )
         )
@@ -362,14 +445,17 @@ def verify_frontier_determinism(
     :class:`FrontierDeterminismError` on any mismatch.
     """
     _require_replay_bounds(permutations, seed)
+    # Shared by all orders, so that each signature is checked once, however large the ledger.
+    known = _Known()
 
     def replay(
         ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]
     ) -> FrontierSnapshot:
-        return compute_frontier(
+        return _replay(
             problem,
             ordered_attempts,
             ordered_receipts,
+            known,
             require_security_acceptance=require_security_acceptance,
             min_evidence_level=min_evidence_level,
         )

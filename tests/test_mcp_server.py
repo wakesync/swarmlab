@@ -28,6 +28,7 @@ from swarmlab.contracts import (
     SandboxKind,
     Verdict,
     VerificationReceipt,
+    compute_attempt_id,
     compute_receipt_id,
     max_evidence_level,
 )
@@ -67,6 +68,7 @@ from swarmlab.mcp.witness import (
     sample_witness,
 )
 from swarmlab.mcp.witness import main as witness_main
+from witness_signing import REJECT_CMD, seal, sign_receipt
 
 GOLOMB = SAMPLE_BOUNTIES[0]
 SIDON = SAMPLE_BOUNTIES[1]
@@ -76,6 +78,7 @@ RULER_70 = "0 1 4 13 28 33 47 54 64 70\n"
 RULER_55 = "0 1 6 10 23 26 34 41 53 55\n"
 NONCE = "n" * 32
 FAKE_SECRET = "gh" + "p_" + "A1b2C3d4" * 5
+type Edit = Callable[[VerificationReceipt, ProblemSpec, Attempt], VerificationReceipt]
 
 
 class Clock:
@@ -533,6 +536,302 @@ def test_untrustworthy_witness_receipt_earns_nothing(
     result = submit(service, ruler_patch(RULER_55))
     assert obj(result["receipt"])["verdict"] == Verdict.ERROR.value
     assert list_bounties(service)[0]["current_best"] == 80.0
+
+
+def jailed(level: EvidenceLevel, edit: Edit) -> WitnessBackend:
+    """A backend that reports an accepted jail and ``level``. ``edit`` signs, or does not."""
+
+    def verify(problem: ProblemSpec, attempt: Attempt, /) -> VerificationReceipt:
+        draft = sample_witness()(problem, attempt).model_copy(
+            update={
+                "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER,
+                "security_acceptance": True,
+                "allow_unsandboxed_reason": None,
+                "evidence_level": level,
+            }
+        )
+        return seal(edit(draft, problem, attempt))
+
+    return verify
+
+
+def honest_proof(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return sign_receipt(r, p, a, hostile=(REJECT_CMD,))
+
+
+def no_proof(r: VerificationReceipt, _p: ProblemSpec, _a: Attempt) -> VerificationReceipt:
+    return r
+
+
+def legacy_proof(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return sign_receipt(r, p, a, hostile=(REJECT_CMD,), legacy=True)
+
+
+def raised_label(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    limited = r.model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
+    signed = sign_receipt(limited, p, a, hostile=())
+    return signed.model_copy(update={"evidence_level": r.evidence_level})
+
+
+def broken_signature(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return honest_proof(r, p, a).model_copy(update={"signature_hex": "1" * 128})
+
+
+def other_patch(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    return honest_proof(r, p, a.model_copy(update={"patch_diff": "another patch"}))
+
+
+def other_command(r: VerificationReceipt, p: ProblemSpec, a: Attempt) -> VerificationReceipt:
+    verifier = p.verifier.model_copy(update={"command": ("true",)})
+    return honest_proof(r, p.model_copy(update={"verifier": verifier}), a)
+
+
+UNPROVEN: list[tuple[Edit, str]] = [
+    (no_proof, "no valid proof"),
+    (legacy_proof, "no valid proof"),
+    (raised_label, "no valid proof"),
+    (broken_signature, "no valid proof"),
+    (other_patch, "another patch"),
+    (other_command, "another patch"),
+]
+HIGH_LEVELS = [EvidenceLevel.REPLICATED, EvidenceLevel.VERIFIED_ORACLE]
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+def test_service_signs_a_high_level_only_with_proof(
+    tmp_path: Path, clock: Clock, level: EvidenceLevel
+) -> None:
+    good = make_service(tmp_path / "good", clock, jailed(level, honest_proof))
+    receipt = obj(submit(good, ruler_patch(RULER_55))["receipt"])
+    assert (receipt["verdict"], receipt["evidence_level"]) == ("pass", int(level))
+    assert list_bounties(good)[0]["current_best"] == 55.0
+    good.close()
+    for index, (edit, reason) in enumerate(UNPROVEN):
+        bad = make_service(tmp_path / str(index), clock, jailed(level, edit))
+        receipt = obj(submit(bad, ruler_patch(RULER_55))["receipt"])
+        assert (receipt["verdict"], receipt["evidence_level"]) == ("error", 0)
+        assert receipt["witness_receipt_id"] is None and reason in str(receipt["failure_reason"])
+        assert list_bounties(bad)[0]["current_best"] == 80.0
+        assert bad.leaderboard(LeaderboardArgs(track="open_arena"))["rows"] == []
+        bad.close()
+
+
+@pytest.mark.parametrize("level", [EvidenceLevel.LIMITED, *HIGH_LEVELS])
+def test_a_blank_base_is_no_match(tmp_path: Path, clock: Clock, level: EvidenceLevel) -> None:
+    problem = GOLOMB.problem.model_copy(update={"base_sha": " " * 7})
+    bounty = GOLOMB.model_copy(update={"problem": problem})
+
+    def witness(p: ProblemSpec, a: Attempt, /) -> VerificationReceipt:
+        # The sample backend knows only its own problem, so measure there and sign for this one.
+        real = a.model_copy(update={"base_sha": GOLOMB.problem.base_sha})
+        real = real.model_copy(update={"attempt_id": compute_attempt_id(real)})
+        measured = jailed(level, no_proof)(GOLOMB.problem, real)
+        moved = measured.model_copy(
+            update={"attempt_id": a.attempt_id, "replayed_from_base_sha": p.base_sha}
+        )
+        return seal(honest_proof(moved, p, a))
+
+    for bounties, verdict in (([GOLOMB], "pass"), ([bounty], "error")):
+        svc = BountyService(tmp_path / verdict, bounties, witness, principal=None, clock=clock)
+        receipt = obj(submit(svc, ruler_patch(RULER_55))["receipt"])
+        assert receipt["verdict"] == verdict
+        if verdict == "error":
+            assert receipt["evidence_level"] == 0
+            assert "does not match" in str(receipt["failure_reason"])
+        svc.close()
+
+
+def test_limited_witness_needs_no_signature(tmp_path: Path, clock: Clock) -> None:
+    svc = make_service(tmp_path, clock, jailed(EvidenceLevel.LIMITED, no_proof))
+    receipt = obj(submit(svc, ruler_patch(RULER_55))["receipt"])
+    assert (receipt["verdict"], receipt["evidence_level"]) == ("pass", 2)
+    svc.close()
+
+
+@pytest.mark.parametrize("level", HIGH_LEVELS)
+@pytest.mark.parametrize("edit", [honest_proof, no_proof, other_patch])
+def test_waiting_receipt_is_checked_again_before_it_counts(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, level: EvidenceLevel, edit: Edit
+) -> None:
+    def accept(_r: VerificationReceipt, _a: Attempt, _b: BountySpec) -> None:
+        return None
+
+    svc = make_service(tmp_path, clock, jailed(level, edit))
+    with monkeypatch.context() as old:
+        # A server without the check accepted this receipt and parked it.
+        old.setattr(svc, "_witness_problem", accept)
+        commit(svc, claim(svc), ruler_patch(RULER_70))
+        waiting = submit(svc, ruler_patch(RULER_55), "bob")
+        assert state_of(svc, waiting) == "pending"
+    clock.now += 61
+    svc.expire()
+    proven = edit is honest_proof
+    assert state_of(svc, waiting) == ("verified" if proven else "rejected")
+    assert list_bounties(svc)[0]["current_best"] == (55.0 if proven else 80.0)
+    svc.close()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_waiting_attempt_on_another_base_is_refused(
+    tmp_path: Path, clock: Clock, moved: bool
+) -> None:
+    svc = make_service(tmp_path, clock, jailed(EvidenceLevel.VERIFIED_ORACLE, honest_proof))
+    commit(svc, claim(svc), ruler_patch(RULER_70))
+    waiting = submit(svc, ruler_patch(RULER_55), "bob")
+    assert state_of(svc, waiting) == "pending"
+    if moved:
+        key = (str(waiting["submission_id"]),)
+        with contextlib.closing(sqlite3.connect(svc.store.path)) as conn, conn:
+            query = "SELECT attempt_json FROM submissions WHERE submission_id = ?"
+            stored = json.loads(conn.execute(query, key).fetchone()[0])
+            query = "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?"
+            conn.execute(query, (json.dumps({**stored, "base_sha": "f" * 40}), *key))
+    clock.now += 61
+    svc.expire()
+    assert state_of(svc, waiting) == ("rejected" if moved else "verified")
+    svc.close()
+
+
+@pytest.mark.parametrize("verdict", [v for v in Verdict if v is not Verdict.PASS])
+def test_waiting_receipt_that_did_not_pass_earns_nothing(
+    service: BountyService, clock: Clock, verdict: Verdict
+) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    waiting = submit(service, ruler_patch(RULER_55), "bob")
+    ((_, _, raw),) = service.store.pending()
+    # The receipt keeps its improving metric, so only the verdict can refuse it.
+    parked = VerificationReceipt.model_validate_json(raw).model_copy(
+        update={
+            "verdict": verdict,
+            "evidence_level": EvidenceLevel.UNTESTED,
+            "failure_reason": "did not pass",
+        }
+    )
+    parked = parked.model_copy(update={"receipt_id": compute_receipt_id(parked)})
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE leases SET pending_json = ? WHERE state = 'pending'",
+            (parked.model_dump_json(),),
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, waiting) == "rejected"
+    receipt = receipt_of(service, waiting)
+    assert (receipt["verdict"], receipt["failure_reason"]) == (verdict.value, "did not pass")
+    assert receipt["witness_receipt_id"] == parked.receipt_id
+    assert (receipt["marginal_delta"], receipt["log_improvement_score"]) == (0, 0)
+    assert service.store.current_best()[GOLOMB.bounty_id] == 80
+    assert service.leaderboard(LeaderboardArgs(track="open_arena"))["rows"] == []
+
+
+@pytest.mark.parametrize("column", ["pending_json", "attempt_json"])
+@pytest.mark.parametrize("damage", [b"{", b"{}", b"", b'{"secret": "\xff"}', None])
+def test_a_damaged_waiting_result_does_not_stop_later_ones(
+    service: BountyService, clock: Clock, column: str, damage: bytes | None
+) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    damaged = submit(service, ruler_patch(RULER_55), "bob")
+    later = submit(service, ruler_patch(RULER_70), "carol")
+    assert state_of(service, damaged) == state_of(service, later) == "pending"
+    table, key = (
+        ("leases", "lease_id") if column == "pending_json" else ("submissions", "submission_id")
+    )
+    row = service.store.find(submission_id=str(damaged["submission_id"]))
+    assert row is not None
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            f"UPDATE {table} SET {column} = CAST(? AS TEXT) WHERE {key} = ?",
+            (damage, getattr(row, key)),
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, damaged) == "rejected"
+    assert receipt_of(service, damaged)["failure_reason"] == "unreadable stored result"
+    assert state_of(service, later) == "verified"
+    receipt = receipt_of(service, later)
+    assert (receipt["candidate_metric"], receipt["marginal_delta"]) == (70, 10)
+    assert service.store.current_best()[GOLOMB.bounty_id] == 70
+    assert service.store.pending() == []
+
+
+def test_a_damaged_queued_attempt_ends_as_an_error(tmp_path: Path, clock: Clock) -> None:
+    first = make_service(tmp_path, clock, offline)
+    queued = submit(first, ruler_patch(RULER_55))
+    assert queued["status"] == "queued"
+    first.close()
+    with contextlib.closing(sqlite3.connect(first.store.path)) as conn, conn:
+        conn.execute("UPDATE submissions SET attempt_json = CAST(x'ff' AS TEXT)")
+    service = make_service(tmp_path, clock)
+    service.recover()
+    assert receipt_of(service, queued)["failure_reason"] == "unreadable stored attempt"
+    assert submit(service, ruler_patch(RULER_70), "bob")["status"] == "verified"
+
+
+@pytest.mark.parametrize("other", ["patch", "submission"])
+def test_a_waiting_attempt_of_another_submission_does_not_count(
+    service: BountyService, clock: Clock, other: str
+) -> None:
+    """A receipt and an attempt that fit each other still have to fit the submission."""
+    commit(service, claim(service), ruler_patch(RULER_70))
+    waiting = submit(service, ruler_patch(RULER_70), "bob")
+    ((_, sub, _),) = service.store.pending()
+    attempt = Attempt.model_validate_json(sub.attempt_json or "")
+    changes: Json = (
+        {"patch_diff": ruler_patch(RULER_55)}
+        if other == "patch"
+        else {"metadata": {"submission_id": "sub_other"}}
+    )
+    attempt = attempt.model_copy(update=changes)
+    attempt = attempt.model_copy(update={"attempt_id": compute_attempt_id(attempt)})
+    receipt = sample_witness()(GOLOMB.problem, attempt)
+    assert receipt.verdict is Verdict.PASS
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE leases SET pending_json = ? WHERE lease_id = ?",
+            (receipt.model_dump_json(), sub.lease_id),
+        )
+        conn.execute(
+            "UPDATE submissions SET attempt_json = ? WHERE submission_id = ?",
+            (attempt.model_dump_json(), sub.submission_id),
+        )
+    clock.now += 61
+    service.expire()
+    assert state_of(service, waiting) == "rejected"
+    assert service.store.current_best()[GOLOMB.bounty_id] == 80
+
+
+def test_a_broken_database_is_no_damaged_row(service: BountyService, clock: Clock) -> None:
+    commit(service, claim(service), ruler_patch(RULER_70))
+    assert submit(service, ruler_patch(RULER_55), "bob")["status"] == "pending"
+    with contextlib.closing(sqlite3.connect(service.store.path)) as conn, conn:
+        conn.execute("ALTER TABLE submissions RENAME COLUMN attempt_json TO lost")
+    clock.now += 61
+    with pytest.raises(sqlite3.OperationalError, match="no such column"):
+        service.expire()
+
+
+def test_every_quorum_sample_needs_its_proof(tmp_path: Path, clock: Clock) -> None:
+    spec = GOLOMB.model_copy(update={"timed": True, "min_replicates": 3, "noise_floor_ratio": 0.02})
+    for bad_call in (None, 0, 2):
+        calls = 0
+
+        def edit(
+            r: VerificationReceipt, p: ProblemSpec, a: Attempt, bad: int | None = bad_call
+        ) -> VerificationReceipt:
+            nonlocal calls
+            calls += 1
+            return (no_proof if calls - 1 == bad else honest_proof)(r, p, a)
+
+        svc = BountyService(
+            tmp_path / str(bad_call),
+            [spec],
+            jailed(EvidenceLevel.VERIFIED_ORACLE, edit),
+            principal=None,
+            clock=clock,
+        )
+        result = submit(svc, ruler_patch(RULER_55), "alice", spec)
+        assert result["status"] == ("verified" if bad_call is None else "rejected")
+        svc.close()
 
 
 def test_receipts_do_not_overstate_the_sandbox(service: BountyService) -> None:
@@ -1474,7 +1773,7 @@ def test_p2_2_unaccepted_sandbox_blocked_at_service_and_store_boundaries(
                 ),
             }
         )
-        return updated.model_copy(update={"receipt_id": compute_receipt_id(updated)})
+        return sign_receipt(updated, problem, attempt, hostile=(REJECT_CMD,))
 
     svc3 = BountyService(
         tmp_path / "accepted", [code_spec], accepted_witness, principal=None, clock=clock

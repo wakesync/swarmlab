@@ -56,8 +56,10 @@ class McpReceipt(BaseModel):
     """Verification result for one MCP submission.
 
     ``baseline_metric`` is the frontier value the candidate was scored against, not
-    the bounty's original baseline. The isolation fields are copied from the Witness
-    receipt, so a signature proves who issued the result, not how strong the sandbox was.
+    the bounty's original baseline. ``sandbox_kind`` and ``witness_receipt_id`` are those of
+    the Witness receipt, for a timed bounty of the median replicate. ``evidence_level`` is the
+    lowest of all replicates, and ``security_acceptance`` is true only if it is for all of them.
+    So a signature proves who issued the result, not how strong the sandbox was.
     """
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)

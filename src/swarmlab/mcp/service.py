@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
 import secrets
+import shlex
 import sqlite3
 import threading
 import time
@@ -16,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar, Literal, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from swarmlab.contracts import (
     Attempt,
@@ -28,7 +30,10 @@ from swarmlab.contracts import (
     compute_marginal_delta,
     compute_receipt_id,
     max_evidence_level,
+    sha256_text,
 )
+from swarmlab.contracts.frontier import is_real_base
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.secret_guard import detect_credential
 from swarmlab.mcp.attested import AttestedEval, attested_ok
 from swarmlab.mcp.models import (
@@ -50,7 +55,7 @@ from swarmlab.mcp.receipts import (
     seal_receipt,
     verify_receipt,
 )
-from swarmlab.mcp.store import Lease, McpStore, Submission
+from swarmlab.mcp.store import MAX_QUORUM_BYTES, Lease, McpStore, Submission
 from swarmlab.mcp.witness import WitnessBackend
 
 DATABASE_FILE = "mcp.sqlite3"
@@ -85,6 +90,45 @@ class NoDeposit:
     def refusal(self, contributor_id: str, action: str) -> str | None:
         del contributor_id, action
         return None
+
+
+class _WaitingQuorum(BaseModel):
+    """All replicates of a timed result that waits for an earlier commitment.
+
+    They are checked again when it settles, so no stored summary has to be trusted. This must
+    not parse as one receipt: older servers would settle that without the other replicates.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    quorum_version: Literal[1]
+    replicates: tuple[VerificationReceipt, ...]
+
+
+def _quorum_problem(samples: Sequence[VerificationReceipt]) -> str | None:
+    """Why these replicates are not independent measurements of the same thing, or None."""
+    if len({(r.environment_digest, r.sandbox_kind) for r in samples}) > 1:
+        return "the Witness replicates ran in different environments"
+    if sum(len(r.model_dump_json().encode()) for r in samples) > MAX_QUORUM_BYTES:
+        return "the Witness replicates are too large"
+    # The content ID leaves out the time, so equal replays without any identity share one. That
+    # is no proof of a duplicate, and without a signature they support at most LIMITED.
+    if all(r.run_id is r.request_nonce is r.signature_hex is None for r in samples):
+        return None
+    for ids in ([r.run_id for r in samples], [r.request_nonce for r in samples]):
+        names = [(value or "").strip() for value in ids]
+        if not all(names):
+            return "a Witness replicate has no run or nonce"
+        if len(set(names)) != len(names):
+            return "duplicate Witness run or nonce"
+    return None
+
+
+def _median(samples: Sequence[VerificationReceipt], bounty: BountySpec) -> VerificationReceipt:
+    """The replicate that gives the metric, as its Witness signed it."""
+    maximize = bounty.direction.value == "maximize"
+    ordered = sorted(samples, key=lambda r: r.metric_value or 0, reverse=maximize)
+    return ordered[len(ordered) // 2]
 
 
 def iso_utc(epoch: float) -> str:
@@ -678,11 +722,61 @@ class BountyService:
                 bounty = self._bounties.get(sub.bounty_id)
                 if bounty is None:
                     continue
-                witnessed = VerificationReceipt.model_validate_json(raw)
-                if bounty.executes_code and not witnessed.security_acceptance:
-                    self._finalize(sub, "pending", Verdict.ERROR, witnessed, "sandbox not accepted")
+                attempt = self._stored_attempt(sub)
+                samples = self._waiting_samples(raw, bounty)
+                if attempt is None or not samples:
+                    # Left pending, it would hold back all later results for the bounty.
+                    reason = "unreadable stored result"
+                    self._finalize(sub, "pending", Verdict.ERROR, None, reason)
+                    continue
+                # The same rules as in _verify. The row can be older than they are, or edited.
+                refusals = (self._refusal(sample, attempt, bounty) for sample in samples)
+                refusal = next((found for found in refusals if found is not None), None)
+                if refusal is None and bounty.timed:
+                    reason = _quorum_problem(samples)
+                    if len(samples) != bounty.min_replicates:
+                        # Older servers parked only the median, so nothing shows the others.
+                        reason = "wrong number of replicates in the waiting result; submit it again"
+                    refusal = None if reason is None else (Verdict.ERROR, None, reason)
+                if refusal is not None:
+                    self._finalize(sub, "pending", *refusal)
                 else:
-                    self._finalize(sub, "pending", Verdict.PASS, witnessed, None)
+                    median = _median(samples, bounty)
+                    self._finalize(sub, "pending", Verdict.PASS, median, None, samples)
+
+    @staticmethod
+    def _stored_attempt(submission: Submission) -> Attempt | None:
+        """The attempt in the database, or None if it is unreadable or not for this submission."""
+        try:
+            attempt = Attempt.model_validate_json(submission.attempt_json or "")
+            digest = patch_sha256(attempt.patch_diff)
+        except (ValidationError, McpError):
+            return None
+        same = (submission.submission_id, submission.patch_sha256)
+        return attempt if (attempt.metadata.get("submission_id"), digest) == same else None
+
+    @staticmethod
+    def _waiting_samples(raw: str, bounty: BountySpec) -> tuple[VerificationReceipt, ...]:
+        """The receipts of a waiting result, or none if it is unreadable."""
+        if bounty.timed:
+            with contextlib.suppress(ValidationError):
+                return _WaitingQuorum.model_validate_json(raw).replicates
+        # A timed result in this form is from an older server. Its count refuses it.
+        with contextlib.suppress(ValidationError):
+            return (VerificationReceipt.model_validate_json(raw),)
+        return ()
+
+    def _refusal(
+        self, witnessed: VerificationReceipt, attempt: Attempt, bounty: BountySpec
+    ) -> tuple[Verdict, VerificationReceipt | None, str | None] | None:
+        """How this receipt ends the check, or None if it is an accepted PASS."""
+        if reason := self._witness_problem(witnessed, attempt, bounty):
+            return Verdict.ERROR, None, reason
+        if witnessed.verdict is not Verdict.PASS:
+            return witnessed.verdict, witnessed, witnessed.failure_reason
+        if bounty.executes_code and not witnessed.security_acceptance:
+            return Verdict.ERROR, witnessed, "sandbox not accepted"
+        return None
 
     def _verify(
         self,
@@ -693,8 +787,11 @@ class BountyService:
         fenced: threading.Event,
         caller_retries: bool,
     ) -> Submission:
-        assert submission.attempt_json is not None
-        attempt = Attempt.model_validate_json(submission.attempt_json)
+        attempt = self._stored_attempt(submission)
+        if attempt is None:
+            return self._finalize(
+                submission, "running", Verdict.ERROR, None, "unreadable stored attempt"
+            )
         problem = bounty.verification_problem
         required = bounty.min_replicates if bounty.timed else 1
         samples: list[VerificationReceipt] = []
@@ -769,28 +866,19 @@ class BountyService:
                 return self._finalize(
                     submission, "running", Verdict.ERROR, None, "invalid Witness receipt"
                 )
-            reason = self._witness_problem(witnessed, attempt, bounty)
-            if reason:
-                return self._finalize(submission, "running", Verdict.ERROR, None, reason)
-            if witnessed.verdict is not Verdict.PASS:
-                return self._finalize(
-                    submission, "running", witnessed.verdict, witnessed, witnessed.failure_reason
-                )
-            if bounty.executes_code and not witnessed.security_acceptance:
-                return self._finalize(
-                    submission, "running", Verdict.ERROR, witnessed, "sandbox not accepted"
-                )
+            if refusal := self._refusal(witnessed, attempt, bounty):
+                return self._finalize(submission, "running", *refusal)
             samples.append(witnessed)
+            if bounty.timed and (reason := _quorum_problem(samples)):
+                return self._finalize(submission, "running", Verdict.ERROR, None, reason)
         if fenced.is_set():
             return self._reload(submission)
         if len(samples) < required:
             return self._finalize(
                 submission, "running", Verdict.ERROR, None, "insufficient Witness quorum replicates"
             )
-        samples.sort(
-            key=lambda r: r.metric_value or 0, reverse=bounty.direction.value == "maximize"
-        )
-        return self._finalize(submission, "running", Verdict.PASS, samples[len(samples) // 2], None)
+        median = _median(samples, bounty)
+        return self._finalize(submission, "running", Verdict.PASS, median, None, samples)
 
     @staticmethod
     def _witness_problem(
@@ -804,7 +892,8 @@ class BountyService:
         if (
             witnessed.attempt_id != attempt.attempt_id
             or witnessed.problem_id != bounty.bounty_id
-            or witnessed.replayed_from_base_sha != bounty.problem.base_sha
+            or {witnessed.replayed_from_base_sha, attempt.base_sha} != {bounty.problem.base_sha}
+            or not is_real_base(bounty.problem.base_sha)
             or witnessed.receipt_id != compute_receipt_id(witnessed)
         ):
             return "the Witness receipt does not match this submission"
@@ -812,6 +901,15 @@ class BountyService:
             witnessed.verdict, witnessed.sandbox_kind, witnessed.security_acceptance
         ):
             return "the Witness receipt claims too much evidence"
+        # attempt_id is not signed. A proof belongs to the patch and command that it names.
+        command = sha256_text(shlex.join(bounty.problem.verifier.command))
+        if witnessed.patch_sha256 not in (
+            None,
+            sha256_text(attempt.patch_diff),
+        ) or witnessed.command_sha256 not in (None, command):
+            return "the Witness receipt is for another patch or verifier command"
+        if not receipt_evidence_supported(witnessed):
+            return "the Witness receipt has no valid proof for its evidence level"
         if witnessed.verdict is Verdict.PASS and (metric is None or metric <= 0.0):
             return "the Witness metric cannot be scored"
         return None
@@ -823,11 +921,24 @@ class BountyService:
         verdict: Verdict,
         witnessed: VerificationReceipt | None,
         reason: str | None,
+        samples: Sequence[VerificationReceipt] = (),
         *,
         allow_deadline_timeout: bool = False,
     ) -> Submission:
         bounty = self._bounties[submission.bounty_id]
         verified_at = iso_utc(self._clock())
+        # A timed result promises only what all of its replicates support.
+        samples = samples or (() if witnessed is None else (witnessed,))
+        level = min((r.evidence_level for r in samples), default=EvidenceLevel.UNTESTED)
+        accepted = bool(samples) and all(r.security_acceptance for r in samples)
+        evidence = None
+        if witnessed is not None and verdict is Verdict.PASS:
+            stored = (
+                _WaitingQuorum(quorum_version=1, replicates=tuple(samples))
+                if bounty.timed
+                else witnessed
+            )
+            evidence = stored.model_dump_json()
 
         def build(best: float, eligible: bool) -> McpReceipt:
             metric = witnessed.metric_value if witnessed is not None else None
@@ -841,10 +952,7 @@ class BountyService:
                 and metric is not None
                 and verdict is Verdict.PASS
                 and delta > 0.0
-                and (
-                    not bounty.executes_code
-                    or (witnessed is not None and witnessed.security_acceptance)
-                )
+                and (not bounty.executes_code or accepted)
                 and (not bounty.timed or delta > best * bounty.noise_floor_ratio)
             )
             return seal_receipt(
@@ -869,10 +977,8 @@ class BountyService:
                     ),
                     witness_receipt_id=None if witnessed is None else witnessed.receipt_id,
                     sandbox_kind=None if witnessed is None else witnessed.sandbox_kind,
-                    security_acceptance=witnessed is not None and witnessed.security_acceptance,
-                    evidence_level=(
-                        EvidenceLevel.UNTESTED if witnessed is None else witnessed.evidence_level
-                    ),
+                    security_acceptance=accepted,
+                    evidence_level=level,
                     failure_reason=reason,
                     verified_at_utc=verified_at,
                     public_key_hex="0" * 64,
@@ -886,9 +992,7 @@ class BountyService:
             old_state,
             bounty,
             build,
-            witnessed.model_dump_json()
-            if witnessed is not None and verdict is Verdict.PASS
-            else None,
+            evidence,
             self._clock(),
             running_lease_ttl_s=self._limits.running_lease_ttl_s,
             allow_deadline_timeout=allow_deadline_timeout,
