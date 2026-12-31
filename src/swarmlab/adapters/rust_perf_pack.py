@@ -5,6 +5,7 @@ Only the materialized files belong in agent workspaces. Never expose the pack.
 """
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -27,6 +28,41 @@ _PACK = Path(__file__).resolve().parents[3] / "problems" / "rust-perf-pack-v1"
 _LOCK = "9c8b5111fbd0474e5dc3047a982321e3475b19e8977b7ceecb54c759855c0cbc"
 _LIMIT = 32768
 _REAP_TIMEOUT_S = 5.0
+# Budget for waiting on the four compiler runs and the driver, five times ``_DRIVER_LIMIT_S``.
+# They share it, because a small limit for each would mostly measure the load of the host. It does
+# not strictly limit the elapsed time: starting and killing processes, file access and cleanup
+# can add to it. Each process also has a limit of 12 CPU seconds, which stops a busy compiler.
+_WALL_LIMIT_S = 75.0
+_DRIVER_LIMIT_S = 15.0
+_DETAIL_LIMIT = 300
+# Every fixed text this module gives a ``ValueError`` or ``SubprocessError``. Those types do not
+# show who raised them, so ``Result.detail`` quotes no other text of theirs.
+_OWN_TEXTS = frozenset(
+    {
+        "assignment drift",
+        "driver output exceeds its limit",
+        "expected empty destination",
+        "invalid child process group",
+        "invalid directory",
+        "invalid pack",
+        "invalid repetitions",
+        "invalid source",
+        "invalid task id",
+        "invalid timing",
+        "invalid timing report",
+        "not a regular file",
+        "size or digest mismatch",
+        "split not permitted",
+        "symlink destination",
+        "symlink workspace",
+        "unexpected files",
+        "unexpected pack entry",
+        "unknown or unavailable task",
+        "unreadable pack",
+        "unsupported macro",
+        "unsupported syntax",
+    }
+)
 # ``Popen.returncode`` for a lost status. No real exit code or signal has this value.
 _LOST_STATUS = sys.maxsize
 CALIBRATION_SEED = 0x76BE1234
@@ -56,6 +92,9 @@ class Result:
     # source or a wrong output. A failed compiler or driver run is not, because a full disk
     # looks the same as a bad program.
     conclusive: bool = False
+    # Why a result is not conclusive: the stage, its duration and the kind of failure. For logs
+    # only. It never holds compiler output, which quotes the source, or a path.
+    detail: str = ""
 
 
 def _read(path: Path, digest: str | None = None) -> bytes:
@@ -185,6 +224,47 @@ class _ToolchainError(Exception):
 
 class _CleanupError(subprocess.SubprocessError):
     """The child or its group could not be safely started, verified, killed or reaped."""
+
+
+class _StageNote(str):
+    """Marks a note of ``_stage``, because anyone can add a note to an exception."""
+
+
+@contextlib.contextmanager
+def _stage(name: str) -> Generator[None]:
+    """Note the stage and its duration on any error that leaves the block."""
+    start = time.monotonic()
+    try:
+        yield
+    except Exception as exc:
+        exc.add_note(_StageNote(f"{name} after {time.monotonic() - start:.1f} s"))
+        raise
+
+
+def _describe(exc: BaseException) -> str:
+    """Name a failure and its causes within ``_DETAIL_LIMIT`` characters.
+
+    Only texts and notes of this module are used. Others may quote a path, a command or the output
+    of the submission.
+    """
+    parts: list[str] = []
+    link: BaseException | None = exc
+    while link is not None and len(parts) < 4:
+        text = type(link).__name__
+        if isinstance(link, subprocess.CalledProcessError):
+            text = f"exit code {link.returncode}"
+            if link.returncode < 0:
+                text = f"killed by signal {-link.returncode}"
+        elif isinstance(link, subprocess.TimeoutExpired):
+            text = "wall time limit reached"
+        elif isinstance(link, OSError) and isinstance(link.errno, int):
+            text += f" {errno.errorcode.get(link.errno, link.errno)}"
+        elif isinstance(link, _ToolchainError | _CleanupError) or str(link) in _OWN_TEXTS:
+            text += f": {link}"
+        notes: list[object] = getattr(link, "__notes__", [])
+        parts.append(" in ".join([text, *(n for n in notes if isinstance(n, _StageNote))]))
+        link = link.__cause__
+    return "; ".join(parts)[:_DETAIL_LIMIT]
 
 
 def _exclusive_reaping() -> bool:
@@ -356,6 +436,14 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
         raise _ToolchainError("missing rustc")
     files: dict[str, str] = json.loads(_read(_PACK / "lock.json", _LOCK))
     driver = _read(_PACK / "bench.rs", files["bench.rs"])
+    deadline = time.monotonic() + _WALL_LIMIT_S
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("rust kernel", _WALL_LIMIT_S)
+        return left
+
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         # Give both arms the same cache-line alignment. Even identical inner
@@ -382,31 +470,37 @@ def _run(baseline: str, source: str, reps: int, seed: int) -> str:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=15,
+                timeout=remaining(),
                 check=True,
             )
 
         # Probe the actual option rather than rejecting newer compatible rustc builds.
         try:
-            compile_rust("--print", "cfg")
+            with _stage("flag probe"):
+                compile_rust("--print", "cfg")
         except _CleanupError:
             raise  # Says nothing about the toolchain.
         except (OSError, subprocess.SubprocessError) as exc:
             raise _ToolchainError("rustc alignment flag probe failed") from exc
         (root / "candidate.rs").write_text(source, encoding="ascii")
-        compile_rust("--crate-type=rlib", "candidate.rs")
+        with _stage("candidate build"):
+            compile_rust("--crate-type=rlib", "candidate.rs")
         (root / "baseline.rs").write_text(baseline, encoding="ascii")
-        compile_rust("--crate-type=rlib", "baseline.rs")
+        with _stage("baseline build"):
+            compile_rust("--crate-type=rlib", "baseline.rs")
         (root / "bench.rs").write_bytes(driver)
-        compile_rust(
-            "bench.rs",
-            "--extern",
-            "candidate=libcandidate.rlib",
-            "--extern",
-            "baseline=libbaseline.rlib",
-        )
+        with _stage("driver build"):
+            compile_rust(
+                "bench.rs",
+                "--extern",
+                "candidate=libcandidate.rlib",
+                "--extern",
+                "baseline=libbaseline.rlib",
+            )
         command = [*limits, "--as=268435456", "--", "./bench", str(reps), str(seed)]
-        return _run_driver(command, tmp, 15).decode("ascii").strip()
+        with _stage("driver run"):
+            output = _run_driver(command, tmp, min(_DRIVER_LIMIT_S, remaining()))
+            return output.decode("ascii").strip()
 
 
 def _score(output: str, reps: int, changed: bool, seed: int = CALIBRATION_SEED) -> Result:
@@ -474,6 +568,7 @@ def verify_candidate(
         changed = re.findall(r"\w+|\S", source) != re.findall(r"\w+|\S", baseline)
         return _score(_run(baseline, source, reps, seed), reps, changed, seed)
     except _ToolchainError as exc:
-        return Result(error=str(exc), seed=seed)
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        return Result(error="invalid submission or worker failure", seed=seed)
+        return Result(error=str(exc), seed=seed, detail=_describe(exc))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        error = "invalid submission or worker failure"
+        return Result(error=error, seed=seed, detail=_describe(exc))
