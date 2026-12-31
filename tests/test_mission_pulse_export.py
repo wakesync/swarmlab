@@ -22,7 +22,10 @@ from swarmlab.contracts.mission_control import (
     MAX_PULSE_BYTES,
     PulseDocument,
     PulseGateway,
+    PulseNodes,
     PulseRun,
+    PulseSandboxes,
+    PulseWitness,
     canonical_mission_bytes,
     parse_pulse_document,
 )
@@ -34,6 +37,7 @@ from test_mission_control_contract import _canary_catalog
 AT = "2026-12-31T08:00:00Z"
 SHA = "6acf32e1dfb313d2a8233d744cb7968962deddb1"
 MAX_SAFE = 2**53 - 1
+MAX_COUNT = 2**20
 # Assembled, so that the source lines in a traceback do not hold it.
 MARK = "zq7" + "private"
 
@@ -51,7 +55,7 @@ HIBERNATION: dict[str, Any] = {
     "pressure_mode": "normal",
     "tier_free_bytes": {"ram_tmpfs": 1},
 }
-BAD_COUNTS: tuple[object, ...] = (None, True, False, -1, 1.0, "1", [1], {}, 2**70)
+BAD_COUNTS: tuple[object, ...] = (None, True, False, -1, 1.0, "1", [1], {}, MAX_COUNT + 1, 2**70)
 
 
 def node(**changes: Any) -> dict[str, Any]:
@@ -196,7 +200,6 @@ READ_FIELDS = (
         *({**HIBERNATION, "version": version} for version in (0, 2, True, 1.0, "1", None)),
         *({k: v for k, v in HIBERNATION.items() if k != name} for name in READ_FIELDS),
         *({**HIBERNATION, name: count} for name in READ_FIELDS for count in BAD_COUNTS),
-        *({**HIBERNATION, name: 2**20 + 1} for name in READ_FIELDS),
         {**HIBERNATION, "active_exec_slots": 5},
         {**HIBERNATION, "wake_queue_depth": 4},
     ],
@@ -209,7 +212,7 @@ def test_malformed_hibernation_falls_back_to_plain_slots(block: object) -> None:
 
 
 def test_hibernation_limits_match_the_registry() -> None:
-    top = 2**20
+    top = MAX_COUNT
     block = {
         **HIBERNATION,
         **dict.fromkeys(("max_active_exec_slots", "active_exec_slots"), top),
@@ -233,7 +236,7 @@ def test_idle_hibernation_fleet_reports_zero_not_null() -> None:
 
 
 @pytest.mark.parametrize("name", ["active_slots", "max_slots"])
-@pytest.mark.parametrize("count", [..., *BAD_COUNTS, 2**20 + 1])
+@pytest.mark.parametrize("count", [..., *BAD_COUNTS])
 def test_invalid_plain_slots_add_neither_half(name: str, count: object) -> None:
     document = pulse(node(**{name: count}), node())
     assert document.nodes.reachable == 2
@@ -241,6 +244,15 @@ def test_invalid_plain_slots_add_neither_half(name: str, count: object) -> None:
     # hibernation_v1 does not need the plain fields.
     slept = pulse(node(**{name: count}, hibernation_v1=HIBERNATION)).sandboxes
     assert (slept.active_exec_slots, slept.max_active_exec_slots) == (1, 4)
+
+
+def test_more_active_than_maximum_plain_slots_add_neither_half() -> None:
+    document = pulse(node(active_slots=9, max_slots=8), node())
+    assert document.nodes.reachable == 2
+    assert document.sandboxes == pulse(node()).sandboxes
+    for active, maximum in ((8, 8), (0, 0), (MAX_COUNT, MAX_COUNT)):
+        sandboxes = pulse(node(active_slots=active, max_slots=maximum)).sandboxes
+        assert (sandboxes.active_exec_slots, sandboxes.max_active_exec_slots) == (active, maximum)
 
 
 # Storage, build and Witness ------------------------------------------------
@@ -336,12 +348,36 @@ def test_one_daemon_under_two_names_is_refused(second: dict[str, Any]) -> None:
     assert pulse(node(daemon_id=None), node(daemon_id=[MARK]), node()).nodes.reachable == 3
 
 
-@pytest.mark.parametrize("name", ["active_verifies", "free_verify_slots"])
-def test_sums_stay_json_safe(name: str) -> None:
-    other = node(active_verifies=0, free_verify_slots=0)
-    assert pulse(node(**{name: MAX_SAFE}), other).nodes.reachable == 2
-    one_more = {**other, name: 1}
-    assert "JSON-safe" in str(refused(lambda: pulse(node(**{name: MAX_SAFE}), one_more)))
+def test_one_broken_worker_does_not_block_the_export() -> None:
+    top = node(active_verifies=MAX_COUNT, free_verify_slots=MAX_COUNT)
+    witness = pulse(top, top).witness
+    assert (witness.active_verifies, witness.available_slots) == (2 * MAX_COUNT, 2 * MAX_COUNT)
+    for count in (MAX_COUNT + 1, MAX_SAFE, 2**70):
+        document = pulse(node(), node(active_verifies=count))
+        assert document.nodes.reachable == 1
+        assert document.witness == pulse(node()).witness
+        document = pulse(node(), node(free_verify_slots=count))
+        assert document.nodes.reachable == 2
+        assert document.witness.available_slots is None
+
+
+@pytest.mark.parametrize("name", ["active_verifies", "available_slots"])
+def test_sums_stay_json_safe(tmp_path: Path, name: str) -> None:
+    # A sum of capped worker counts would need 2**33 nodes, so this limit is tested on a finished
+    # document. Through aggregate_pulse only the caller's own numbers can reach it.
+    output = tmp_path / "pulse.json"
+    document = pulse(node())
+    fits, over = (
+        _document_with(document, witness=document.witness.model_copy(update={name: total}))
+        for total in (MAX_SAFE, MAX_SAFE + 1)
+    )
+    export_pulse(fits, output)
+    old = output.read_bytes()
+    assert str(MAX_SAFE).encode() in old
+    assert "JSON-safe" in str(refused(lambda: export_pulse(over, output)))
+    assert output.read_bytes() == old
+    assert pulse(node(), publisher_seq=MAX_SAFE).publisher_seq == MAX_SAFE
+    assert "JSON-safe" in str(refused(lambda: pulse(node(), publisher_seq=MAX_SAFE + 1)))
 
 
 @pytest.mark.parametrize(
@@ -460,7 +496,7 @@ def test_output_over_the_size_limit_is_refused(tmp_path: Path) -> None:
     _refuse_everywhere(tmp_path, gateway=gateway, run=run)
 
 
-def test_largest_possible_pulse_is_far_below_the_limit() -> None:
+def test_largest_possible_pulse_is_far_below_the_limit(tmp_path: Path) -> None:
     top = MAX_SAFE
     gateway = PulseGateway(
         status="degraded",
@@ -479,13 +515,22 @@ def test_largest_possible_pulse_is_far_below_the_limit() -> None:
         rejected_attempts=top,
         started_at="2026-12-31T08:00:00.123456Z",
     )
-    document = pulse(
-        node(active_verifies=top, free_verify_slots=top, hibernation_v1=HIBERNATION),
-        publisher_seq=top,
-        gateway=gateway,
-        run=run,
+    document = _document_with(
+        pulse(node(), publisher_seq=top, gateway=gateway, run=run),
+        nodes=PulseNodes(expected=top, reachable=top, on_target_build=top),
+        sandboxes=PulseSandboxes(
+            active_exec_slots=top,
+            max_active_exec_slots=top,
+            logical_sessions=top,
+            hibernated_session_slots=top,
+            wake_queue_depth=top,
+            hibernation_reporting_nodes=top,
+        ),
+        witness=PulseWitness(active_verifies=top, available_slots=top),
     )
-    assert len(canonical_mission_bytes(document)) < MAX_PULSE_BYTES // 8
+    output = tmp_path / "pulse.json"
+    export_pulse(document, output)
+    assert output.stat().st_size < MAX_PULSE_BYTES // 8
 
 
 # Privacy -------------------------------------------------------------------
@@ -575,7 +620,7 @@ def test_private_fields_never_reach_bytes_or_errors(
     refused(lambda: pulse(*fleet, poisoned(0)))
     refused(lambda: pulse(*fleet, target_build=MARK + " "))
     refused(lambda: pulse(*fleet, sampled_at=MARK))
-    refused(lambda: pulse(*fleet, poisoned(3, active_verifies=MAX_SAFE)))
+    refused(lambda: pulse(*fleet, publisher_seq=MAX_SAFE + 1))
 
 
 # Export --------------------------------------------------------------------

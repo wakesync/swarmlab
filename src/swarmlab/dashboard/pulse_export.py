@@ -12,6 +12,8 @@ What a pulse does not show:
 - A partial fleet is visible only in the counts: ``reachable`` against ``expected``, and
   ``hibernation_reporting_nodes`` and ``storage.reporting_nodes`` against ``reachable``.
 - A reachable node without valid slot counts adds nothing to the exec slots. No count shows that.
+- Only the published ``hibernation_v1`` fields are checked, so a block that the registry rejects
+  for a field that is not published still counts as reporting.
 - Workers with ``hibernation_v1`` include running verifies in their active exec slots. Others do
   not, so a mixed fleet adds up both meanings.
 - The exporter does not check that ``publisher_seq`` increases. That is up to the caller.
@@ -54,9 +56,8 @@ type _Payload = Mapping[object, object]
 
 # The limits and the SHA rule are those of ``swarmlab.cluster.registry``, which this layer may not
 # import. The tests compare both.
-_MAX_SLOTS: Final = 1 << 20
+_MAX_COUNT: Final = 1 << 20
 _SAFE_INT_BITS: Final = 53
-_MAX_SAFE_INT: Final = (1 << _SAFE_INT_BITS) - 1
 _MAX_BUILD_SHA_CHARS: Final = 128
 _HEX_SHA_RE: Final = re.compile(r"[0-9a-fA-F]{7,64}", re.ASCII)
 
@@ -81,10 +82,10 @@ class _Hibernation(NamedTuple):
     wake_queue_depth: int
 
 
-def _counts(raw: _Payload, *names: str, limit: int = _MAX_SAFE_INT) -> tuple[int, ...] | None:
+def _counts(raw: _Payload, *names: str) -> tuple[int, ...] | None:
     """Return the named counts, or None if any is missing, not an exact int or out of range."""
     values = [raw.get(name) for name in names]
-    valid = tuple(value for value in values if is_strict_int(value) and 0 <= value <= limit)
+    valid = tuple(value for value in values if is_strict_int(value) and 0 <= value <= _MAX_COUNT)
     return valid if len(valid) == len(names) else None
 
 
@@ -93,7 +94,7 @@ def _hibernation(payload: _Payload) -> _Hibernation | None:
     if not isinstance(block, Mapping):
         return None
     raw = cast(_Payload, block)
-    counts = _counts(raw, *_Hibernation._fields, limit=_MAX_SLOTS)
+    counts = _counts(raw, *_Hibernation._fields)
     if _counts(raw, "version") != (1,) or counts is None:
         return None
     report = _Hibernation(*counts)
@@ -173,6 +174,7 @@ def aggregate_pulse(
     The keys are the caller's private node names. Only their number is used. A node is reachable
     if its payload is an object with ``ok: true`` and a valid ``active_verifies``. A malformed
     optional block does not hide a node, but the node does not count as reporting that block.
+    A worker count above 2**20 is invalid, so one broken worker cannot overflow a sum.
 
     Raises ``StaticExportError``, or ``StaticExportLeakError`` for private text.
     """
@@ -195,7 +197,7 @@ def aggregate_pulse(
         if report is not None:
             sleepers.append(report)
             slots.append((report.active_exec_slots, report.max_active_exec_slots))
-        elif plain := _counts(payload, "active_slots", "max_slots", limit=_MAX_SLOTS):
+        elif (plain := _counts(payload, "active_slots", "max_slots")) and plain[0] <= plain[1]:
             slots.append(plain)
     states = [state for payload, _ in nodes if (state := _storage_state(payload)) is not None]
     free = [found[0] for payload, _ in nodes if (found := _counts(payload, "free_verify_slots"))]
