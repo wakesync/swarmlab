@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import math
+import os
 import socket
+import stat
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -48,6 +52,7 @@ class _StressGatewayModule(Protocol):
     ModelPrice: Callable[..., Any]
     ProviderQuota: Callable[..., Any]
     LiveInterlockPolicy: Callable[..., Any]
+    LiveReservation: Callable[..., Any]
     LiveBudgetGuard: Callable[..., Any]
     KneePolicy: Callable[..., Any]
     WindowObservation: Callable[..., Any]
@@ -98,6 +103,15 @@ class _StressGatewayModule(Protocol):
         hostnames: Sequence[str] | None = None,
     ) -> dict[str, object]: ...
 
+    def write_receipt(
+        self,
+        output_path: Path,
+        payload: Mapping[str, object],
+        *,
+        extra_secrets: Sequence[str] = (),
+        max_bytes: int = ...,
+    ) -> dict[str, object]: ...
+
     def verify_receipt_digest(self, receipt: Mapping[str, object]) -> bool: ...
 
     def assert_receipt_clean(
@@ -143,6 +157,9 @@ def _make_gateway(
     max_tracked_slots: int = 128,
     max_connections: int = 128,
     default_token_budget: int = 10_000_000,
+    default_deadline_seconds: float = 120.0,
+    max_deadline_seconds: float = 600.0,
+    upstream_timeout_seconds: float = 10.0,
 ) -> InferenceGatewayServer:
     cfg = InferenceGatewayConfig(
         bind_host="127.0.0.1",
@@ -150,7 +167,9 @@ def _make_gateway(
         upstream_base_url=upstream_url,
         max_tracked_slots=max_tracked_slots,
         default_token_budget=default_token_budget,
-        upstream_timeout_seconds=10.0,
+        default_deadline_seconds=default_deadline_seconds,
+        max_deadline_seconds=max_deadline_seconds,
+        upstream_timeout_seconds=upstream_timeout_seconds,
     )
     return InferenceGatewayServer(
         cfg,
@@ -533,36 +552,54 @@ def _win(
     rpm: float,
     idx: int,
     *,
-    calls: int = 60,
+    calls: int | None = None,
     duration: float = 300.0,
     u429: int = 0,
+    l429: int = 0,
+    l504: int = 0,
+    e5xx: int = 0,
+    timeouts: int = 0,
+    other_err: int = 0,
+    completed: int | None = None,
     qp95: float = 0.2,
     goodput: float | None = None,
     tpm: float | None = None,
     seats: int = 4,
+    configured_duration: float | None = None,
 ) -> Any:
-    gp = rpm if goodput is None else goodput
+    actual_calls = max(50, round(rpm * duration / 60.0)) if calls is None else calls
+    comp = (
+        max(0, actual_calls - u429 - l429 - l504 - e5xx - timeouts - other_err)
+        if completed is None
+        else completed
+    )
+    gp = ((comp / duration) * 60.0 if duration > 0.0 else 0.0) if goodput is None else goodput
     return SG.WindowObservation(
         offered_rpm=rpm,
         window_index=idx,
         duration_seconds=duration,
-        offered_calls=calls,
-        completed_calls=max(0, calls - u429),
+        offered_calls=actual_calls,
+        completed_calls=comp,
         upstream_429_count=u429,
-        local_429_count=0,
+        local_429_count=l429,
+        local_504_count=l504,
         queue_p95_seconds=qp95,
         achieved_goodput_rpm=gp,
         achieved_tpm=(gp * 1152.0) if tpm is None else tpm,
         active_seats=seats,
+        error_5xx_count=e5xx,
+        timeout_count=timeouts,
+        other_error_count=other_err,
+        configured_duration_seconds=configured_duration,
     )
 
 
 def test_knee_detection_brackets_429_and_never_invents_exact_knee() -> None:
     windows = [
-        _win(40.0, 0, calls=100, u429=0),
-        _win(40.0, 1, calls=100, u429=1),  # 1% < 2% -> passes
-        _win(48.0, 0, calls=100, u429=2),  # 2% >= 2% -> fails
-        _win(48.0, 1, calls=100, u429=4),  # 4% >= 2% -> fails (repeated in 2 windows)
+        _win(40.0, 0, calls=200, u429=0, goodput=40.0),
+        _win(40.0, 1, calls=200, u429=2, goodput=40.0),  # 1% < 2% -> passes
+        _win(48.0, 0, calls=240, u429=5, goodput=48.0),  # 2.08% >= 2% -> fails
+        _win(48.0, 1, calls=240, u429=10, goodput=48.0),  # 4.17% >= 2% -> fails (repeated)
     ]
     report = SG.detect_knee(windows)
     assert report.status == "bracketed"
@@ -624,10 +661,10 @@ def test_knee_detection_lower_bound_and_inconclusive_cases() -> None:
 
     # Single-window unrepeated failure does not bracket.
     unrepeated = [
-        _win(20.0, 0, calls=60, u429=0),
-        _win(20.0, 1, calls=60, u429=0),
-        _win(40.0, 0, calls=60, u429=5),  # fail
-        _win(40.0, 1, calls=60, u429=0),  # pass
+        _win(20.0, 0, u429=0),
+        _win(20.0, 1, u429=0),
+        _win(40.0, 0, u429=10),  # 5% -> fail
+        _win(40.0, 1, u429=0),  # pass
     ]
     unrep_report = SG.detect_knee(unrepeated)
     assert unrep_report.status == "lower_bound"
@@ -637,8 +674,8 @@ def test_knee_detection_lower_bound_and_inconclusive_cases() -> None:
 
     # First tested level already fails (no passing baseline) -> inconclusive.
     first_fail = [
-        _win(50.0, 0, calls=60, u429=5),
-        _win(50.0, 1, calls=60, u429=5),
+        _win(50.0, 0, u429=15),
+        _win(50.0, 1, u429=15),
     ]
     inc_first = SG.detect_knee(first_fail)
     assert inc_first.status == "inconclusive"
@@ -652,7 +689,7 @@ def test_end_to_end_offline_load_ladder_brackets_429_knee_and_lower_bound(
 ) -> None:
     # Pool allows 35 requests per 0.40s sliding window (~5250 RPM).
     # At 3600 RPM (60 rps -> ~24 reqs / 0.4s): passes with 0% 429s.
-    # At 24000 RPM (400 rps -> 50 reqs in ~0.13s < 0.4s): >= 15/50 (30% >= 2%) 429s in both windows.
+    # At 8400 RPM (~56 requests per 0.4s) both windows exceed the pool limit.
     cfg = MockPoolUpstreamConfig(
         provider="openai",
         seed=2312,
@@ -665,7 +702,7 @@ def test_end_to_end_offline_load_ladder_brackets_429_knee_and_lower_bound(
     )
     with MockPoolUpstreamServer(cfg) as upstream, _make_gateway(upstream.url) as gw:
         ladder_cfg = SG.LadderConfig(
-            rpm_levels=(3600.0, 24000.0),
+            rpm_levels=(3600.0, 8400.0),
             windows_per_level=2,
             calls_per_window=50,
             window_duration_seconds=0.20,
@@ -686,7 +723,7 @@ def test_end_to_end_offline_load_ladder_brackets_429_knee_and_lower_bound(
         assert result.leaked_leases == 0
         assert result.knee.status == "bracketed"
         assert result.knee.last_passing_rpm == 3600.0
-        assert result.knee.first_failing_rpm == 24000.0
+        assert result.knee.first_failing_rpm == 8400.0
         assert result.knee.exact_knee_rpm is None
         assert result.knee.active_seats >= 1
 
@@ -701,7 +738,7 @@ def test_end_to_end_offline_load_ladder_brackets_429_knee_and_lower_bound(
                 calls_per_window=50,
                 window_duration_seconds=0.05,
                 logical_slots=4,
-                pace_requests=False,
+                pace_requests=True,
             ),
             knee_policy=SG.KneePolicy(min_window_duration_seconds=0.05, min_calls_per_window=50),
             upstream=upstream,
@@ -992,7 +1029,7 @@ def test_receipt_redaction_strips_secrets_headers_hostnames_and_verifies_sha256(
         },
     }
     receipt = SG.build_receipt(raw_payload, extra_secrets=(DUMMY_UPSTREAM_KEY,))
-    serialized = json.dumps(receipt, sort_keys=True)
+    serialized = json.dumps(receipt, sort_keys=True, allow_nan=False)
 
     assert fake_api_key not in serialized
     assert fake_pem not in serialized
@@ -1011,7 +1048,7 @@ def test_receipt_redaction_strips_secrets_headers_hostnames_and_verifies_sha256(
 
     # assert_receipt_clean fails closed on leaked secrets or hostnames.
     with pytest.raises(ValueError, match="receipt redaction check failed"):
-        SG.assert_receipt_clean(json.dumps({"leak": fake_api_key}))
+        SG.assert_receipt_clean(json.dumps({"leak": fake_api_key}, allow_nan=False))
 
 
 def test_cli_dry_run_mock_execution_and_live_refusal(tmp_path: Path) -> None:
@@ -1036,7 +1073,7 @@ def test_cli_dry_run_mock_execution_and_live_refusal(tmp_path: Path) -> None:
             "--windows-per-level",
             "2",
             "--calls-per-window",
-            "20",
+            "50",
             "--window-seconds",
             "0.05",
             "--slots",
@@ -1054,3 +1091,771 @@ def test_cli_dry_run_mock_execution_and_live_refusal(tmp_path: Path) -> None:
     assert oracle_dict["duplicate_upstream_calls"] == 0
     assert oracle_dict["double_charged_tokens"] == 0
     assert oracle_dict["conflict_status_code"] == 409
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 2 regression tests (P1 #1-#6, P2 #7-#10, P3 #11)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_complete_redaction_api_suffixes_pem_body_hosts_ips_and_dict_keys() -> None:
+    ant_suffix = "AntSecretSuffix9876543210"
+    proj_suffix = "ProjSecretSuffix1234567890"
+    svc_suffix = "SvcAcctSecretSuffix555555"
+    plain_suffix = "PlainSecretSuffixABCDEF1234"
+    classic_suffix = "GhpSecretSuffix777777777"
+    ghpat_suffix = "GhPatSecretSuffix888888888"
+    bearer_suffix = "BearerTokenSecretSuffix424242"
+    pem_body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwUniquePemBodyXYZ"
+
+    ant_key = "sk" + "-ant-" + ant_suffix
+    proj_key = "sk" + "-proj-" + proj_suffix
+    svc_key = "sk" + "-svcacct-" + svc_suffix
+    plain_key = "sk" + "-" + plain_suffix
+    classic_key = "gh" + "p_" + classic_suffix
+    ghpat_key = "github" + "_pat_" + ghpat_suffix
+    pem_block = (
+        "-----BEGIN "
+        + "RSA PRIVATE KEY-----\n"
+        + pem_body_line
+        + "\nSECONDLINEOFPRIVATEKEYBODY==\n"
+        + "-----END RSA PRIVATE KEY-----"
+    )
+
+    payload: dict[str, object] = {
+        "mode": "mock",
+        "notes": [
+            f"tokens: {ant_key} {proj_key} {svc_key} {plain_key} {classic_key} {ghpat_key}",
+            f"auth: Bearer {bearer_suffix}",
+            pem_block,
+            "hosts: robot-swarm-1 robot-swarm-6 api.openai.com db.corp.internal:5432",
+            "ips: 203.0.113.42 8.8.8.8:443 2001:db8::42 [2a01:4f8:c2c:1d5a::1]:8443",
+            "loopback_ok: 127.0.0.1 localhost ::1",
+        ],
+        "custom_api_key": "raw-unprefixed-secret-value-1",
+        "headers": {"X-" + ant_key: "secret-header-value"},
+        proj_key: "secret-key-value",
+        "nested": {"customAccessToken": "unprefixed-camel-case"},
+        "client_secret": "raw-unprefixed-secret-value-2",
+        "service_token": "raw-unprefixed-secret-value-3",
+        "db_password": "raw-unprefixed-secret-value-4",
+        "remote_host": "hidden-node-name",
+        "public_ip": "198.51.100.99",
+        "total_tokens": 2048,
+    }
+    receipt = SG.build_receipt(payload)
+    serialized = json.dumps(receipt, sort_keys=True, allow_nan=False)
+
+    for forbidden in (
+        ant_suffix,
+        proj_suffix,
+        svc_suffix,
+        plain_suffix,
+        classic_suffix,
+        ghpat_suffix,
+        bearer_suffix,
+        pem_body_line,
+        "SECONDLINEOFPRIVATEKEYBODY",
+        "robot-swarm-1",
+        "robot-swarm-6",
+        "api.openai.com",
+        "db.corp.internal",
+        "203.0.113.42",
+        "8.8.8.8",
+        "2001:db8::42",
+        "2a01:4f8:c2c:1d5a::1",
+        "secret-header-value",
+        "secret-key-value",
+        "unprefixed-camel-case",
+        "raw-unprefixed-secret-value-1",
+        "raw-unprefixed-secret-value-2",
+        "raw-unprefixed-secret-value-3",
+        "raw-unprefixed-secret-value-4",
+        "hidden-node-name",
+        "198.51.100.99",
+    ):
+        assert forbidden not in serialized, f"leaked {forbidden!r} in receipt"
+
+    assert receipt["total_tokens"] == 2048
+    assert "127.0.0.1" in serialized
+    assert SG.verify_receipt_digest(receipt) is True
+
+    # assert_receipt_clean must fail closed on robot-swarm host, public IP, and PEM blocks.
+    for leak_obj in (
+        {"host": "robot-swarm-1"},
+        {"ip": "203.0.113.42"},
+        {"ip6": "2001:db8::42"},
+        {"pem": pem_block},
+        {"bare": "api.openai.com"},
+    ):
+        with pytest.raises(ValueError, match="receipt redaction check failed"):
+            SG.assert_receipt_clean(json.dumps(leak_obj, allow_nan=False))
+
+
+def test_r2_real_window_duration_offered_rate_duplicate_index_and_threshold_50() -> None:
+    # 1. Duplicate window_index cannot count as 2 qualifying windows.
+    dup_windows = [
+        _win(40.0, 0, calls=200, duration=300.0, u429=0),
+        _win(40.0, 0, calls=200, duration=300.0, u429=0),
+    ]
+    dup_report = SG.detect_knee(dup_windows)
+    assert dup_report.status == "inconclusive"
+    assert dup_report.spec_window_compliant is False
+    assert "duplicate_window_index" in dup_report.levels[0].triggers
+
+    # 2. Offered-rate mismatch (claiming 100 RPM with only 60 calls in 300s = 12 RPM) fails qualification.
+    mismatch_windows = [
+        _win(100.0, 0, calls=60, duration=300.0, u429=0),
+        _win(100.0, 1, calls=60, duration=300.0, u429=0),
+    ]
+    mm_report = SG.detect_knee(mismatch_windows)
+    assert mm_report.status == "inconclusive"
+    assert mm_report.spec_window_compliant is False
+    assert "offered_rate_mismatch" in mm_report.levels[0].triggers
+
+    # 3. Premature short-circuit (duration < configured_duration_seconds) fails qualification.
+    short_windows = [
+        _win(40.0, 0, calls=200, duration=300.0, configured_duration=600.0, u429=0),
+        _win(40.0, 1, calls=200, duration=300.0, configured_duration=600.0, u429=0),
+    ]
+    short_report = SG.detect_knee(short_windows)
+    assert short_report.status == "inconclusive"
+    assert short_report.spec_window_compliant is False
+
+    # 4. Unpaced fast window records true measured elapsed_seconds (NOT fabricated configured duration).
+    cfg = MockPoolUpstreamConfig(provider="openai", seat_count=2)
+    with MockPoolUpstreamServer(cfg) as upstream, _make_gateway(upstream.url) as gw:
+        res = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(600.0,),
+                windows_per_level=2,
+                calls_per_window=50,
+                window_duration_seconds=300.0,
+                logical_slots=4,
+                pace_requests=False,
+            ),
+            upstream=upstream,
+        )
+        assert all(w.elapsed_seconds < 300.0 for w in res.windows)
+        assert res.knee.status == "inconclusive"
+        assert res.knee.spec_window_compliant is False
+
+        # 5. Default policy NEVER lowers min_calls_per_window below 50 to match calls_per_window=20.
+        res_20 = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(12000.0,),
+                windows_per_level=2,
+                calls_per_window=20,
+                window_duration_seconds=0.05,
+                logical_slots=4,
+                pace_requests=True,
+            ),
+            upstream=upstream,
+        )
+        assert res_20.knee.status == "inconclusive"
+        assert res_20.knee.spec_window_compliant is False
+
+
+def test_r2_lease_renewal_past_deadline_horizon_and_timeout_zero_goodput_gating() -> None:
+    # 1. Run a window >3x longer than gateway max_deadline_seconds (simulating >30s window vs 30s lease).
+    cfg = MockPoolUpstreamConfig(provider="openai", seat_count=2)
+    with (
+        MockPoolUpstreamServer(cfg) as upstream,
+        _make_gateway(
+            upstream.url,
+            default_deadline_seconds=0.25,
+            max_deadline_seconds=0.25,
+        ) as gw,
+    ):
+        res = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(3600.0,),
+                windows_per_level=1,
+                calls_per_window=55,
+                window_duration_seconds=0.90,
+                logical_slots=2,
+                max_workers=4,
+                pace_requests=True,
+                lease_deadline_seconds=0.25,
+            ),
+            knee_policy=SG.KneePolicy(
+                required_windows=1,
+                min_calls_per_window=50,
+                min_window_duration_seconds=0.80,
+            ),
+            upstream=upstream,
+        )
+        assert res.lease_renewals >= 2
+        assert res.leaked_leases == 0
+        assert res.windows[0].local_504_count == 0
+        assert res.windows[0].timeout_count == 0
+        assert res.windows[0].other_error_count == 0
+        assert res.windows[0].completed_calls == res.windows[0].offered_calls >= 55
+
+    # 2. Timeout / 5xx / zero-goodput windows MUST NOT pass or claim lower_bound_rpm.
+    timeout_wins = [
+        _win(40.0, 0, calls=200, duration=300.0, timeouts=200, completed=0, goodput=0.0),
+        _win(40.0, 1, calls=200, duration=300.0, timeouts=200, completed=0, goodput=0.0),
+    ]
+    to_report = SG.detect_knee(timeout_wins)
+    assert to_report.status == "inconclusive"
+    assert to_report.lower_bound_rpm is None
+    assert to_report.levels[0].verdict == "fail"
+
+    local_504_wins = [
+        _win(40.0, 0, calls=200, duration=300.0, l504=10),
+        _win(40.0, 1, calls=200, duration=300.0, l504=10),
+    ]
+    l504_report = SG.detect_knee(local_504_wins)
+    assert l504_report.status == "inconclusive"
+    assert l504_report.lower_bound_rpm is None
+    assert l504_report.levels[0].verdict == "inconclusive"
+
+    # End-to-end 100% 503 upstream -> zero goodput, never claims pass or lower_bound_rpm.
+    cfg_503 = MockPoolUpstreamConfig(provider="openai", seat_count=2, inject_503_rate=1.0)
+    with MockPoolUpstreamServer(cfg_503) as upstream, _make_gateway(upstream.url) as gw:
+        res_503 = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(12000.0,),
+                windows_per_level=2,
+                calls_per_window=50,
+                window_duration_seconds=0.05,
+                logical_slots=4,
+                pace_requests=True,
+            ),
+            knee_policy=SG.KneePolicy(min_window_duration_seconds=0.05, min_calls_per_window=50),
+            upstream=upstream,
+        )
+        assert res_503.total_completed_calls == 0
+        assert all(w.error_5xx_count >= 50 for w in res_503.windows)
+        assert res_503.knee.status == "inconclusive"
+        assert res_503.knee.lower_bound_rpm is None
+
+
+def test_r2_live_budget_guard_rpm_tpm_seats_targets_prompt_estimate_and_settlement() -> None:
+    clock = _VirtualClock(start=2000.0)
+    # Effective caps: RPM = min(100, floor(20*0.1))=2, TPM = min(100000, floor(15000*0.1))=1500, seat_count=2.
+    policy = _valid_live_policy(
+        pricing={
+            ("openai", "gpt-test"): SG.ModelPrice(
+                input_usd_per_1m=Decimal("10.00"),
+                output_usd_per_1m=Decimal("20.00"),
+            ),
+            ("openai", "gpt-unapproved"): SG.ModelPrice(
+                input_usd_per_1m=Decimal("1.00"),
+                output_usd_per_1m=Decimal("1.00"),
+            ),
+        },
+        quotas={
+            "openai": SG.ProviderQuota(
+                approved_rpm=100,
+                approved_tpm=100_000,
+                documented_remaining_rpm=20,
+                documented_remaining_tpm=15_000,
+                documented_remaining_daily_calls=1000,
+                seat_count=2,
+            )
+        },
+        target_models=(("openai", "gpt-test"),),
+    )
+    guard = SG.LiveBudgetGuard(policy, clock=clock)
+
+    # 1. Conservative prompt_text estimate blocks understating input_tokens.
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text="a" * 400,  # >= 100 estimated tokens
+            input_tokens=1,
+            max_output_tokens=16,
+        )
+    assert exc_info.value.code == "input_tokens_understated"
+
+    # 2. Rolling 60s TPM cap enforced (1500 TPM cap).
+    r1 = guard.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=900,
+        max_output_tokens=100,
+    )
+    guard.settle_call(r1, status_code=200, prompt_tokens=900, completion_tokens=100)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-1",
+            prompt_text="hello",
+            input_tokens=500,
+            max_output_tokens=100,  # 1000 + 600 > 1500 TPM
+        )
+    assert exc_info.value.code == "tpm_cap_exceeded"
+
+    # 3. Rolling 60s RPM cap enforced (2 RPM cap), and seat_count=2 enforced.
+    r2 = guard.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-1",
+        prompt_text="hello",
+        input_tokens=100,
+        max_output_tokens=50,
+    )
+    guard.settle_call(r2, status_code=200, prompt_tokens=100, completion_tokens=50)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text="hello",
+            input_tokens=10,
+            max_output_tokens=10,
+        )
+    assert exc_info.value.code == "rpm_cap_exceeded"
+
+    # Advance clock > 60s -> rolling window clears, now excess 3rd seat is rejected!
+    clock.advance(61.0)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-2-excess",
+            prompt_text="hello",
+            input_tokens=10,
+            max_output_tokens=10,
+        )
+    assert exc_info.value.code == "seat_count_exceeded"
+
+    # 4. Unapproved target_models entry halts fail-closed.
+    guard_unapproved = SG.LiveBudgetGuard(policy, clock=clock)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_unapproved.reserve_call(
+            provider="openai",
+            model="gpt-unapproved",
+            seat_id="seat-0",
+            prompt_text="hello",
+            input_tokens=10,
+            max_output_tokens=10,
+        )
+    assert exc_info.value.code == "unapproved_target"
+    assert guard_unapproved.halted is True
+
+    # 5. Missing pricing during reserve_call MUST halt guard fail-closed.
+    guard_missing = SG.LiveBudgetGuard(policy, clock=clock)
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_missing.reserve_call(
+            provider="openai",
+            model="no-such-model",
+            seat_id="seat-0",
+            prompt_text="hello",
+            input_tokens=10,
+            max_output_tokens=10,
+        )
+    assert exc_info.value.code == "missing_pricing"
+    assert guard_missing.halted is True
+
+    mutable_policy = _valid_live_policy()
+    missing_quota = SG.LiveBudgetGuard(mutable_policy)
+    mutable_policy.quotas.clear()
+    with pytest.raises(SG.LiveInterlockError, match="missing_quota"):
+        missing_quota.reserve_call(
+            provider="openai",
+            model="gpt-test",
+            seat_id="seat-0",
+            prompt_text="hello",
+            input_tokens=10,
+            max_output_tokens=10,
+        )
+    assert missing_quota.halted
+
+    # 6. Settlement binds strictly to stored reservation (ignores forged seat/model/price).
+    guard_settle = SG.LiveBudgetGuard(policy, clock=clock)
+    real_res = guard_settle.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=500,
+        max_output_tokens=100,
+    )
+    forged = SG.LiveReservation(
+        reservation_id=real_res.reservation_id,
+        provider="openai",
+        model="gpt-unapproved",
+        seat_id="seat-1",
+        reserved_usd=Decimal("0.00"),
+        reserved_input_tokens=9999,
+        reserved_output_tokens=9999,
+    )
+    guard_settle.settle_call(forged, status_code=200, prompt_tokens=500, completion_tokens=100)
+    expected_usd = policy.pricing[("openai", "gpt-test")].cost_usd(500, 100)
+    assert Decimal(str(guard_settle.snapshot()["spent_usd"])) == expected_usd
+    # Original seat-0 was properly freed despite forged seat-1.
+    r_next = guard_settle.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello again",
+        input_tokens=50,
+        max_output_tokens=10,
+    )
+    # Negative usage halts guard and raises.
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_settle.settle_call(r_next, status_code=200, prompt_tokens=-5, completion_tokens=10)
+    assert exc_info.value.code == "invalid_usage"
+    assert guard_settle.halted is True
+
+    # Usage exceeding reservation charges max(reserved, actual), halts guard, and raises.
+    guard_over = SG.LiveBudgetGuard(policy, clock=clock)
+    r_over = guard_over.reserve_call(
+        provider="openai",
+        model="gpt-test",
+        seat_id="seat-0",
+        prompt_text="hello",
+        input_tokens=50,
+        max_output_tokens=10,
+    )
+    with pytest.raises(SG.LiveInterlockError) as exc_info:
+        guard_over.settle_call(r_over, status_code=200, prompt_tokens=500, completion_tokens=100)
+    assert exc_info.value.code == "usage_exceeded_reservation"
+    assert guard_over.halted is True
+    assert Decimal(str(guard_over.snapshot()["spent_usd"])) == policy.pricing[
+        ("openai", "gpt-test")
+    ].cost_usd(500, 100)
+
+
+def test_r2_write_receipt_refuses_symlinks_enforces_cap_and_atomic_0600(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO NOT OVERWRITE\n", encoding="utf-8")
+    link_target = tmp_path / "receipt_link.json"
+    link_target.symlink_to(victim)
+
+    with pytest.raises(OSError, match="symlink"):
+        SG.write_receipt(link_target, {"mode": "dry_run"})
+    assert victim.read_text(encoding="utf-8") == "DO NOT OVERWRITE\n"
+
+    # Symlink parent directory also refused.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(OSError, match="symlink"):
+        SG.write_receipt(link_dir / "receipt.json", {"mode": "dry_run"})
+
+    # Size cap enforced fail-closed.
+    with pytest.raises(ValueError, match="exceeds cap"):
+        SG.write_receipt(tmp_path / "tiny.json", {"mode": "dry_run"}, max_bytes=32)
+
+    # Valid atomic write produces 0o600 regular file with zero leftover temp files.
+    out = tmp_path / "clean_receipt.json"
+    written = SG.write_receipt(out, {"mode": "dry_run", "total_tokens": 42})
+    assert SG.verify_receipt_digest(written) is True
+    mode = stat.S_IMODE(os.lstat(out).st_mode)
+    assert mode == 0o600
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_r2_mock_upstream_zero_raw_body_bounded_reads_and_clean_draining() -> None:
+    # 1. Zero raw body or secret identifier retention in UpstreamRequestRecord.
+    secret_prompt = "TOP-SECRET-PROMPT-CONTENT-99999"
+    secret_req_id = "req-secret-id-88888"
+    cfg = MockPoolUpstreamConfig(provider="openai", max_request_body_bytes=256)
+    with MockPoolUpstreamServer(cfg) as upstream, _make_gateway(upstream.url) as gw:
+        token = gw.issue_slot_token("rec-slot")
+        res = SG.send_gateway_turn(
+            gw.url,
+            slot_token=token,
+            headers={"X-Request-Id": secret_req_id},
+            payload={
+                "model": "mock-openai",
+                "messages": [{"role": "user", "content": secret_prompt}],
+            },
+        )
+        assert res.status_code == 200
+        recs = upstream.records()
+        assert len(recs) == 1
+        assert not hasattr(recs[0], "parsed_body")
+        assert secret_prompt not in repr(recs[0])
+        assert secret_req_id not in repr(recs[0])
+
+        # 2. Oversized Content-Length rejected with 413; negative Content-Length rejected with 400.
+        conn = http.client.HTTPConnection("127.0.0.1", upstream.server_port, timeout=3.0)
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=b"x" * 512,
+                headers={"Content-Type": "application/json", "Content-Length": "512"},
+            )
+            resp_big = conn.getresponse()
+            resp_big.read()
+            assert resp_big.status == 413
+        finally:
+            conn.close()
+
+        raw_sock = socket.create_connection(("127.0.0.1", upstream.server_port), timeout=3.0)
+        try:
+            raw_sock.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: -5\r\n\r\n"
+            )
+            raw_resp = raw_sock.recv(4096)
+            assert b"400" in raw_resp
+        finally:
+            raw_sock.close()
+
+        with socket.create_connection(("127.0.0.1", upstream.server_port), timeout=3) as sock:
+            sock.sendall(b"POST /v1/messages HTTP/1.0\r\nContent-Length: 5\r\n\r\n{}")
+            sock.shutdown(socket.SHUT_WR)
+            assert b"400" in sock.recv(4096)
+        assert upstream.request_count == 1
+
+    # 3. Active handlers drain cleanly and interruptibly on stop() / context exit.
+    started = threading.Event()
+    slow_cfg = MockPoolUpstreamConfig(
+        provider="openai",
+        base_latency_s=30.0,
+        socket_timeout_seconds=1.0,
+    )
+    server = MockPoolUpstreamServer(slow_cfg, on_request_started=lambda _seq: started.set())
+    server.start()
+    client_done = threading.Event()
+
+    def _hit_slow() -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5.0)
+        try:
+            conn.request(
+                "POST", "/v1/chat/completions", body=b"{}", headers={"Content-Length": "2"}
+            )
+            conn.getresponse().read()
+        except Exception:
+            pass
+        finally:
+            conn.close()
+            client_done.set()
+
+    t = threading.Thread(target=_hit_slow, daemon=True)
+    t.start()
+    assert started.wait(timeout=3.0)
+    t0 = time.monotonic()
+    server.stop()
+    stop_elapsed = time.monotonic() - t0
+    t.join(timeout=2.0)
+    assert stop_elapsed < 2.0
+    assert server.active_handler_count == 0
+    assert client_done.is_set() and not t.is_alive()
+    assert all(stats["inflight"] == 0 for stats in server.seat_stats().values())
+
+
+def test_r2_loopback_enforcement_accurate_overhead_and_retry_after_honoring() -> None:
+    # 1. Loopback enforcement refuses remote hosts and non-http schemes.
+    for bad_url in (
+        "https://api.openai.com",
+        "http://203.0.113.10:8080",
+        "http://robot-swarm-1:8080",
+        "http://0.0.0.0:8080",
+    ):
+        with pytest.raises(ValueError, match=r"loopback|http"):
+            SG.send_gateway_turn(
+                bad_url,
+                slot_token="dummy",
+                headers={},
+                payload={"model": "m", "messages": []},
+            )
+
+    # 2. Accurate gateway_overhead_p95_ms subtracts upstream processing time.
+    slow_up_cfg = MockPoolUpstreamConfig(provider="openai", seat_count=2, base_latency_s=0.12)
+    with MockPoolUpstreamServer(slow_up_cfg) as upstream, _make_gateway(upstream.url) as gw:
+        res = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=1,
+                calls_per_window=4,
+                window_duration_seconds=0.05,
+                logical_slots=4,
+                max_workers=4,
+                pace_requests=False,
+            ),
+            upstream=upstream,
+        )
+        win = res.windows[0]
+        assert win.client_e2e_p95_ms >= 100.0
+        assert win.client_e2e_p95_ms - win.gateway_overhead_p95_ms >= 110.0
+
+    # 3. Capped Retry-After MUST NOT claim retry_after_honored; full sleep honors & persists across windows.
+    ra_cfg = MockPoolUpstreamConfig(
+        provider="openai",
+        seat_count=1,
+        fault_schedule={
+            1: UpstreamFault(status_code=429, reason="scripted_429", retry_after_s=0.25)
+        },
+    )
+    with MockPoolUpstreamServer(ra_cfg) as upstream, _make_gateway(upstream.url) as gw:
+        capped = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=1,
+                calls_per_window=2,
+                window_duration_seconds=0.01,
+                logical_slots=1,
+                max_workers=1,
+                pace_requests=False,
+                honor_retry_after=True,
+                max_retry_after_sleep_s=0.05,
+            ),
+            upstream=upstream,
+        )
+        assert capped.windows[0].retry_after_honored_count == 0
+
+    ra_cfg2 = MockPoolUpstreamConfig(
+        provider="openai",
+        seat_count=1,
+        fault_schedule={
+            1: UpstreamFault(status_code=429, reason="scripted_429", retry_after_s=0.12)
+        },
+    )
+    with MockPoolUpstreamServer(ra_cfg2) as upstream, _make_gateway(upstream.url) as gw:
+        # Window 0 sends 1 call (gets 429 + Retry-After 0.12s); Window 1 honors the persisted cooldown!
+        persisted = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=2,
+                calls_per_window=1,
+                window_duration_seconds=0.01,
+                logical_slots=1,
+                max_workers=1,
+                pace_requests=False,
+                honor_retry_after=True,
+                max_retry_after_sleep_s=None,
+            ),
+            upstream=upstream,
+        )
+        assert persisted.windows[0].upstream_429_count == 1
+        assert persisted.windows[1].retry_after_honored_count == 1
+
+
+def test_r2_stop_file_before_oracle_strict_cli_nan_and_p3_cleanups(tmp_path: Path) -> None:
+    # 1. Pre-existing --stop-file aborts BEFORE oracle (0 upstream calls) and returns nonzero.
+    stop_file = tmp_path / "preexisting.stop"
+    stop_file.write_text("halt\n", encoding="utf-8")
+    abort_out = tmp_path / "abort_receipt.json"
+    rc = SG.main(["--stop-file", str(stop_file), "--out", str(abort_out)])
+    assert rc != 0
+    abort_receipt = cast(dict[str, object], json.loads(abort_out.read_text(encoding="utf-8")))
+    assert abort_receipt["aborted_by_stop_file"] is True
+    assert abort_receipt["dedupe_oracle"] is None
+    assert cast(dict[str, object], abort_receipt["upstream_summary"])["request_count"] == 0
+
+    # 1b. Mid-run stop-file creation cancels/skips remaining queued work immediately.
+    mid_stop = tmp_path / "midrun.stop"
+
+    def _trigger_mid_stop(seq: int) -> None:
+        if seq == 2:
+            mid_stop.write_text("stop-mid-run\n", encoding="utf-8")
+
+    mid_cfg = MockPoolUpstreamConfig(provider="openai", seat_count=1, base_latency_s=0.05)
+    with (
+        MockPoolUpstreamServer(mid_cfg, on_request_started=_trigger_mid_stop) as upstream_mid,
+        _make_gateway(upstream_mid.url) as gw_mid,
+    ):
+        mid_res = SG.run_gateway_load_ladder(
+            gw_mid,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=2,
+                calls_per_window=40,
+                window_duration_seconds=0.5,
+                logical_slots=2,
+                max_workers=2,
+                pace_requests=False,
+                stop_file=mid_stop,
+            ),
+            upstream=upstream_mid,
+        )
+        assert mid_res.aborted_by_stop_file is True
+        assert mid_res.total_offered_calls < 20
+        assert mid_res.leaked_leases == 0
+
+    # 2. Strict numeric CLI validation rejects nan/inf/non-positive fail-closed.
+    assert SG.main(["--dry-run", "--window-seconds", "nan"]) != 0
+    assert SG.main(["--dry-run", "--window-seconds", "inf"]) != 0
+    assert SG.main(["--dry-run", "--window-seconds", "-1"]) != 0
+    assert SG.main(["--dry-run", "--calls-per-window", "0"]) != 0
+    assert SG.main(["--dry-run", "--slots", "0"]) != 0
+    assert SG.main(["--dry-run", "--rpm-levels", "nan"]) != 0
+    assert SG.main(["--dry-run", "--live-budget-usd", "inf"]) != 0
+
+    # Strict finite JSON rejects NaN/Inf in build_receipt.
+    with pytest.raises(ValueError):
+        SG.build_receipt({"mode": "mock", "bad_metric": float("nan")})
+
+    # Undersampled CLI run (--calls-per-window 20 < 50) returns nonzero because ladder is inconclusive.
+    under_out = tmp_path / "under_receipt.json"
+    rc_under = SG.main(
+        [
+            "--rpm-levels",
+            "12000",
+            "--windows-per-level",
+            "2",
+            "--calls-per-window",
+            "20",
+            "--window-seconds",
+            "0.05",
+            "--slots",
+            "4",
+            "--out",
+            str(under_out),
+        ]
+    )
+    assert rc_under != 0
+
+    # 3. P3: next_bisection_rpm never returns < last_passing_rpm even for fractional brackets.
+    frac_report = SG.detect_knee(
+        [
+            _win(10.6, 0, calls=53, duration=300.0, u429=0),
+            _win(10.6, 1, calls=53, duration=300.0, u429=0),
+            _win(11.3, 0, calls=57, duration=300.0, u429=5),
+            _win(11.3, 1, calls=57, duration=300.0, u429=5),
+        ]
+    )
+    assert frac_report.status == "bracketed"
+    mid = SG.next_bisection_rpm(frac_report, min_step_rpm=0.5)
+    assert mid is not None and 10.6 < mid < 11.3
+
+    # 4. P3: Per-window active_seats is not polluted by prior oracle seats, and unexpected 4xx counted.
+    cfg_401 = MockPoolUpstreamConfig(
+        provider="openai",
+        seat_count=4,
+        fault_schedule={5: UpstreamFault(status_code=410, reason="gone_410")},
+    )
+    with MockPoolUpstreamServer(cfg_401) as upstream, _make_gateway(upstream.url) as gw:
+        # Oracle uses 4 requests (hits 2 seats).
+        oracle = SG.run_dedupe_and_accounting_oracle(
+            gw, upstream, unique_turns=3, duplicate_replays=1
+        )
+        assert oracle.passed
+        # Single-call ladder hits 1 seat and gets 410 (unexpected 4xx counted in other_error_count).
+        res_410 = SG.run_gateway_load_ladder(
+            gw,
+            ladder_config=SG.LadderConfig(
+                rpm_levels=(6000.0,),
+                windows_per_level=1,
+                calls_per_window=1,
+                window_duration_seconds=0.01,
+                logical_slots=1,
+                max_workers=1,
+                pace_requests=False,
+            ),
+            upstream=upstream,
+        )
+        assert res_410.windows[0].active_seats == 1
+        assert res_410.windows[0].other_error_count == 1

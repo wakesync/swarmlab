@@ -4,7 +4,7 @@ Binds strictly to 127.0.0.1:0 (zero external network calls) and implements both
 OpenAI-compatible (/v1/chat/completions, /v1/models) and Anthropic-compatible
 (/v1/messages) contracts with configurable per-seat and pool RPM/TPM buckets,
 concurrency limits, latency distributions, 429 + Retry-After, 503 preemption
-faults, connection drops, and exact request/payload recording for dedupe checks.
+faults, connection drops, and payload digest recording for dedupe checks.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import math
+import re
 import selectors
 import socket
 import threading
@@ -25,6 +26,36 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal, cast
 
 ProviderName = Literal["openai", "anthropic", "codex", "gemini", "mock"]
+
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024
+DEFAULT_SOCKET_TIMEOUT_SECONDS = 5.0
+_READ_CHUNK_BYTES = 16 * 1024
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_SECRET_MODEL_RE = re.compile(
+    r"(?:sk"
+    + r"-(?:ant-|proj-|svcacct-|[A-Za-z0-9_-]{12,})|gh"
+    + r"[pousr]_|github"
+    + r"_pat_|xox[abprs]-|AI"
+    + r"za|AK"
+    + r"IA|-----BEGIN)",
+    re.IGNORECASE,
+)
+
+
+def _hash_optional(value: str | None) -> str | None:
+    if value is None or not value:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _safe_model_label(model: str, default_model: str) -> str:
+    cleaned = model.strip()
+    if not cleaned:
+        return default_model
+    if _SECRET_MODEL_RE.search(cleaned) or not _SAFE_MODEL_RE.fullmatch(cleaned):
+        return "[REDACTED:MODEL]"
+    return cleaned
+
 
 # SPEC-1000 Axis B deterministic latency mixture: 70% 3s, 25% 15s, 5% 60s.
 SPEC_LATENCY_DISTRIBUTION: tuple[tuple[float, float], ...] = (
@@ -78,6 +109,8 @@ class MockPoolUpstreamConfig:
     response_padding_bytes: int = 0
     expected_auth_header: str | None = None
     expected_auth_value: str | None = None
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    socket_timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT_SECONDS
     fault_schedule: dict[int, UpstreamFault] = field(default_factory=dict[int, UpstreamFault])
 
     def __post_init__(self) -> None:
@@ -87,10 +120,20 @@ class MockPoolUpstreamConfig:
             raise ValueError("window_seconds must be finite and positive")
         if not math.isfinite(self.retry_after_seconds) or self.retry_after_seconds < 0.0:
             raise ValueError("retry_after_seconds must be finite and non-negative")
+        if not math.isfinite(self.retry_after_long_seconds) or self.retry_after_long_seconds < 0.0:
+            raise ValueError("retry_after_long_seconds must be finite and non-negative")
         if not math.isfinite(self.latency_scale) or self.latency_scale < 0.0:
             raise ValueError("latency_scale must be finite and non-negative")
-        if self.prompt_tokens < 0 or self.completion_tokens < 0:
-            raise ValueError("token counts must be non-negative")
+        if not math.isfinite(self.base_latency_s) or self.base_latency_s < 0.0:
+            raise ValueError("base_latency_s must be finite and non-negative")
+        if not math.isfinite(self.timeout_delay_s) or self.timeout_delay_s < 0.0:
+            raise ValueError("timeout_delay_s must be finite and non-negative")
+        if self.max_request_body_bytes < 1:
+            raise ValueError("max_request_body_bytes must be >= 1")
+        if not math.isfinite(self.socket_timeout_seconds) or self.socket_timeout_seconds <= 0.0:
+            raise ValueError("socket_timeout_seconds must be finite and positive")
+        if self.prompt_tokens < 0 or self.completion_tokens < 0 or self.response_padding_bytes < 0:
+            raise ValueError("token counts and padding bytes must be non-negative")
         for rate_name, rate in (
             ("inject_429_rate", self.inject_429_rate),
             ("inject_503_rate", self.inject_503_rate),
@@ -132,7 +175,7 @@ class MockPoolUpstreamConfig:
 
 @dataclass(frozen=True)
 class UpstreamRequestRecord:
-    """Redacted per-request upstream audit record for accounting and dedupe oracles."""
+    """Redacted per-request upstream audit record (zero raw body or secret retention)."""
 
     seq: int
     timestamp_monotonic: float
@@ -140,22 +183,25 @@ class UpstreamRequestRecord:
     path: str
     provider: ProviderName
     seat_id: str
-    session_key: str
-    run_id: str | None
-    request_id: str | None
+    session_key_sha256: str
+    run_id_sha256: str | None
+    request_id_sha256: str | None
     auth_present: bool
     auth_matched: bool
     body_sha256: str
     body_bytes: int
-    model: str
+    model: str = field(repr=False)
     status_code: int
     reason: str
+    fault_tag: str
     retry_after_s: float | None
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
     latency_ms: float
-    parsed_body: dict[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model", _hash_optional(self.model))
 
 
 def _deterministic_unit(seed: int, namespace: str, provider: str, seat_id: str, seq: int) -> float:
@@ -167,10 +213,11 @@ def _deterministic_unit(seed: int, namespace: str, provider: str, seat_id: str, 
 
 
 class _WakeableHTTPServer(ThreadingHTTPServer):
-    """Loopback ThreadingHTTPServer with immediate wakeable shutdown."""
+    """Loopback ThreadingHTTPServer with tracked non-daemon handlers and clean draining."""
 
     allow_reuse_address = True
-    daemon_threads = True
+    daemon_threads = False
+    block_on_close = True  # ThreadingMixIn.server_close joins every handler.
 
     def __init__(
         self,
@@ -188,6 +235,8 @@ class _WakeableHTTPServer(ThreadingHTTPServer):
         self._serving_done = threading.Event()
         self._serving_done.set()
         self._serve_lock = threading.Lock()
+        self._handler_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
         super().__init__(server_address, handler_cls)
         try:
             self._wake_reader, self._wake_writer = socket.socketpair()
@@ -199,6 +248,52 @@ class _WakeableHTTPServer(ThreadingHTTPServer):
         except BaseException:
             self.server_close()
             raise
+
+    @property
+    def active_handler_count(self) -> int:
+        with self._handler_lock:
+            return len(self._active_sockets)
+
+    def process_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
+    ) -> None:
+        with self._handler_lock:
+            if self._stop_requested.is_set():
+                self.shutdown_request(request)
+                return
+            if isinstance(request, socket.socket):
+                self._active_sockets.add(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._handler_lock:
+                if isinstance(request, socket.socket):
+                    self._active_sockets.discard(request)
+            raise
+
+    def process_request_thread(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._handler_lock:
+                if isinstance(request, socket.socket):
+                    self._active_sockets.discard(request)
+
+    def drain_handlers(self) -> None:
+        """Unblock socket reads before server_close joins the non-daemon threads."""
+        with self._handler_lock:
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
     def serve_forever(self, poll_interval: float | None = None) -> None:
         with self._serve_lock:
@@ -263,6 +358,10 @@ class _WakeableHTTPServer(ThreadingHTTPServer):
 class _MockPoolUpstreamHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self._upstream().config.socket_timeout_seconds)
+
     def log_message(self, format: str, *args: object) -> None:
         return
 
@@ -285,10 +384,32 @@ class _MockPoolUpstreamHandler(BaseHTTPRequestHandler):
                     ],
                 },
                 separators=(",", ":"),
+                allow_nan=False,
             ).encode("utf-8")
             self._write_response(200, {"Content-Type": "application/json"}, body)
             return
         self._write_json(404, {"error": {"type": "not_found", "message": "unknown_path"}})
+
+    def _read_bounded_body(
+        self, content_length: int
+    ) -> tuple[bytes | None, int | None, str | None]:
+        """Read exactly ``content_length`` bytes in bounded chunks under socket timeout."""
+        if content_length == 0:
+            return b"", None, None
+        buf = bytearray()
+        remaining = content_length
+        while remaining > 0:
+            try:
+                chunk = self.rfile.read(min(_READ_CHUNK_BYTES, remaining))
+            except (TimeoutError, OSError):
+                return None, 408, "request_body_timeout"
+            if not chunk:
+                return None, 400, "incomplete_request_body"
+            buf.extend(chunk)
+            remaining -= len(chunk)
+        if len(buf) != content_length:
+            return None, 400, "incomplete_request_body"
+        return bytes(buf), None, None
 
     def do_POST(self) -> None:
         upstream = self._upstream()
@@ -297,9 +418,28 @@ class _MockPoolUpstreamHandler(BaseHTTPRequestHandler):
             self._write_json(404, {"error": {"type": "not_found", "message": "unknown_path"}})
             return
 
-        content_length_raw = self.headers.get("Content-Length", "0")
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._write_json(
+                400,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "transfer_encoding_not_supported",
+                    }
+                },
+            )
+            return
+
+        content_length_values = self.headers.get_all("Content-Length") or []
+        if len(content_length_values) > 1:
+            self._write_json(
+                400,
+                {"error": {"type": "invalid_request_error", "message": "duplicate_content_length"}},
+            )
+            return
+        content_length_raw = content_length_values[0] if content_length_values else "0"
         try:
-            content_length = int(content_length_raw)
+            content_length = int(content_length_raw.strip())
         except ValueError:
             self._write_json(
                 400, {"error": {"type": "invalid_request_error", "message": "bad_content_length"}}
@@ -310,8 +450,26 @@ class _MockPoolUpstreamHandler(BaseHTTPRequestHandler):
                 400, {"error": {"type": "invalid_request_error", "message": "bad_content_length"}}
             )
             return
+        if content_length > upstream.config.max_request_body_bytes:
+            self._write_json(
+                413,
+                {"error": {"type": "invalid_request_error", "message": "request_body_too_large"}},
+            )
+            return
 
-        raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+        raw_body, read_err_status, read_err_reason = self._read_bounded_body(content_length)
+        if read_err_status is not None or raw_body is None:
+            self._write_json(
+                read_err_status or 400,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": read_err_reason or "incomplete_request_body",
+                    }
+                },
+            )
+            return
+
         headers_lower = {k.lower(): v for k, v in self.headers.items()}
         result = upstream.handle_inference_request(
             method="POST",
@@ -336,7 +494,7 @@ class _MockPoolUpstreamHandler(BaseHTTPRequestHandler):
         payload: dict[str, object],
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
@@ -380,13 +538,14 @@ class MockPoolUpstreamServer:
         config: MockPoolUpstreamConfig | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
         gate_event: threading.Event | None = None,
         on_request_started: Callable[[int], None] | None = None,
     ) -> None:
         self.config = config or MockPoolUpstreamConfig()
         self._clock = clock
-        self._sleep = sleep_fn
+        self._custom_sleep = sleep_fn
+        self._stop_event = threading.Event()
         self._gate_event = gate_event
         self._on_request_started = on_request_started
 
@@ -407,15 +566,36 @@ class MockPoolUpstreamServer:
         self._httpd: _WakeableHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    def _wait_interruptible(self, seconds: float) -> bool:
+        """Sleep up to ``seconds``, waking immediately on server stop."""
+        if seconds <= 0.0:
+            return not self._stop_event.is_set()
+        if self._custom_sleep is not None:
+            self._custom_sleep(seconds)
+            return not self._stop_event.is_set()
+        return not self._stop_event.wait(timeout=seconds)
+
+    def _wait_gate_interruptible(self, timeout_s: float = 10.0) -> None:
+        if self._gate_event is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            if self._gate_event.wait(timeout=min(0.05, remaining)):
+                return
+
     def start(self) -> None:
         if self._httpd is not None:
             return
+        self._stop_event.clear()
         httpd = _WakeableHTTPServer(("127.0.0.1", 0), _MockPoolUpstreamHandler, self)
         try:
             thread = threading.Thread(
                 target=httpd.serve_forever,
                 name=f"swarmlab-mock-upstream-{self.config.provider}",
-                daemon=True,
+                daemon=False,
             )
             thread.start()
         except BaseException:
@@ -425,15 +605,22 @@ class MockPoolUpstreamServer:
         self._thread = thread
 
     def stop(self) -> None:
+        self._stop_event.set()
         httpd = self._httpd
         thread = self._thread
-        self._httpd = None
-        self._thread = None
         if httpd is not None:
             httpd.shutdown()
+            httpd.drain_handlers()
             httpd.server_close()
         if thread is not None:
-            thread.join(timeout=5.0)
+            thread.join()
+        self._httpd = None
+        self._thread = None
+
+    @property
+    def active_handler_count(self) -> int:
+        httpd = self._httpd
+        return httpd.active_handler_count if httpd is not None else 0
 
     def __enter__(self) -> MockPoolUpstreamServer:
         self.start()
@@ -569,8 +756,9 @@ class MockPoolUpstreamServer:
     ) -> _PreparedReply:
         started = self._clock()
         session_key = headers_lower.get("x-swarmlab-session-key", "")
-        run_id = headers_lower.get("x-swarmlab-run-id")
-        request_id = headers_lower.get("x-request-id")
+        session_key_sha256 = _hash_optional(session_key) or ""
+        run_id_sha256 = _hash_optional(headers_lower.get("x-swarmlab-run-id"))
+        request_id_sha256 = _hash_optional(headers_lower.get("x-request-id"))
         body_sha256 = hashlib.sha256(raw_body).hexdigest()
 
         parsed_body: dict[str, object] | None = None
@@ -582,12 +770,10 @@ class MockPoolUpstreamServer:
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 parsed_body = None
 
+        default_model = f"mock-{self.config.provider}-model"
         model_obj = parsed_body.get("model") if parsed_body is not None else None
-        model = (
-            model_obj
-            if isinstance(model_obj, str) and model_obj
-            else f"mock-{self.config.provider}-model"
-        )
+        raw_model = model_obj if isinstance(model_obj, str) and model_obj else default_model
+        safe_model = _safe_model_label(raw_model, default_model)
 
         auth_header_name = (self.config.expected_auth_header or "authorization").lower()
         auth_val = headers_lower.get(auth_header_name)
@@ -599,6 +785,8 @@ class MockPoolUpstreamServer:
 
         prompt_tokens, completion_tokens = self._compute_tokens(parsed_body, raw_body)
         total_tokens = prompt_tokens + completion_tokens
+        # Drop parsed body immediately; never retain raw prompts or user payloads.
+        del parsed_body
 
         with self._lock:
             self._seq += 1
@@ -608,12 +796,13 @@ class MockPoolUpstreamServer:
             self._seat_inflight[seat_id] = self._seat_inflight.get(seat_id, 0) + 1
             inflight_now = self._seat_inflight[seat_id]
 
-        if self._on_request_started is not None:
-            self._on_request_started(seq)
-
         try:
+            if self._on_request_started is not None:
+                self._on_request_started(seq)
             if self._gate_event is not None:
-                self._gate_event.wait(timeout=10.0)
+                self._wait_gate_interruptible(timeout_s=10.0)
+            if self._stop_event.is_set():
+                return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
 
             if self.config.expected_auth_value is not None and not auth_matched:
                 return self._finish_error(
@@ -622,18 +811,17 @@ class MockPoolUpstreamServer:
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     status_code=401,
                     reason="unauthorized",
                     retry_after_s=None,
-                    parsed_body=parsed_body,
                 )
 
             scripted = self.config.fault_schedule.get(seq)
@@ -645,18 +833,16 @@ class MockPoolUpstreamServer:
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
-                    total_tokens=total_tokens,
-                    parsed_body=parsed_body,
                 )
 
             # Check deterministic rate limits atomically against the sliding window.
@@ -674,18 +860,17 @@ class MockPoolUpstreamServer:
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     status_code=429,
                     reason=limit_reason,
                     retry_after_s=retry_after,
-                    parsed_body=parsed_body,
                 )
 
             # Deterministic probabilistic fault injection.
@@ -713,18 +898,17 @@ class MockPoolUpstreamServer:
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     status_code=429,
                     reason="injected_429",
                     retry_after_s=ra,
-                    parsed_body=parsed_body,
                 )
             if fault_roll < r503:
                 return self._finish_error(
@@ -733,20 +917,20 @@ class MockPoolUpstreamServer:
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     status_code=503,
                     reason="injected_503",
                     retry_after_s=None,
-                    parsed_body=parsed_body,
                 )
             if fault_roll < rdrop:
+                latency_ms = round((self._clock() - started) * 1000.0, 3)
                 self._record_and_return(
                     UpstreamRequestRecord(
                         seq=seq,
@@ -755,56 +939,57 @@ class MockPoolUpstreamServer:
                         path=path,
                         provider=self.config.provider,
                         seat_id=seat_id,
-                        session_key=session_key,
-                        run_id=run_id,
-                        request_id=request_id,
+                        session_key_sha256=session_key_sha256,
+                        run_id_sha256=run_id_sha256,
+                        request_id_sha256=request_id_sha256,
                         auth_present=auth_present,
                         auth_matched=auth_matched,
                         body_sha256=body_sha256,
                         body_bytes=len(raw_body),
-                        model=model,
+                        model=safe_model,
                         status_code=0,
                         reason="injected_drop",
+                        fault_tag="injected_drop",
                         retry_after_s=None,
                         prompt_tokens=0,
                         completion_tokens=0,
                         total_tokens=0,
-                        latency_ms=round((self._clock() - started) * 1000.0, 3),
-                        parsed_body=parsed_body,
+                        latency_ms=latency_ms,
                     )
                 )
                 return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
             if fault_roll < rtimeout:
-                if self.config.timeout_delay_s > 0.0:
-                    self._sleep(self.config.timeout_delay_s)
+                if self.config.timeout_delay_s > 0.0 and not self._wait_interruptible(
+                    self.config.timeout_delay_s
+                ):
+                    return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
                 return self._finish_error(
                     seq=seq,
                     started=started,
                     method=method,
                     path=path,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
                     body_bytes=len(raw_body),
-                    model=model,
+                    model=safe_model,
                     status_code=504,
                     reason="injected_timeout",
                     retry_after_s=None,
-                    parsed_body=parsed_body,
                 )
 
             delay_s = self._sample_latency(seat_id, seq)
-            if delay_s > 0.0:
-                self._sleep(delay_s)
+            if delay_s > 0.0 and not self._wait_interruptible(delay_s):
+                return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
 
             body = self._build_success_body(
                 path=path,
                 seq=seq,
-                model=model,
+                model=safe_model,
                 seat_id=seat_id,
                 body_sha256=body_sha256,
                 prompt_tokens=prompt_tokens,
@@ -812,6 +997,7 @@ class MockPoolUpstreamServer:
                 padding_bytes=self.config.response_padding_bytes,
                 omit_usage=False,
             )
+            latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 3)
             with self._lock:
                 self._billed_requests += 1
                 self._total_prompt_tokens += prompt_tokens
@@ -826,27 +1012,31 @@ class MockPoolUpstreamServer:
                         path=path,
                         provider=self.config.provider,
                         seat_id=seat_id,
-                        session_key=session_key,
-                        run_id=run_id,
-                        request_id=request_id,
+                        session_key_sha256=session_key_sha256,
+                        run_id_sha256=run_id_sha256,
+                        request_id_sha256=request_id_sha256,
                         auth_present=auth_present,
                         auth_matched=auth_matched,
                         body_sha256=body_sha256,
                         body_bytes=len(raw_body),
-                        model=model,
+                        model=safe_model,
                         status_code=200,
                         reason="ok",
+                        fault_tag="ok",
                         retry_after_s=None,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         total_tokens=total_tokens,
-                        latency_ms=round((self._clock() - started) * 1000.0, 3),
-                        parsed_body=parsed_body,
+                        latency_ms=latency_ms,
                     )
                 )
             return _PreparedReply(
                 status_code=200,
-                headers={"Content-Type": "application/json", "X-Mock-Seat": seat_id},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Mock-Seat": seat_id,
+                    "X-Mock-Upstream-Latency-Ms": f"{latency_ms:.3f}",
+                },
                 body=body,
             )
         finally:
@@ -898,9 +1088,9 @@ class MockPoolUpstreamServer:
         method: str,
         path: str,
         seat_id: str,
-        session_key: str,
-        run_id: str | None,
-        request_id: str | None,
+        session_key_sha256: str,
+        run_id_sha256: str | None,
+        request_id_sha256: str | None,
         auth_present: bool,
         auth_matched: bool,
         body_sha256: str,
@@ -908,12 +1098,11 @@ class MockPoolUpstreamServer:
         model: str,
         prompt_tokens: int,
         completion_tokens: int,
-        total_tokens: int,
-        parsed_body: dict[str, object] | None,
     ) -> _PreparedReply:
-        if fault.delay_s > 0.0:
-            self._sleep(fault.delay_s)
+        if fault.delay_s > 0.0 and not self._wait_interruptible(fault.delay_s):
+            return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
         if fault.drop_connection:
+            latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 3)
             self._record_and_return(
                 UpstreamRequestRecord(
                     seq=seq,
@@ -922,9 +1111,9 @@ class MockPoolUpstreamServer:
                     path=path,
                     provider=self.config.provider,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
@@ -932,12 +1121,12 @@ class MockPoolUpstreamServer:
                     model=model,
                     status_code=0,
                     reason=fault.reason,
+                    fault_tag=fault.reason,
                     retry_after_s=None,
                     prompt_tokens=0,
                     completion_tokens=0,
                     total_tokens=0,
-                    latency_ms=round((self._clock() - started) * 1000.0, 3),
-                    parsed_body=parsed_body,
+                    latency_ms=latency_ms,
                 )
             )
             return _PreparedReply(status_code=0, headers={}, body=b"", drop_connection=True)
@@ -952,9 +1141,9 @@ class MockPoolUpstreamServer:
                 method=method,
                 path=path,
                 seat_id=seat_id,
-                session_key=session_key,
-                run_id=run_id,
-                request_id=request_id,
+                session_key_sha256=session_key_sha256,
+                run_id_sha256=run_id_sha256,
+                request_id_sha256=request_id_sha256,
                 auth_present=auth_present,
                 auth_matched=auth_matched,
                 body_sha256=body_sha256,
@@ -963,7 +1152,6 @@ class MockPoolUpstreamServer:
                 status_code=fault.status_code,
                 reason=fault.reason,
                 retry_after_s=fault.retry_after_s,
-                parsed_body=parsed_body,
             )
 
         body = (
@@ -984,6 +1172,7 @@ class MockPoolUpstreamServer:
         billed_prompt = 0 if fault.omit_usage else prompt_tokens
         billed_completion = 0 if fault.omit_usage else completion_tokens
         billed_total = billed_prompt + billed_completion
+        latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 3)
         with self._lock:
             self._billed_requests += 1
             self._total_prompt_tokens += billed_prompt
@@ -998,9 +1187,9 @@ class MockPoolUpstreamServer:
                     path=path,
                     provider=self.config.provider,
                     seat_id=seat_id,
-                    session_key=session_key,
-                    run_id=run_id,
-                    request_id=request_id,
+                    session_key_sha256=session_key_sha256,
+                    run_id_sha256=run_id_sha256,
+                    request_id_sha256=request_id_sha256,
                     auth_present=auth_present,
                     auth_matched=auth_matched,
                     body_sha256=body_sha256,
@@ -1008,17 +1197,21 @@ class MockPoolUpstreamServer:
                     model=model,
                     status_code=200,
                     reason=fault.reason,
+                    fault_tag=fault.reason,
                     retry_after_s=None,
                     prompt_tokens=billed_prompt,
                     completion_tokens=billed_completion,
                     total_tokens=billed_total,
-                    latency_ms=round((self._clock() - started) * 1000.0, 3),
-                    parsed_body=parsed_body,
+                    latency_ms=latency_ms,
                 )
             )
         return _PreparedReply(
             status_code=200,
-            headers={"Content-Type": "application/json", "X-Mock-Seat": seat_id},
+            headers={
+                "Content-Type": "application/json",
+                "X-Mock-Seat": seat_id,
+                "X-Mock-Upstream-Latency-Ms": f"{latency_ms:.3f}",
+            },
             body=body,
             extra_content_length=1 if fault.incomplete_body else 0,
         )
@@ -1073,7 +1266,7 @@ class MockPoolUpstreamServer:
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 }
-        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
     def _record_and_return(self, record: UpstreamRequestRecord) -> None:
         with self._lock:
@@ -1087,9 +1280,9 @@ class MockPoolUpstreamServer:
         method: str,
         path: str,
         seat_id: str,
-        session_key: str,
-        run_id: str | None,
-        request_id: str | None,
+        session_key_sha256: str,
+        run_id_sha256: str | None,
+        request_id_sha256: str | None,
         auth_present: bool,
         auth_matched: bool,
         body_sha256: str,
@@ -1098,9 +1291,13 @@ class MockPoolUpstreamServer:
         status_code: int,
         reason: str,
         retry_after_s: float | None,
-        parsed_body: dict[str, object] | None,
     ) -> _PreparedReply:
-        headers: dict[str, str] = {"Content-Type": "application/json", "X-Mock-Seat": seat_id}
+        latency_ms = round(max(0.0, (self._clock() - started) * 1000.0), 3)
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "X-Mock-Seat": seat_id,
+            "X-Mock-Upstream-Latency-Ms": f"{latency_ms:.3f}",
+        }
         error_obj: dict[str, object] = {
             "type": reason,
             "code": reason,
@@ -1109,7 +1306,9 @@ class MockPoolUpstreamServer:
         if retry_after_s is not None:
             headers["Retry-After"] = str(retry_after_s)
             error_obj["retry_after"] = retry_after_s
-        body = json.dumps({"error": error_obj}, separators=(",", ":")).encode("utf-8")
+        body = json.dumps({"error": error_obj}, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
         self._record_and_return(
             UpstreamRequestRecord(
                 seq=seq,
@@ -1118,9 +1317,9 @@ class MockPoolUpstreamServer:
                 path=path,
                 provider=self.config.provider,
                 seat_id=seat_id,
-                session_key=session_key,
-                run_id=run_id,
-                request_id=request_id,
+                session_key_sha256=session_key_sha256,
+                run_id_sha256=run_id_sha256,
+                request_id_sha256=request_id_sha256,
                 auth_present=auth_present,
                 auth_matched=auth_matched,
                 body_sha256=body_sha256,
@@ -1128,12 +1327,12 @@ class MockPoolUpstreamServer:
                 model=model,
                 status_code=status_code,
                 reason=reason,
+                fault_tag=reason,
                 retry_after_s=retry_after_s,
                 prompt_tokens=0,
                 completion_tokens=0,
                 total_tokens=0,
-                latency_ms=round((self._clock() - started) * 1000.0, 3),
-                parsed_body=parsed_body,
+                latency_ms=latency_ms,
             )
         )
         return _PreparedReply(status_code=status_code, headers=headers, body=body)

@@ -15,18 +15,24 @@ throttling or missing pricing/telemetry).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
+import os
 import platform
 import re
+import secrets
 import socket
+import stat
 import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -64,19 +70,37 @@ MAX_LIVE_QUOTA_FRACTION = 0.10
 DEFAULT_SUSTAINED_429_THRESHOLD = 3
 DEFAULT_COOLDOWN_SECONDS = 30.0
 RECEIPT_SCHEMA_VERSION = "swarmlab.stress_gateway.receipt.v1"
+MAX_RECEIPT_BYTES = 2 * 1024 * 1024
+_LOCAL_429_LABELS = frozenset({"token_budget_exceeded", "rate_limit_exceeded"})
+_LOCAL_504_LABELS = frozenset({"attempt_deadline_exceeded"})
 
 # Secret-detection patterns built by concatenation so public hygiene scanners
 # do not flag regex definitions as literal credentials.
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "api_key_prefix",
+        "pem_private_key",
+        re.compile(r"-----BEGIN " + r"[^\r\n]+?-----[\s\S]*?-----END " + r"[^\r\n]+?-----"),
+    ),
+    (
+        "pem_private_key",
         re.compile(
-            r"sk"
-            + r"-(?:ant-|proj-|[A-Za-z0-9]{16,})"
-            + r"|gh"
-            + r"[pousr]_[A-Za-z0-9]{10,}"
-            + r"|github"
-            + r"_pat_[A-Za-z0-9_]{10,}"
+            r"-----BEGIN "
+            + r"[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|OPENSSH)-----"
+            + r"(?:(?:\\r|\\n|[\r\n])+[A-Za-z0-9+/=\\rn\r\n]+)?"
+            + r"|-----END "
+            + r"[A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\bBearer\s+[^\s\"',;}{\\]{4,}"),
+    ),
+    (
+        "api_key_token",
+        re.compile(
+            r"(?:sk"
+            + r"-|gh[pousr]_|github"
+            + r"_pat_)[A-Za-z0-9._~+/=-]+"
             + r"|xox"
             + r"[abprs]-[A-Za-z0-9-]{8,}"
             + r"|AI"
@@ -86,24 +110,37 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "pem_private_key",
-        re.compile(r"-----BEGIN " + r"(?:[A-Z0-9]+ )*PRIVATE KEY-----"),
-    ),
-    (
-        "bearer_token",
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    ),
-    (
         "home_path",
         re.compile(r"(?<![\w.:/])/" + r"(?:home|Users)/[A-Za-z0-9._-]+/"),
     ),
     (
         "remote_url",
         re.compile(
-            r"https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$|\s))"
-            r"[A-Za-z0-9._:@-]+(?::\d+)?"
+            r"https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$|\s|\"|'))"
+            r"[^\s\"',;}{\\]+"
         ),
     ),
+    (
+        "robot_swarm_host",
+        re.compile(r"(?i)\brobot-swarm-\d+(?:\.[A-Za-z0-9-]+)*\b"),
+    ),
+    (
+        "bare_hostname",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_.-])"
+            r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+            r"[a-z]{2,63}"
+            r"(?::\d{1,5})?(?![A-Za-z0-9_.-])"
+        ),
+    ),
+)
+
+_IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?![0-9.])")
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![A-Fa-f0-9:])"
+    r"(?:\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5})?|"
+    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,7}(?:\.\d{1,3}){0,3}))"
+    r"(?![A-Fa-f0-9:])"
 )
 
 _SENSITIVE_FIELD_NAMES = frozenset(
@@ -134,6 +171,40 @@ _SENSITIVE_FIELD_NAMES = frozenset(
         "upstream_host",
         "upstream_url",
         "upstream_base_url",
+    }
+)
+
+_SENSITIVE_KEY_WORDS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "credential",
+        "credentials",
+        "cookie",
+        "cookies",
+        "authorization",
+        "auth",
+        "bearer",
+        "apikey",
+        "jwt",
+        "pem",
+        "private",
+        "hostname",
+        "fqdn",
+        "host",
+        "ipv4",
+        "ipv6",
+        "ip",
+        "ipaddr",
+        "endpoint",
+        "key",
+        "keys",
+        "url",
+        "uri",
     }
 )
 
@@ -198,12 +269,68 @@ def _load_mock_upstream_module() -> _MockUpstreamModule:
 # ---------------------------------------------------------------------------
 
 
+def _is_non_loopback_ipv4(candidate: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(candidate)
+    except ValueError:
+        return False
+    return not addr.is_loopback
+
+
+def _is_non_loopback_ipv6(candidate: str) -> bool:
+    bare = candidate.split("%", 1)[0]
+    try:
+        addr = ipaddress.IPv6Address(bare)
+    except ValueError:
+        return False
+    return not addr.is_loopback
+
+
+def _redact_ip_literals(text: str) -> str:
+    def _sub_v4(match: re.Match[str]) -> str:
+        return "[REDACTED:IP]" if _is_non_loopback_ipv4(match.group(1)) else match.group(0)
+
+    def _sub_v6(match: re.Match[str]) -> str:
+        raw = match.group(1) or match.group(2) or ""
+        return "[REDACTED:IP]" if raw and _is_non_loopback_ipv6(raw) else match.group(0)
+
+    out = _IPV4_CANDIDATE_RE.sub(_sub_v4, text)
+    return _IPV6_CANDIDATE_RE.sub(_sub_v6, out)
+
+
+def _has_non_loopback_ip(text: str) -> bool:
+    for match in _IPV4_CANDIDATE_RE.finditer(text):
+        if _is_non_loopback_ipv4(match.group(1)):
+            return True
+    for match in _IPV6_CANDIDATE_RE.finditer(text):
+        raw = match.group(1) or match.group(2) or ""
+        if raw and _is_non_loopback_ipv6(raw):
+            return True
+    return False
+
+
+def _is_sensitive_key(key: str, value: object = None) -> bool:
+    lower = key.lower().strip()
+    if lower in _SENSITIVE_FIELD_NAMES:
+        return True
+    words = set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", key).lower()))
+    if re.search(r"secret|password|credential|apikey|authorization", lower):
+        return True
+    if words & _SENSITIVE_KEY_WORDS:
+        return True
+    if "token" in words:
+        return True
+    return "tokens" in words and (isinstance(value, bool) or not isinstance(value, (int, float)))
+
+
 def scan_for_secrets(text: str, extra_secrets: Sequence[str] = ()) -> list[str]:
     """Return labels of any detected secrets or forbidden credentials in ``text``."""
     findings: list[str] = []
     for label, pattern in _SECRET_VALUE_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(text) and label not in findings:
             findings.append(label)
+    if _has_non_loopback_ip(text):
+        findings.append("non_loopback_ip")
     for secret in extra_secrets:
         if secret and len(secret) >= 4 and secret in text:
             findings.append("explicit_secret")
@@ -230,7 +357,7 @@ def redact_string(
     extra_secrets: Sequence[str] = (),
     hostnames: Sequence[str] | None = None,
 ) -> str:
-    """Scrub secrets, API keys, home paths, remote hostnames, and local hostnames."""
+    """Scrub secrets, API keys, PEM blocks, home paths, hostnames, and non-loopback IPs."""
     out = text
     for secret in extra_secrets:
         if secret and len(secret) >= 4:
@@ -240,9 +367,12 @@ def redact_string(
         if host and len(host) >= 3:
             out = out.replace(host, "[REDACTED:HOST]")
     for label, pattern in _SECRET_VALUE_PATTERNS:
-        tag = "[REDACTED:HOST]" if label == "remote_url" else f"[REDACTED:{label.upper()}]"
+        if label in ("remote_url", "bare_hostname", "robot_swarm_host"):
+            tag = "[REDACTED:HOST]"
+        else:
+            tag = f"[REDACTED:{label.upper()}]"
         out = pattern.sub(tag, out)
-    return out
+    return _redact_ip_literals(out)
 
 
 def redact_headers(
@@ -253,13 +383,9 @@ def redact_headers(
     """Return a copy of HTTP headers with all auth/cookie/host headers scrubbed."""
     cleaned: dict[str, str] = {}
     for key, value in headers.items():
-        lower = key.lower()
-        if (
-            lower in _SENSITIVE_FIELD_NAMES
-            or "auth" in lower
-            or "secret" in lower
-            or "key" in lower
-        ):
+        raw_key = key
+        key = redact_string(key, extra_secrets=extra_secrets)
+        if key != raw_key or _is_sensitive_key(raw_key, value):
             cleaned[key] = "[REDACTED]"
         else:
             cleaned[key] = redact_string(value, extra_secrets=extra_secrets)
@@ -276,20 +402,15 @@ def redact_value(
     active_hosts = _local_hostnames() if hostnames is None else tuple(hostnames)
     if isinstance(value, str):
         return redact_string(value, extra_secrets=extra_secrets, hostnames=active_hosts)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         result: dict[str, object] = {}
-        for raw_k, raw_v in cast(dict[object, object], value).items():
-            key = str(raw_k)
-            lower = key.lower()
-            if lower in _SENSITIVE_FIELD_NAMES:
-                result[key] = "[REDACTED]"
-            elif lower == "headers" and isinstance(raw_v, Mapping):
-                str_map = {
-                    str(hk): str(hv) for hk, hv in cast(Mapping[object, object], raw_v).items()
-                }
-                result[key] = redact_headers(str_map, extra_secrets=extra_secrets)
+        for raw_k, raw_v in cast(Mapping[object, object], value).items():
+            raw_key = str(raw_k)
+            clean_key = redact_string(raw_key, extra_secrets=extra_secrets, hostnames=active_hosts)
+            if clean_key != raw_key or _is_sensitive_key(raw_key, raw_v):
+                result[clean_key] = "[REDACTED]"
             else:
-                result[key] = redact_value(
+                result[clean_key] = redact_value(
                     raw_v, extra_secrets=extra_secrets, hostnames=active_hosts
                 )
         return result
@@ -302,9 +423,13 @@ def redact_value(
 
 
 def _canonical_json_bytes(payload: Mapping[str, object]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def assert_receipt_clean(
@@ -313,7 +438,7 @@ def assert_receipt_clean(
     extra_secrets: Sequence[str] = (),
     hostnames: Sequence[str] | None = None,
 ) -> None:
-    """Fail closed if any secret, API key prefix, or hostname survives in a receipt."""
+    """Fail closed if any secret, API key, PEM block, hostname, or IP survives in a receipt."""
     findings = scan_for_secrets(serialized_json, extra_secrets=extra_secrets)
     active_hosts = _local_hostnames() if hostnames is None else tuple(hostnames)
     for host in active_hosts:
@@ -351,7 +476,10 @@ def verify_receipt_digest(receipt: Mapping[str, object]) -> bool:
     if not isinstance(claimed, str) or not re.fullmatch(r"[0-9a-f]{64}", claimed):
         return False
     body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    expected = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
+    try:
+        expected = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
+    except (TypeError, ValueError):
+        return False
     return claimed == expected
 
 
@@ -360,14 +488,88 @@ def write_receipt(
     payload: Mapping[str, object],
     *,
     extra_secrets: Sequence[str] = (),
+    max_bytes: int = MAX_RECEIPT_BYTES,
 ) -> dict[str, object]:
-    """Build, validate, and atomically write a redacted JSON receipt."""
+    """Build, validate, and safely atomically write a bounded redacted JSON receipt."""
+    if not 1 <= max_bytes <= MAX_RECEIPT_BYTES:
+        raise ValueError("invalid receipt byte limit")
+    target_name = output_path.name
+    if not target_name or target_name in (".", ".."):
+        raise ValueError(f"invalid receipt output path: {output_path}")
+
     receipt = build_receipt(payload, extra_secrets=extra_secrets)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
-    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    tmp_path.write_text(encoded, encoding="utf-8")
-    tmp_path.replace(output_path)
+    encoded = (json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
+    if len(encoded) > max_bytes:
+        raise ValueError(f"receipt size {len(encoded)} bytes exceeds cap {max_bytes} bytes")
+
+    parent = output_path.parent
+    if parent.is_symlink() or any(part.is_symlink() for part in parent.parents):
+        raise OSError(f"refusing symlink receipt parent directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+
+    nofollow = os.O_NOFOLLOW
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
+    dir_fd = os.open(str(parent), dir_flags)
+    tmp_name: str | None = None
+    try:
+        try:
+            st = os.lstat(target_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(f"refusing symlink receipt target: {output_path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"refusing non-regular receipt target: {output_path}")
+
+        fd: int | None = None
+        for _ in range(16):
+            candidate = f".{target_name}.{secrets.token_hex(12)}.tmp"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_name is None:
+            raise OSError("failed to allocate unique temporary receipt file")
+
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            st_after = os.lstat(target_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st_after = None
+        if st_after is not None and (
+            stat.S_ISLNK(st_after.st_mode) or not stat.S_ISREG(st_after.st_mode)
+        ):
+            raise OSError(f"refusing symlink or non-regular receipt target: {output_path}")
+
+        os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+    except BaseException:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        raise
+    finally:
+        os.close(dir_fd)
     return receipt
 
 
@@ -416,6 +618,10 @@ class ProviderQuota:
     documented_remaining_tpm: int
     documented_remaining_daily_calls: int
     seat_count: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.seat_count, bool) or self.seat_count < 1:
+            raise LiveInterlockError("invalid_quota", "seat_count must be >= 1")
 
     def effective_rpm_cap(self) -> int:
         ten_pct = math.floor(self.documented_remaining_rpm * MAX_LIVE_QUOTA_FRACTION)
@@ -562,8 +768,22 @@ class LiveReservation:
     reserved_output_tokens: int
 
 
+@dataclass
+class _RollingWindowEntry:
+    timestamp: float
+    reservation_id: int
+    tokens: int
+
+
+@dataclass(frozen=True)
+class _StoredReservation:
+    reservation: LiveReservation
+    price: ModelPrice
+    window_entry: _RollingWindowEntry
+
+
 class LiveBudgetGuard:
-    """Thread-safe atomic reservation, cooldown, and fail-closed halt controller."""
+    """Thread-safe atomic reservation, quota/seat enforcement, and fail-closed halt controller."""
 
     def __init__(
         self,
@@ -574,15 +794,18 @@ class LiveBudgetGuard:
     ) -> None:
         self._effective_caps = validate_live_policy(policy)
         self.policy = policy
+        self._allowed_targets = frozenset(policy.target_models)
         self._clock = clock
         self._extra_secrets = tuple(extra_secrets)
         self._lock = threading.Lock()
         self._next_id = 1
-        self._active: dict[int, LiveReservation] = {}
+        self._active: dict[int, _StoredReservation] = {}
         self._inflight_seats: set[tuple[str, str]] = set()
+        self._known_seats: dict[str, set[str]] = {}
         self._cooldown_until: dict[tuple[str, str], float] = {}
         self._provider_calls: dict[str, int] = {}
         self._provider_429s: dict[str, int] = {}
+        self._provider_window: dict[str, deque[_RollingWindowEntry]] = {}
         self._spent_usd = Decimal("0")
         self._reserved_usd = Decimal("0")
         self._spent_tokens = 0
@@ -603,6 +826,13 @@ class LiveBudgetGuard:
     def effective_caps(self) -> dict[str, dict[str, int]]:
         return {k: dict(v) for k, v in self._effective_caps.items()}
 
+    def _prune_window_locked(self, provider: str, now: float) -> deque[_RollingWindowEntry]:
+        window = self._provider_window.setdefault(provider, deque())
+        cutoff = now - 60.0
+        while window and window[0].timestamp <= cutoff:
+            window.popleft()
+        return window
+
     def reserve_call(
         self,
         *,
@@ -620,44 +850,102 @@ class LiveBudgetGuard:
                 "secret_leak_detected",
                 f"refusing outbound live payload containing secret pattern: {','.join(findings)}",
             )
-        if input_tokens < 1 or input_tokens > self.policy.max_input_tokens:
+
+        clean_seat = seat_id.strip()
+        if not clean_seat:
+            raise LiveInterlockError("invalid_seat", "seat_id must be a non-empty string")
+
+        if type(input_tokens) is not int or not 1 <= input_tokens <= self.policy.max_input_tokens:
             raise LiveInterlockError(
                 "input_tokens_exceeded",
                 f"input_tokens={input_tokens} exceeds cap {self.policy.max_input_tokens}",
             )
-        if max_output_tokens < 1 or max_output_tokens > self.policy.max_output_tokens:
+        estimated_input_tokens = max(1, (len(prompt_text.encode("utf-8")) + 3) // 4)
+        if estimated_input_tokens > self.policy.max_input_tokens:
+            raise LiveInterlockError(
+                "input_tokens_exceeded",
+                f"conservative prompt estimate {estimated_input_tokens} exceeds cap "
+                f"{self.policy.max_input_tokens}",
+            )
+        if input_tokens < estimated_input_tokens:
+            raise LiveInterlockError(
+                "input_tokens_understated",
+                f"declared input_tokens={input_tokens} is below conservative prompt estimate "
+                f"{estimated_input_tokens}",
+            )
+        if (
+            type(max_output_tokens) is not int
+            or max_output_tokens < 1
+            or max_output_tokens > self.policy.max_output_tokens
+        ):
             raise LiveInterlockError(
                 "output_tokens_exceeded",
                 f"max_output_tokens={max_output_tokens} exceeds cap {self.policy.max_output_tokens}",
             )
-        price = self.policy.pricing.get((provider, model))
-        if price is None:
-            raise LiveInterlockError(
-                "missing_pricing", f"no pricing registered for ({provider}, {model})"
-            )
-        caps = self._effective_caps.get(provider)
-        if caps is None:
-            raise LiveInterlockError("missing_quota", f"no quota registered for {provider}")
 
-        worst_case_usd = price.cost_usd(input_tokens, max_output_tokens)
-        worst_case_tokens = input_tokens + max_output_tokens
-        scope = (provider, seat_id)
-        now = self._clock()
-
+        scope = (provider, clean_seat)
         with self._lock:
+            now = self._clock()
             if self._halted:
                 raise LiveInterlockError("halted", f"live guard halted: {self._halt_reason}")
+
+            price = self.policy.pricing.get((provider, model))
+            if price is None:
+                self._halted = True
+                self._halt_reason = f"missing_pricing:{provider}:{model}"
+                raise LiveInterlockError(
+                    "missing_pricing", f"no pricing registered for ({provider}, {model})"
+                )
+            caps = self._effective_caps.get(provider)
+            quota = self.policy.quotas.get(provider)
+            if caps is None or quota is None:
+                self._halted = True
+                self._halt_reason = f"missing_quota:{provider}"
+                raise LiveInterlockError("missing_quota", f"no quota registered for {provider}")
+            if (provider, model) not in self._allowed_targets:
+                self._halted = True
+                self._halt_reason = f"unapproved_target:{provider}:{model}"
+                raise LiveInterlockError(
+                    "unapproved_target",
+                    f"target ({provider}, {model}) is not in approved target_models",
+                )
+
+            known_seats = self._known_seats.setdefault(provider, set())
+            if clean_seat not in known_seats and len(known_seats) >= quota.seat_count:
+                raise LiveInterlockError(
+                    "seat_count_exceeded",
+                    f"provider {provider} already registered {len(known_seats)} seats "
+                    f"(limit {quota.seat_count})",
+                )
+
             cooldown_end = self._cooldown_until.get(scope, 0.0)
             if now < cooldown_end:
                 raise LiveInterlockError(
                     "cooldown_active",
-                    f"scope {provider}/{seat_id} in cooldown for {cooldown_end - now:.2f}s",
+                    f"scope {provider}/{clean_seat} in cooldown for {cooldown_end - now:.2f}s",
                 )
             if scope in self._inflight_seats:
                 raise LiveInterlockError(
                     "seat_inflight_limit",
-                    f"seat {provider}/{seat_id} already has an in-flight live request",
+                    f"seat {provider}/{clean_seat} already has an in-flight live request",
                 )
+
+            worst_case_usd = price.cost_usd(input_tokens, max_output_tokens)
+            worst_case_tokens = input_tokens + max_output_tokens
+
+            window = self._prune_window_locked(provider, now)
+            if len(window) + 1 > caps["effective_rpm_cap"]:
+                raise LiveInterlockError(
+                    "rpm_cap_exceeded",
+                    f"provider {provider} rolling 60s RPM cap {caps['effective_rpm_cap']} reached",
+                )
+            rolling_tpm = sum(entry.tokens for entry in window)
+            if rolling_tpm + worst_case_tokens > caps["effective_tpm_cap"]:
+                raise LiveInterlockError(
+                    "tpm_cap_exceeded",
+                    f"provider {provider} rolling 60s TPM cap {caps['effective_tpm_cap']} exceeded",
+                )
+
             used_calls = self._provider_calls.get(provider, 0)
             if used_calls + 1 > caps["effective_calls_cap"]:
                 self._halted = True
@@ -682,12 +970,23 @@ class LiveBudgetGuard:
                 reservation_id=res_id,
                 provider=provider,
                 model=model,
-                seat_id=seat_id,
+                seat_id=clean_seat,
                 reserved_usd=worst_case_usd,
                 reserved_input_tokens=input_tokens,
                 reserved_output_tokens=max_output_tokens,
             )
-            self._active[res_id] = reservation
+            entry = _RollingWindowEntry(
+                timestamp=now,
+                reservation_id=res_id,
+                tokens=worst_case_tokens,
+            )
+            window.append(entry)
+            known_seats.add(clean_seat)
+            self._active[res_id] = _StoredReservation(
+                reservation=reservation,
+                price=price,
+                window_entry=entry,
+            )
             self._inflight_seats.add(scope)
             self._provider_calls[provider] = used_calls + 1
             self._reserved_usd += worst_case_usd
@@ -704,27 +1003,60 @@ class LiveBudgetGuard:
         retry_after_s: float | None = None,
         telemetry_present: bool = True,
     ) -> None:
-        """Settle an active reservation and apply cooldown / fail-closed halt rules."""
-        price = self.policy.pricing[(reservation.provider, reservation.model)]
-        scope = (reservation.provider, reservation.seat_id)
-        now = self._clock()
+        """Settle an active reservation strictly against stored reservation state."""
         with self._lock:
-            active = self._active.pop(reservation.reservation_id, None)
-            if active is None:
+            now = self._clock()
+            stored = self._active.pop(reservation.reservation_id, None)
+            if stored is None:
                 return
+            active = stored.reservation
+            price = stored.price
+            scope = (active.provider, active.seat_id)
             self._inflight_seats.discard(scope)
             self._reserved_usd = max(Decimal("0"), self._reserved_usd - active.reserved_usd)
             reserved_toks = active.reserved_input_tokens + active.reserved_output_tokens
             self._reserved_tokens = max(0, self._reserved_tokens - reserved_toks)
 
+            if any(
+                count is not None and (type(count) is not int or count < 0)
+                for count in (prompt_tokens, completion_tokens)
+            ):
+                self._spent_usd += active.reserved_usd
+                self._spent_tokens += reserved_toks
+                self._halted = True
+                self._halt_reason = "invalid_usage"
+                raise LiveInterlockError("invalid_usage", "expected nonnegative integer counts")
+            if (prompt_tokens or 0) > active.reserved_input_tokens or (
+                completion_tokens or 0
+            ) > active.reserved_output_tokens:
+                actual_usd = price.cost_usd(prompt_tokens or 0, completion_tokens or 0)
+                charged_tokens = max(reserved_toks, (prompt_tokens or 0) + (completion_tokens or 0))
+                self._spent_usd += max(active.reserved_usd, actual_usd)
+                self._spent_tokens += charged_tokens
+                stored.window_entry.tokens = charged_tokens
+                self._halted = True
+                self._halt_reason = "usage_exceeded_reservation"
+                raise LiveInterlockError(self._halt_reason, "actual usage exceeded reservation")
+
             if status_code in (401, 403):
+                stored.window_entry.tokens = 0
                 self._halted = True
                 self._halt_reason = f"auth_error:{status_code}"
                 return
 
             if status_code == 429:
-                wait_s = max(self.policy.cooldown_seconds, retry_after_s or 0.0)
-                self._cooldown_until[scope] = now + wait_s
+                stored.window_entry.tokens = 0
+                ra = (
+                    retry_after_s
+                    if retry_after_s is not None
+                    and math.isfinite(retry_after_s)
+                    and retry_after_s > 0.0
+                    else 0.0
+                )
+                wait_s = max(self.policy.cooldown_seconds, ra)
+                self._cooldown_until[scope] = max(
+                    self._cooldown_until.get(scope, 0.0), now + wait_s
+                )
                 count_429 = self._provider_429s.get(active.provider, 0) + 1
                 self._provider_429s[active.provider] = count_429
                 if count_429 >= self.policy.sustained_429_threshold:
@@ -741,8 +1073,10 @@ class LiveBudgetGuard:
                     self._halt_reason = "missing_telemetry"
                     return
                 actual_usd = price.cost_usd(prompt_tokens, completion_tokens)
+                actual_tokens = prompt_tokens + completion_tokens
                 self._spent_usd += actual_usd
-                self._spent_tokens += prompt_tokens + completion_tokens
+                self._spent_tokens += actual_tokens
+                stored.window_entry.tokens = actual_tokens
                 self._provider_429s[active.provider] = 0
                 return
 
@@ -761,6 +1095,7 @@ class LiveBudgetGuard:
                 "reserved_tokens": self._reserved_tokens,
                 "provider_calls": dict(self._provider_calls),
                 "provider_429s": dict(self._provider_429s),
+                "seat_counts": {k: len(v) for k, v in self._known_seats.items()},
                 "halted": self._halted,
                 "halt_reason": self._halt_reason,
                 "effective_caps": self.effective_caps(),
@@ -779,12 +1114,33 @@ class KneePolicy:
     """SPEC-1000 §3 knee definition thresholds."""
 
     upstream_429_rate_threshold: float = 0.02
+    max_error_rate: float = 0.02
     queue_p95_seconds_threshold: float = 5.0
     min_goodput_gain_ratio: float = 0.05
     min_load_increase_ratio: float = 0.10
+    offered_rate_tolerance: float = 0.10
     required_windows: int = 2
     min_calls_per_window: int = 50
     min_window_duration_seconds: float = 300.0
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("upstream_429_rate_threshold", self.upstream_429_rate_threshold),
+            ("max_error_rate", self.max_error_rate),
+            ("queue_p95_seconds_threshold", self.queue_p95_seconds_threshold),
+            ("min_goodput_gain_ratio", self.min_goodput_gain_ratio),
+            ("min_load_increase_ratio", self.min_load_increase_ratio),
+            ("offered_rate_tolerance", self.offered_rate_tolerance),
+            ("min_window_duration_seconds", self.min_window_duration_seconds),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.offered_rate_tolerance >= 1 or not 0 < self.max_error_rate <= 1:
+            raise ValueError("invalid rate tolerance or error threshold")
+        if self.required_windows < 1:
+            raise ValueError("required_windows must be >= 1")
+        if self.min_calls_per_window < 1:
+            raise ValueError("min_calls_per_window must be >= 1")
 
 
 @dataclass(frozen=True)
@@ -803,9 +1159,41 @@ class WindowObservation:
     achieved_tpm: float
     active_seats: int
     gateway_overhead_p95_ms: float = 0.0
+    client_e2e_p95_ms: float = 0.0
+    local_504_count: int = 0
     error_5xx_count: int = 0
     timeout_count: int = 0
+    other_error_count: int = 0
     retry_after_honored_count: int = 0
+    configured_duration_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("offered_rpm", self.offered_rpm),
+            ("duration_seconds", self.duration_seconds),
+            ("queue_p95_seconds", self.queue_p95_seconds),
+            ("achieved_goodput_rpm", self.achieved_goodput_rpm),
+            ("achieved_tpm", self.achieved_tpm),
+            ("gateway_overhead_p95_ms", self.gateway_overhead_p95_ms),
+            ("client_e2e_p95_ms", self.client_e2e_p95_ms),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.configured_duration_seconds is not None and (
+            not math.isfinite(self.configured_duration_seconds)
+            or self.configured_duration_seconds <= 0.0
+        ):
+            raise ValueError("configured_duration_seconds must be finite and positive")
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return self.duration_seconds
+
+    @property
+    def actual_offered_rpm(self) -> float:
+        if self.duration_seconds <= 0.0 or self.offered_calls <= 0:
+            return 0.0
+        return (self.offered_calls / self.duration_seconds) * 60.0
 
     @property
     def upstream_429_rate(self) -> float:
@@ -816,20 +1204,30 @@ class WindowObservation:
     def to_dict(self) -> dict[str, object]:
         return {
             "offered_rpm": round(self.offered_rpm, 3),
+            "actual_offered_rpm": round(self.actual_offered_rpm, 3),
             "window_index": self.window_index,
             "duration_seconds": round(self.duration_seconds, 4),
+            "elapsed_seconds": self.duration_seconds,
+            "configured_duration_seconds": (
+                round(self.configured_duration_seconds, 4)
+                if self.configured_duration_seconds is not None
+                else None
+            ),
             "offered_calls": self.offered_calls,
             "completed_calls": self.completed_calls,
             "upstream_429_count": self.upstream_429_count,
             "local_429_count": self.local_429_count,
+            "local_504_count": self.local_504_count,
             "upstream_429_rate": round(self.upstream_429_rate, 6),
             "queue_p95_seconds": round(self.queue_p95_seconds, 4),
             "achieved_goodput_rpm": round(self.achieved_goodput_rpm, 3),
             "achieved_tpm": round(self.achieved_tpm, 3),
             "active_seats": self.active_seats,
             "gateway_overhead_p95_ms": round(self.gateway_overhead_p95_ms, 3),
+            "client_e2e_p95_ms": round(self.client_e2e_p95_ms, 3),
             "error_5xx_count": self.error_5xx_count,
             "timeout_count": self.timeout_count,
+            "other_error_count": self.other_error_count,
             "retry_after_honored_count": self.retry_after_honored_count,
         }
 
@@ -908,6 +1306,20 @@ class KneeReport:
         }
 
 
+def _offered_rate_matches(window: WindowObservation, tolerance: float) -> bool:
+    if window.offered_rpm <= 0.0 or window.duration_seconds <= 0.0:
+        return False
+    return (
+        abs(window.actual_offered_rpm - window.offered_rpm) <= window.offered_rpm * tolerance + 1e-9
+    )
+
+
+def _met_configured_duration(window: WindowObservation) -> bool:
+    if window.configured_duration_seconds is None:
+        return True
+    return window.duration_seconds + 1e-9 >= window.configured_duration_seconds
+
+
 def detect_knee(
     windows: Sequence[WindowObservation],
     policy: KneePolicy | None = None,
@@ -916,10 +1328,13 @@ def detect_knee(
 
     A window fails when:
       - upstream 429 rate >= 2%, OR
-      - queue p95 > 5s AND goodput gain < 5% over a preceding >= 10% load increase.
+      - queue p95 > 5s AND goodput gain < 5% over a preceding >= 10% load increase, OR
+      - upstream timeout/5xx error rate >= max_error_rate or zero goodput.
 
-    A level fails only when the failure repeats across ``required_windows`` (2)
-    qualifying windows of at least ``min_calls_per_window`` (50) calls each.
+    A window with local gateway errors (local 504 / local 429 / unexpected HTTP errors)
+    cannot pass and marks the level inconclusive rather than passing.
+    A level qualifies only with ``required_windows`` (2) distinct ``window_index``
+    windows meeting duration, call-count, and offered-rate requirements.
     Never fabricates an exact knee point.
     """
     pol = policy or KneePolicy()
@@ -933,18 +1348,53 @@ def detect_knee(
     first_failing: LevelEvaluation | None = None
     last_passing_before_fail: LevelEvaluation | None = None
     max_seats = max((w.active_seats for w in windows), default=0)
-    spec_compliant = bool(windows) and all(
-        w.duration_seconds >= 300.0 and w.offered_calls >= 50 for w in windows
-    )
 
+    spec_compliant = bool(windows)
     for rpm in sorted_rpms:
         level_windows = grouped[rpm]
-        qualifying = [
-            w
-            for w in level_windows
-            if w.offered_calls >= pol.min_calls_per_window
-            and w.duration_seconds + 1e-9 >= pol.min_window_duration_seconds
+        idx_counts: dict[int, int] = {}
+        for w in level_windows:
+            idx_counts[w.window_index] = idx_counts.get(w.window_index, 0) + 1
+        has_duplicate_index = any(count > 1 or idx < 0 for idx, count in idx_counts.items())
+        if (
+            has_duplicate_index
+            or len(level_windows) < max(2, pol.required_windows)
+            or not all(
+                w.duration_seconds >= max(300.0, pol.min_window_duration_seconds)
+                and _met_configured_duration(w)
+                and w.offered_calls >= max(50, pol.min_calls_per_window)
+                and _offered_rate_matches(w, pol.offered_rate_tolerance)
+                for w in level_windows
+            )
+        ):
+            spec_compliant = False
+
+        # Reject duplicate or negative window_index entries from qualifying counts.
+        unique_windows = [
+            w for w in level_windows if w.window_index >= 0 and idx_counts[w.window_index] == 1
         ]
+        qualifying: list[WindowObservation] = []
+        disqualify_triggers: list[str] = []
+        if has_duplicate_index:
+            disqualify_triggers.append("duplicate_window_index")
+        for w in unique_windows:
+            if w.offered_calls < max(50, pol.min_calls_per_window):
+                if "insufficient_calls_per_window" not in disqualify_triggers:
+                    disqualify_triggers.append("insufficient_calls_per_window")
+                continue
+            if (
+                w.duration_seconds + 1e-9 < pol.min_window_duration_seconds
+                or not _met_configured_duration(w)
+            ):
+                if "insufficient_window_duration" not in disqualify_triggers:
+                    disqualify_triggers.append("insufficient_window_duration")
+                continue
+            if not _offered_rate_matches(w, pol.offered_rate_tolerance):
+                if "offered_rate_mismatch" not in disqualify_triggers:
+                    disqualify_triggers.append("offered_rate_mismatch")
+                continue
+            qualifying.append(w)
+
         seats = max((w.active_seats for w in level_windows), default=0)
         mean_goodput = (
             sum(w.achieved_goodput_rpm for w in qualifying) / len(qualifying) if qualifying else 0.0
@@ -954,6 +1404,8 @@ def detect_knee(
         max_qp95 = max((w.queue_p95_seconds for w in level_windows), default=0.0)
 
         if len(qualifying) < pol.required_windows:
+            if "insufficient_qualifying_windows" not in disqualify_triggers:
+                disqualify_triggers.append("insufficient_qualifying_windows")
             evaluations.append(
                 LevelEvaluation(
                     offered_rpm=rpm,
@@ -966,7 +1418,7 @@ def detect_knee(
                     max_upstream_429_rate=max_429,
                     max_queue_p95_seconds=max_qp95,
                     active_seats=seats,
-                    triggers=("insufficient_qualifying_windows",),
+                    triggers=tuple(disqualify_triggers),
                 )
             )
             continue
@@ -983,7 +1435,8 @@ def detect_knee(
 
         fail_count = 0
         pass_count = 0
-        trigger_set: list[str] = []
+        inconclusive_count = 0
+        trigger_set: list[str] = list(disqualify_triggers)
         for w in qualifying:
             hit_429 = w.upstream_429_rate >= pol.upstream_429_rate_threshold
             hit_queue_sat = False
@@ -997,23 +1450,48 @@ def detect_knee(
                 if gain < pol.min_goodput_gain_ratio:
                     hit_queue_sat = True
 
+            denom = float(max(1, w.offered_calls))
+            upstream_err_rate = (w.error_5xx_count + w.timeout_count) / denom
+            local_or_other_err_rate = (
+                w.local_429_count + w.local_504_count + w.other_error_count
+            ) / denom
+            hit_timeout_5xx = upstream_err_rate >= pol.max_error_rate
+            hit_zero_goodput = w.completed_calls <= 0 or w.achieved_goodput_rpm <= 0.0
+            hit_local_err = w.local_504_count > 0 or local_or_other_err_rate > 0
+
             if hit_429 and "upstream_429" not in trigger_set:
                 trigger_set.append("upstream_429")
             if hit_queue_sat and "queue_p95_and_goodput_saturation" not in trigger_set:
                 trigger_set.append("queue_p95_and_goodput_saturation")
+            if hit_timeout_5xx and "timeout_or_5xx_error_rate" not in trigger_set:
+                trigger_set.append("timeout_or_5xx_error_rate")
+            if hit_zero_goodput and "zero_goodput" not in trigger_set:
+                trigger_set.append("zero_goodput")
+            if hit_local_err and "local_gateway_or_http_error" not in trigger_set:
+                trigger_set.append("local_gateway_or_http_error")
 
-            if hit_429 or hit_queue_sat:
+            if hit_local_err and not (hit_429 or hit_queue_sat or hit_timeout_5xx):
+                inconclusive_count += 1
+            elif hit_429 or hit_queue_sat or hit_timeout_5xx or hit_zero_goodput:
                 fail_count += 1
             else:
                 pass_count += 1
 
         if fail_count >= pol.required_windows:
             verdict: Literal["pass", "fail", "inconclusive"] = "fail"
-        elif pass_count >= pol.required_windows and fail_count == 0:
+        elif (
+            pass_count >= pol.required_windows
+            and fail_count == 0
+            and inconclusive_count == 0
+            and not has_duplicate_index
+        ):
             verdict = "pass"
         else:
             verdict = "inconclusive"
-            if "unrepeated_window_failure" not in trigger_set:
+            if (
+                "unrepeated_window_failure" not in trigger_set
+                and "local_gateway_or_http_error" not in trigger_set
+            ):
                 trigger_set.append("unrepeated_window_failure")
 
         ev = LevelEvaluation(
@@ -1099,17 +1577,27 @@ def detect_knee(
 
 
 def next_bisection_rpm(report: KneeReport, *, min_step_rpm: float = 1.0) -> float | None:
-    """Return midpoint RPM to refine a bracketed knee, or None if already resolved."""
+    """Return midpoint RPM strictly inside (last_passing_rpm, first_failing_rpm), or None."""
+    if not math.isfinite(min_step_rpm) or min_step_rpm <= 0.0:
+        raise ValueError("min_step_rpm must be finite and positive")
     if (
         report.status != "bracketed"
         or report.last_passing_rpm is None
         or report.first_failing_rpm is None
     ):
         return None
-    gap = report.first_failing_rpm - report.last_passing_rpm
+    low = report.last_passing_rpm
+    high = report.first_failing_rpm
+    gap = high - low
     if gap <= min_step_rpm:
         return None
-    return math.floor((report.last_passing_rpm + report.first_failing_rpm) / 2.0)
+    raw_mid = (low + high) / 2.0
+    floored = float(math.floor(raw_mid))
+    if low < floored < high:
+        return floored
+    if low < raw_mid < high:
+        return raw_mid
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1128,6 +1616,13 @@ class GatewayHTTPResult:
     total_tokens: int
     retry_after_s: float | None
     error_label: str | None
+    upstream_latency_ms: float | None = None
+
+    @property
+    def gateway_overhead_ms(self) -> float:
+        if self.upstream_latency_ms is not None:
+            return max(0.0, self.latency_ms - self.upstream_latency_ms)
+        return max(0.0, self.latency_ms)
 
 
 def _parse_usage_fields(body: bytes) -> tuple[int, int, int]:
@@ -1163,6 +1658,17 @@ def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
     return None
 
 
+def _parse_upstream_latency_ms(headers: Mapping[str, str]) -> float | None:
+    for k, v in headers.items():
+        if k.lower() == "x-mock-upstream-latency-ms":
+            try:
+                parsed = float(v.strip())
+                return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
+            except ValueError:
+                return None
+    return None
+
+
 def _parse_error_label(body: bytes) -> str | None:
     if not body:
         return None
@@ -1183,6 +1689,30 @@ def _parse_error_label(body: bytes) -> str | None:
     return None
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _validate_loopback_gateway_url(gateway_url: str) -> tuple[str, int]:
+    """Enforce strictly loopback HTTP endpoints for the offline gateway helper."""
+    parsed = urllib.parse.urlsplit(gateway_url)
+    if parsed.scheme.lower() != "http":
+        raise ValueError("offline gateway helper requires an http:// loopback URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("offline gateway URL must not embed credentials")
+    raw_host = parsed.hostname
+    if raw_host is None or raw_host.lower() not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "refusing non-loopback gateway host; only 127.0.0.1, ::1, or localhost allowed"
+        )
+    try:
+        port = parsed.port if parsed.port is not None else 80
+    except ValueError as exc:
+        raise ValueError("invalid gateway port") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("gateway port must be in 1..65535")
+    return ("127.0.0.1" if raw_host == "localhost" else raw_host), port
+
+
 def send_gateway_turn(
     gateway_url: str,
     *,
@@ -1193,10 +1723,10 @@ def send_gateway_turn(
     timeout_s: float = 15.0,
 ) -> GatewayHTTPResult:
     """Send one non-streaming JSON inference turn to a loopback InferenceGatewayServer."""
-    parsed = urllib.parse.urlsplit(gateway_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 80
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    host, port = _validate_loopback_gateway_url(gateway_url)
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError("timeout_s must be finite and positive")
+    body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
     req_headers: dict[str, str] = {
         "Authorization": f"Bearer {slot_token}",
         "Content-Type": "application/json",
@@ -1221,6 +1751,7 @@ def send_gateway_turn(
             total_tokens=total,
             retry_after_s=_parse_retry_after(resp_headers),
             error_label=_parse_error_label(raw) if resp.status >= 400 else None,
+            upstream_latency_ms=_parse_upstream_latency_ms(resp_headers),
         )
     except (TimeoutError, OSError, http.client.HTTPException) as exc:
         latency_ms = (time.monotonic() - started) * 1000.0
@@ -1234,6 +1765,7 @@ def send_gateway_turn(
             total_tokens=0,
             retry_after_s=None,
             error_label=type(exc).__name__,
+            upstream_latency_ms=None,
         )
     finally:
         conn.close()
@@ -1300,6 +1832,7 @@ def run_dedupe_and_accounting_oracle(
     model: str = "mock-openai-model",
     unique_turns: int = 3,
     duplicate_replays: int = 3,
+    stop_file: Path | None = None,
 ) -> DedupeOracleReport:
     """Exercise real InferenceGatewayServer + GatewaySlotPool dedupe and token accounting."""
     route = GatewayRoute(
@@ -1334,12 +1867,17 @@ def run_dedupe_and_accounting_oracle(
     conflict_tokens_delta = 0
     cross_slot_ok = False
 
+    def check_stop() -> None:
+        if stop_file is not None and stop_file.exists():
+            raise InterruptedError("oracle aborted by stop file")
+
     try:
         lease_a = pool.acquire("slot-a", "ep-oracle-a")
         lease_b = pool.acquire("slot-b", "ep-oracle-b")
 
         # 1. Issue distinct keyed turns on slot A.
         for turn_idx in range(unique_turns):
+            check_stop()
             headers = lease_a.headers(turn_idx)
             payload: dict[str, object] = {
                 "model": model,
@@ -1366,6 +1904,7 @@ def run_dedupe_and_accounting_oracle(
             before_dup_gw.total_prompt_tokens + before_dup_gw.total_completion_tokens
         )
         for rep_idx in range(duplicate_replays):
+            check_stop()
             replay_headers = dict(first_headers)
             if rep_idx == duplicate_replays - 1:
                 turn_key = replay_headers.pop(TURN_KEY_HEADER)
@@ -1402,6 +1941,7 @@ def run_dedupe_and_accounting_oracle(
             "messages": [{"role": "user", "content": "CONFLICTING-PAYLOAD-MUTATION"}],
             "max_tokens": 128,
         }
+        check_stop()
         conflict_res = send_gateway_turn(
             gateway.url,
             slot_token=lease_a.token,
@@ -1429,6 +1969,7 @@ def run_dedupe_and_accounting_oracle(
             TURN_KEY_HEADER: first_headers[TURN_KEY_HEADER],
             ATTEMPT_ID_HEADER: "ep-oracle-b",
         }
+        check_stop()
         cross_res = send_gateway_turn(
             gateway.url,
             slot_token=lease_b.token,
@@ -1520,7 +2061,32 @@ class LadderConfig:
     seed: int = 2312
     pace_requests: bool = True
     honor_retry_after: bool = False
+    max_retry_after_sleep_s: float | None = None
+    lease_deadline_seconds: float | None = None
+    request_timeout_seconds: float = 15.0
     stop_file: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not self.rpm_levels or any(not math.isfinite(r) or r <= 0.0 for r in self.rpm_levels):
+            raise ValueError("rpm_levels must contain finite positive values")
+        if self.windows_per_level < 1:
+            raise ValueError("windows_per_level must be >= 1")
+        if self.calls_per_window < 1:
+            raise ValueError("calls_per_window must be >= 1")
+        if not math.isfinite(self.window_duration_seconds) or self.window_duration_seconds <= 0.0:
+            raise ValueError("window_duration_seconds must be finite and positive")
+        if self.logical_slots < 1 or self.max_workers < 1:
+            raise ValueError("logical_slots and max_workers must be >= 1")
+        if self.max_retry_after_sleep_s is not None and (
+            not math.isfinite(self.max_retry_after_sleep_s) or self.max_retry_after_sleep_s < 0.0
+        ):
+            raise ValueError("max_retry_after_sleep_s must be finite and non-negative")
+        if self.lease_deadline_seconds is not None and (
+            not math.isfinite(self.lease_deadline_seconds) or self.lease_deadline_seconds <= 0.0
+        ):
+            raise ValueError("lease_deadline_seconds must be finite and positive")
+        if not math.isfinite(self.request_timeout_seconds) or self.request_timeout_seconds <= 0.0:
+            raise ValueError("request_timeout_seconds must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -1537,6 +2103,7 @@ class LadderResult:
     total_tokens: int
     cross_slot_mismatches: int
     leaked_leases: int
+    lease_renewals: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1550,59 +2117,183 @@ class LadderResult:
             "total_tokens": self.total_tokens,
             "cross_slot_mismatches": self.cross_slot_mismatches,
             "leaked_leases": self.leaked_leases,
+            "lease_renewals": self.lease_renewals,
         }
+
+
+class _SlotLeaseCell:
+    """Per-slot renewable lease manager preventing spurious 504 deadline expiry."""
+
+    def __init__(self, slot_name: str, pool: GatewaySlotPool, renew_after_s: float) -> None:
+        self.slot_name = slot_name
+        self.pool = pool
+        self.renew_after_s = renew_after_s
+        self.retry_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._lease: GatewaySlotLease | None = None
+        self._lease_started_at: float = 0.0
+        self._turn_counter: int = 0
+        self._renewal_seq: int = 0
+        self._inflight: int = 0
+        self._renewing: bool = False
+        self._renewals: int = 0
+
+    @property
+    def renewals(self) -> int:
+        with self._cond:
+            return self._renewals
+
+    def checkout(self, episode_prefix: str) -> tuple[GatewaySlotLease, int]:
+        with self._cond:
+            while True:
+                while self._renewing:
+                    self._cond.wait()
+                now = time.monotonic()
+                needs_acquire = self._lease is None or (
+                    now - self._lease_started_at >= self.renew_after_s
+                )
+                if not needs_acquire:
+                    assert self._lease is not None
+                    self._inflight += 1
+                    turn = self._turn_counter
+                    self._turn_counter += 1
+                    return self._lease, turn
+
+                self._renewing = True
+                try:
+                    while self._inflight > 0:
+                        self._cond.wait()
+                    was_existing = self._lease is not None
+                    if self._lease is not None:
+                        self.pool.release(self._lease)
+                        self._lease = None
+                    ep_id = f"{episode_prefix}-r{self._renewal_seq}"
+                    self._renewal_seq += 1
+                    self._lease = self.pool.acquire(self.slot_name, ep_id)
+                    self._lease_started_at = time.monotonic()
+                    self._turn_counter = 0
+                    if was_existing:
+                        self._renewals += 1
+                    self._inflight += 1
+                    turn = self._turn_counter
+                    self._turn_counter += 1
+                    return self._lease, turn
+                finally:
+                    self._renewing = False
+                    self._cond.notify_all()
+
+    def checkin(self) -> None:
+        with self._cond:
+            self._inflight = max(0, self._inflight - 1)
+            if self._inflight == 0:
+                self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            while self._renewing or self._inflight > 0:
+                self._cond.wait()
+            if self._lease is not None:
+                self.pool.release(self._lease)
+                self._lease = None
+
+
+def _sleep_interruptible(duration_s: float, should_abort: Callable[[], bool]) -> bool:
+    """Sleep up to ``duration_s`` in short slices; return True if full sleep completed."""
+    if duration_s <= 0.0:
+        return not should_abort()
+    deadline = time.monotonic() + duration_s
+    while True:
+        if should_abort():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return True
+        time.sleep(min(remaining, 0.05))
 
 
 def _run_ladder_window(
     gateway: InferenceGatewayServer,
     *,
-    leases: Sequence[GatewaySlotLease],
+    pool: GatewaySlotPool,
+    slot_cells: Sequence[_SlotLeaseCell],
+    slot_cooldown_until: dict[int, float],
+    cooldown_lock: threading.Lock,
+    abort_event: threading.Event,
     ladder_config: LadderConfig,
     level_idx: int,
     win_idx: int,
     offered_rpm: float,
-    turn_start: int,
     upstream: UpstreamOracleHandle | None,
-) -> tuple[WindowObservation, int, int, int, int, bool]:
-    """Execute one offered-RPM window across leased slots and collect metrics."""
+) -> tuple[WindowObservation, int, int, int, bool]:
+    """Execute one offered-RPM window across renewable leased slots and collect metrics."""
     calls_target = ladder_config.calls_per_window
     interval_s = 60.0 / offered_rpm if offered_rpm > 0.0 else 0.0
+    before_seat_reqs: dict[str, int] = (
+        {seat: int(stats.get("requests", 0)) for seat, stats in upstream.seat_stats().items()}
+        if upstream is not None
+        else {}
+    )
     win_start = time.monotonic()
 
     queue_waits_s: list[float] = []
-    latencies_ms: list[float] = []
+    client_e2e_ms: list[float] = []
+    gw_overhead_ms: list[float] = []
+    observed_seats: set[str] = set()
     completed_in_win = 0
     upstream_429 = 0
     local_429 = 0
+    local_504 = 0
     errors_5xx = 0
     timeouts = 0
+    other_errors = 0
     win_tokens = 0
     win_prompt_tokens = 0
     win_completion_tokens = 0
     retry_after_honored = 0
     cross_slot_mismatches = 0
     win_lock = threading.Lock()
-    slot_cooldown_until: dict[int, float] = {}
 
-    def _execute_one(call_idx: int, turn_num: int, scheduled_at: float) -> None:
-        nonlocal completed_in_win, upstream_429, local_429, errors_5xx
-        nonlocal timeouts, win_tokens, retry_after_honored
+    def _should_abort() -> bool:
+        if abort_event.is_set():
+            return True
+        if ladder_config.stop_file is not None and ladder_config.stop_file.exists():
+            abort_event.set()
+            return True
+        return False
+
+    def _execute_one(call_idx: int, scheduled_at: float) -> None:
+        cell = slot_cells[call_idx % len(slot_cells)]
+        # Serialize a slot's cooldown check, dispatch and response update when enabled.
+        with cell.retry_lock if ladder_config.honor_retry_after else contextlib.nullcontext():
+            _dispatch(call_idx, scheduled_at)
+
+    def _dispatch(call_idx: int, scheduled_at: float) -> None:
+        nonlocal completed_in_win, upstream_429, local_429, local_504, errors_5xx
+        nonlocal timeouts, other_errors, win_tokens, retry_after_honored
         nonlocal win_prompt_tokens, win_completion_tokens, cross_slot_mismatches
-        slot_i = call_idx % len(leases)
-        lease = leases[slot_i]
+        if _should_abort():
+            return
+
+        slot_i = call_idx % len(slot_cells)
+        cell = slot_cells[slot_i]
 
         if ladder_config.honor_retry_after:
-            with win_lock:
+            with cooldown_lock:
                 until = slot_cooldown_until.get(slot_i, 0.0)
             wait_ra = until - time.monotonic()
             if wait_ra > 0.0:
-                time.sleep(min(wait_ra, 0.25))
-                with win_lock:
-                    retry_after_honored += 1
+                cap = ladder_config.max_retry_after_sleep_s
+                target_sleep = wait_ra if cap is None else min(wait_ra, cap)
+                slept_full = _sleep_interruptible(target_sleep, _should_abort)
+                if not slept_full or _should_abort():
+                    return
+                if target_sleep >= wait_ra and time.monotonic() >= until:
+                    with win_lock:
+                        retry_after_honored += 1
 
-        dispatch_at = time.monotonic()
-        q_wait = max(0.0, dispatch_at - scheduled_at)
-        headers = lease.headers(turn_num)
+        if _should_abort():
+            return
+
         payload: dict[str, object] = {
             "model": ladder_config.model,
             "messages": [
@@ -1614,17 +2305,33 @@ def _run_ladder_window(
             "max_tokens": 128,
         }
         expected_digest = hashlib.sha256(
-            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         ).hexdigest()[:12]
-        res = send_gateway_turn(
-            gateway.url,
-            slot_token=lease.token,
-            headers=headers,
-            payload=payload,
-        )
+
+        lease, turn_num = cell.checkout(f"ep-l{level_idx}-w{win_idx}-s{slot_i:03d}")
+        try:
+            if _should_abort():
+                return
+            with pool.attempt(lease):
+                q_wait = max(0.0, time.monotonic() - scheduled_at)
+                res = send_gateway_turn(
+                    gateway.url,
+                    slot_token=lease.token,
+                    headers=lease.headers(turn_num),
+                    payload=payload,
+                    timeout_s=ladder_config.request_timeout_seconds,
+                )
+        finally:
+            cell.checkin()
+
+        seat_hdr = res.headers.get("X-Mock-Seat") or res.headers.get("x-mock-seat")
         with win_lock:
             queue_waits_s.append(q_wait)
-            latencies_ms.append(res.latency_ms)
+            client_e2e_ms.append(res.latency_ms)
+            if res.upstream_latency_ms is not None:
+                gw_overhead_ms.append(res.gateway_overhead_ms)
+            if seat_hdr:
+                observed_seats.add(seat_hdr)
             if res.status_code == 200:
                 completed_in_win += 1
                 win_tokens += res.total_tokens
@@ -1633,52 +2340,81 @@ def _run_ladder_window(
                 if f"req={expected_digest}".encode() not in res.body:
                     cross_slot_mismatches += 1
             elif res.status_code == 429:
-                if res.error_label == "token_budget_exceeded":
+                if not seat_hdr and res.error_label in _LOCAL_429_LABELS:
                     local_429 += 1
                 else:
                     upstream_429 += 1
                     if res.retry_after_s is not None and res.retry_after_s > 0.0:
-                        slot_cooldown_until[slot_i] = time.monotonic() + res.retry_after_s
-            elif res.status_code in (504, 599):
+                        new_until = time.monotonic() + res.retry_after_s
+                        with cooldown_lock:
+                            slot_cooldown_until[slot_i] = max(
+                                slot_cooldown_until.get(slot_i, 0.0), new_until
+                            )
+            elif res.status_code == 504:
+                if not seat_hdr and res.error_label in _LOCAL_504_LABELS:
+                    local_504 += 1
+                else:
+                    timeouts += 1
+            elif res.status_code == 599:
                 timeouts += 1
-            elif res.status_code >= 500:
+            elif 500 <= res.status_code < 600:
                 errors_5xx += 1
+            else:
+                other_errors += 1
 
     aborted = False
-    turn_counter = turn_start
     max_workers = max(1, min(ladder_config.max_workers, ladder_config.logical_slots * 2))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures: list[Future[None]] = []
         for c_idx in range(calls_target):
+            if _should_abort():
+                aborted = True
+                break
             scheduled_at = (
                 win_start + c_idx * interval_s if ladder_config.pace_requests else win_start
             )
             if ladder_config.pace_requests:
                 sleep_needed = scheduled_at - time.monotonic()
-                if sleep_needed > 0.0:
-                    time.sleep(sleep_needed)
-            if ladder_config.stop_file is not None and ladder_config.stop_file.exists():
+                if sleep_needed > 0.0 and not _sleep_interruptible(sleep_needed, _should_abort):
+                    aborted = True
+                    break
+            if _should_abort():
                 aborted = True
                 break
-            t_num = turn_counter
-            turn_counter += 1
-            futures.append(executor.submit(_execute_one, c_idx, t_num, scheduled_at))
+            futures.append(executor.submit(_execute_one, c_idx, scheduled_at))
+        if aborted:
+            for fut in futures:
+                fut.cancel()
         for fut in futures:
-            fut.result()
+            if not fut.cancelled():
+                fut.result()
 
-    elapsed_s = max(
-        ladder_config.window_duration_seconds,
-        time.monotonic() - win_start,
-        1e-6,
-    )
+    if not aborted and not _should_abort() and ladder_config.pace_requests:
+        tail_remaining = (win_start + ladder_config.window_duration_seconds) - time.monotonic()
+        if tail_remaining > 0.0 and not _sleep_interruptible(tail_remaining, _should_abort):
+            aborted = True
+
+    aborted = aborted or abort_event.is_set()
+    elapsed_s = time.monotonic() - win_start
     offered_in_win = len(queue_waits_s)
-    achieved_goodput = (completed_in_win / elapsed_s) * 60.0
-    achieved_tpm = (win_tokens / elapsed_s) * 60.0
-    seats_active = (
-        len(upstream.seat_stats())
-        if upstream is not None and upstream.seat_stats()
-        else ladder_config.logical_slots
-    )
+    achieved_goodput = completed_in_win * 60.0 / elapsed_s if elapsed_s else 0.0
+    achieved_tpm = win_tokens * 60.0 / elapsed_s if elapsed_s else 0.0
+
+    if upstream is not None:
+        after_seat_stats = upstream.seat_stats()
+        delta_seats = {
+            seat
+            for seat, stats in after_seat_stats.items()
+            if int(stats.get("requests", 0)) > before_seat_reqs.get(seat, 0)
+        }
+        seats_active = len(delta_seats) if delta_seats else len(observed_seats)
+    elif observed_seats:
+        seats_active = len(observed_seats)
+    elif offered_in_win > 0:
+        seats_active = min(ladder_config.logical_slots, offered_in_win)
+    else:
+        seats_active = 0
+
     obs = WindowObservation(
         offered_rpm=offered_rpm,
         window_index=win_idx,
@@ -1687,18 +2423,21 @@ def _run_ladder_window(
         completed_calls=completed_in_win,
         upstream_429_count=upstream_429,
         local_429_count=local_429,
+        local_504_count=local_504,
         queue_p95_seconds=_percentile(queue_waits_s, 95.0),
         achieved_goodput_rpm=achieved_goodput,
         achieved_tpm=achieved_tpm,
         active_seats=seats_active,
-        gateway_overhead_p95_ms=_percentile(latencies_ms, 95.0),
+        gateway_overhead_p95_ms=_percentile(gw_overhead_ms, 95.0),
+        client_e2e_p95_ms=_percentile(client_e2e_ms, 95.0),
         error_5xx_count=errors_5xx,
         timeout_count=timeouts,
+        other_error_count=other_errors,
         retry_after_honored_count=retry_after_honored,
+        configured_duration_seconds=ladder_config.window_duration_seconds,
     )
     return (
         obs,
-        turn_counter,
         win_prompt_tokens,
         win_completion_tokens,
         cross_slot_mismatches,
@@ -1714,6 +2453,21 @@ def run_gateway_load_ladder(
     upstream: UpstreamOracleHandle | None = None,
 ) -> LadderResult:
     """Drive real InferenceGatewayServer + GatewaySlotPool across offered-RPM windows."""
+    requested_deadline = (
+        ladder_config.lease_deadline_seconds
+        if ladder_config.lease_deadline_seconds is not None
+        else min(30.0, gateway.config.default_deadline_seconds)
+    )
+    effective_deadline = min(requested_deadline, gateway.config.max_deadline_seconds)
+    renew_after_s = effective_deadline * 0.6
+
+    max_attempts = max(
+        1024,
+        ladder_config.calls_per_window
+        * ladder_config.windows_per_level
+        * len(ladder_config.rpm_levels)
+        + 64,
+    )
     route = GatewayRoute(
         authority=gateway,
         client_factory=openai_gateway_client_factory(
@@ -1722,8 +2476,9 @@ def run_gateway_load_ladder(
             free_models=frozenset({ladder_config.model}),
         ),
         slot_prefix="ladder-",
-        deadline_s=30.0,
+        deadline_s=effective_deadline,
         token_budget=10_000_000,
+        max_attempts_per_slot=max_attempts,
     )
     pool = GatewaySlotPool.for_route(route, run_id=ladder_config.run_id)
     windows: list[WindowObservation] = []
@@ -1733,33 +2488,47 @@ def run_gateway_load_ladder(
     total_prompt = 0
     total_completion = 0
     cross_slot_mismatches = 0
+    abort_event = threading.Event()
+    slot_cooldown_until: dict[int, float] = {}
+    cooldown_lock = threading.Lock()
 
-    leases: list[GatewaySlotLease] = []
+    slot_cells = [
+        _SlotLeaseCell(f"slot-{slot_idx:03d}", pool, renew_after_s)
+        for slot_idx in range(ladder_config.logical_slots)
+    ]
     try:
-        for slot_idx in range(ladder_config.logical_slots):
-            leases.append(pool.acquire(f"slot-{slot_idx:03d}", f"ep-ladder-{slot_idx:03d}"))
-
-        turn_counter = 0
         for level_idx, offered_rpm in enumerate(ladder_config.rpm_levels):
-            if ladder_config.stop_file is not None and ladder_config.stop_file.exists():
+            if abort_event.is_set() or (
+                ladder_config.stop_file is not None and ladder_config.stop_file.exists()
+            ):
+                abort_event.set()
                 aborted = True
                 break
             for win_idx in range(ladder_config.windows_per_level):
-                if ladder_config.stop_file is not None and ladder_config.stop_file.exists():
+                if abort_event.is_set() or (
+                    ladder_config.stop_file is not None and ladder_config.stop_file.exists()
+                ):
+                    abort_event.set()
                     aborted = True
                     break
-                obs, turn_counter, win_prompt, win_comp, win_mismatches, win_aborted = (
-                    _run_ladder_window(
+                try:
+                    obs, win_prompt, win_comp, win_mismatches, win_aborted = _run_ladder_window(
                         gateway,
-                        leases=leases,
+                        pool=pool,
+                        slot_cells=slot_cells,
+                        slot_cooldown_until=slot_cooldown_until,
+                        cooldown_lock=cooldown_lock,
+                        abort_event=abort_event,
                         ladder_config=ladder_config,
                         level_idx=level_idx,
                         win_idx=win_idx,
                         offered_rpm=offered_rpm,
-                        turn_start=turn_counter,
                         upstream=upstream,
                     )
-                )
+                finally:
+                    # Release leases cleanly between windows so each window gets fresh budgets.
+                    for cell in slot_cells:
+                        cell.release()
                 windows.append(obs)
                 total_offered += obs.offered_calls
                 total_completed += obs.completed_calls
@@ -1770,13 +2539,15 @@ def run_gateway_load_ladder(
                     aborted = True
                     break
     finally:
-        for lease in leases:
-            pool.release(lease)
+        for cell in slot_cells:
+            cell.release()
         leaked = len(pool.active_leases())
+        total_renewals = sum(cell.renewals for cell in slot_cells)
 
+    # Never lower SPEC-1000 min_calls_per_window below 50 by default.
     effective_policy = knee_policy or KneePolicy(
         min_window_duration_seconds=ladder_config.window_duration_seconds,
-        min_calls_per_window=min(50, ladder_config.calls_per_window),
+        min_calls_per_window=50,
     )
     knee = detect_knee(windows, effective_policy)
     return LadderResult(
@@ -1790,6 +2561,7 @@ def run_gateway_load_ladder(
         total_tokens=total_prompt + total_completion,
         cross_slot_mismatches=cross_slot_mismatches,
         leaked_leases=leaked,
+        lease_renewals=total_renewals,
     )
 
 
@@ -1812,6 +2584,41 @@ def _parse_rpm_levels(raw: str) -> tuple[float, ...]:
             raise argparse.ArgumentTypeError(f"rpm level must be finite and > 0: {part!r}")
         values.append(val)
     return tuple(values)
+
+
+def _parse_positive_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"value must be finite and > 0: {raw!r}")
+    return val
+
+
+def _parse_budget(raw: str) -> str:
+    _parse_positive_float(raw)
+    return raw  # Preserve decimal precision for the live interlock.
+
+
+def _parse_positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1: {raw!r}")
+    return val
+
+
+def _parse_non_negative_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {raw!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"value must be >= 0: {raw!r}")
+    return val
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1839,31 +2646,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--live-budget-usd",
-        type=str,
+        type=_parse_budget,
         default=None,
         help="Hard live budget cap in USD (must be <= 5.00).",
     )
     parser.add_argument(
         "--live-max-calls",
-        type=int,
+        type=_parse_positive_int,
         default=0,
         help="Max live calls per provider (must be in 1..300).",
     )
     parser.add_argument(
         "--live-max-input-tokens",
-        type=int,
+        type=_parse_positive_int,
         default=MAX_LIVE_INPUT_TOKENS,
         help="Max live input tokens per call (<= 1024).",
     )
     parser.add_argument(
         "--live-max-output-tokens",
-        type=int,
+        type=_parse_positive_int,
         default=MAX_LIVE_OUTPUT_TOKENS,
         help="Max live output tokens per call (<= 128).",
     )
     parser.add_argument(
         "--live-retries",
-        type=int,
+        type=_parse_non_negative_int,
         default=0,
         help="Live retries (must be 0; non-zero is refused).",
     )
@@ -1875,43 +2682,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--windows-per-level",
-        type=int,
+        type=_parse_positive_int,
         default=2,
         help="Measurement windows per offered RPM level (default 2).",
     )
     parser.add_argument(
         "--calls-per-window",
-        type=int,
+        type=_parse_positive_int,
         default=50,
         help="Calls per measurement window (default 50).",
     )
     parser.add_argument(
         "--window-seconds",
-        type=float,
+        type=_parse_positive_float,
         default=0.25,
         help="Duration of each mock measurement window in seconds (default 0.25).",
     )
     parser.add_argument(
         "--slots",
-        type=int,
+        type=_parse_positive_int,
         default=8,
         help="Concurrent gateway slots leased during the ladder (default 8).",
     )
     parser.add_argument(
         "--seat-count",
-        type=int,
+        type=_parse_positive_int,
         default=4,
         help="Mock upstream seat count (default 4).",
     )
     parser.add_argument(
         "--pool-rpm-limit",
-        type=int,
+        type=_parse_positive_int,
         default=None,
         help="Optional mock upstream per-window pool request limit.",
     )
     parser.add_argument(
         "--seed",
-        type=int,
+        type=_parse_positive_int,
         default=2312,
         help="Deterministic seed (default 2312 per SPEC-1000).",
     )
@@ -1932,7 +2739,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
 
     if args.live:
         budget_dec: Decimal | None = None
@@ -1981,8 +2791,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.out is not None
             else build_receipt(plan_payload)
         )
-        print(json.dumps(receipt, indent=2, sort_keys=True))
+        print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
         return 0
+
+    # Check --stop-file BEFORE running oracle or ladder (0 upstream calls if pre-existing).
+    if args.stop_file is not None and args.stop_file.exists():
+        aborted_payload: dict[str, object] = {
+            "mode": "mock",
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+            "seed": args.seed,
+            "live_enabled": False,
+            "aborted_by_stop_file": True,
+            "dedupe_oracle": None,
+            "ladder": None,
+            "upstream_summary": {
+                "request_count": 0,
+                "billed_requests": 0,
+                "total_prompt_tokens": 0,
+                "total_completion_tokens": 0,
+                "total_tokens": 0,
+                "seats": {},
+            },
+        }
+        receipt = (
+            write_receipt(args.out, aborted_payload)
+            if args.out is not None
+            else build_receipt(aborted_payload)
+        )
+        print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
+        return 1
 
     mock_mod = _load_mock_upstream_module()
     mock_cfg = mock_mod.MockPoolUpstreamConfig(
@@ -2006,7 +2843,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             upstream_api_key=dummy_upstream_key,
             max_connections=max(64, args.slots * 4),
         ) as gateway:
-            oracle = run_dedupe_and_accounting_oracle(gateway, upstream)
+            try:
+                oracle = run_dedupe_and_accounting_oracle(
+                    gateway, upstream, stop_file=args.stop_file
+                )
+            except InterruptedError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
             ladder_cfg = LadderConfig(
                 rpm_levels=args.rpm_levels,
                 windows_per_level=args.windows_per_level,
@@ -2016,12 +2859,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 stop_file=args.stop_file,
             )
+            # Never lower the SPEC-1000 50-call qualification threshold to match --calls-per-window.
             ladder = run_gateway_load_ladder(
                 gateway,
                 ladder_config=ladder_cfg,
                 knee_policy=KneePolicy(
                     min_window_duration_seconds=args.window_seconds,
-                    min_calls_per_window=args.calls_per_window,
+                    min_calls_per_window=50,
                 ),
                 upstream=upstream,
             )
@@ -2031,6 +2875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "timestamp_utc": datetime.now(UTC).isoformat(),
                 "seed": args.seed,
                 "live_enabled": False,
+                "aborted_by_stop_file": ladder.aborted_by_stop_file,
                 "dedupe_oracle": oracle.to_dict(),
                 "ladder": ladder.to_dict(),
                 "gateway_stats": {
@@ -2059,8 +2904,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.out is not None
                 else build_receipt(receipt_payload, extra_secrets=(dummy_upstream_key,))
             )
-    print(json.dumps(receipt, indent=2, sort_keys=True))
-    return 0 if oracle.passed else 1
+    print(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False))
+    ladder_ok = (
+        not ladder.aborted_by_stop_file
+        and ladder.cross_slot_mismatches == 0
+        and ladder.leaked_leases == 0
+        and ladder.knee.status in ("bracketed", "lower_bound")
+        and all(level.verdict != "inconclusive" for level in ladder.knee.levels)
+        and all(
+            w.completed_calls > 0
+            and not (w.local_429_count or w.local_504_count or w.other_error_count)
+            and (w.timeout_count + w.error_5xx_count) < 0.02 * w.offered_calls
+            for w in ladder.windows
+        )
+    )
+    return 0 if (oracle.passed and ladder_ok) else 1
 
 
 if __name__ == "__main__":
