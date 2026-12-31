@@ -182,6 +182,24 @@ def _reject_number(_: str) -> object:
     raise ValueError("unexpected JSON number")
 
 
+def _parse_json(wire: str | bytes) -> object:
+    try:
+        raw = wire.encode("utf-8") if isinstance(wire, str) else wire
+        if len(raw) <= MAX_PUBLIC_RECEIPT_BYTES:
+            return json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_number,
+                parse_float=_reject_number,
+                parse_int=_reject_number,
+            )
+        error = "oversized receipt"
+    except (ValueError, RecursionError):
+        # Raise outside the handler so decoder inputs cannot escape via __context__.
+        error = "invalid receipt JSON"
+    raise ValueError(error)
+
+
 def verify_public_witness_receipt(
     receipt_or_bytes: PublicWitnessReceipt | bytes | str | Mapping[str, object],
     keyring: PinnedKeyring,
@@ -195,19 +213,7 @@ def verify_public_witness_receipt(
     if isinstance(receipt_or_bytes, (str, bytes)):
         if len(receipt_or_bytes) > MAX_PUBLIC_RECEIPT_BYTES:
             raise ValueError("oversized receipt")
-        raw = receipt_or_bytes.encode() if isinstance(receipt_or_bytes, str) else receipt_or_bytes
-        if len(raw) > MAX_PUBLIC_RECEIPT_BYTES:
-            raise ValueError("oversized receipt")
-        try:
-            data = json.loads(
-                raw.decode("utf-8"),
-                object_pairs_hook=_unique_object,
-                parse_constant=_reject_number,
-                parse_float=_reject_number,
-                parse_int=_reject_number,
-            )
-        except (ValueError, RecursionError):
-            raise ValueError("invalid receipt JSON") from None
+        data = _parse_json(receipt_or_bytes)
     elif isinstance(receipt_or_bytes, PublicWitnessReceipt):
         data = _wire_fields(receipt_or_bytes)
     receipt = _validate(PublicWitnessReceipt, data)
@@ -237,6 +243,19 @@ def project_from_witness_fields(
     dvr_manifest_sha256: str | None = None,
 ) -> PublicWitnessPayload:
     """Project already authenticated execution facts using publisher-assigned IDs."""
+    outcome = fields.get("witness_outcome")
+    exit_code = fields.get("exit_code")
+    if (
+        type(outcome) is not str
+        or outcome not in ("pass", "fail")
+        or type(exit_code) is not int
+        or (outcome == "pass" and exit_code != 0)
+        or fields.get("timed_out") is not False
+        or fields.get("hostile_parent_nonce") is not None
+    ):
+        raise ValueError("missing or invalid Witness result")
+    if any(attempt_public_id == fields.get(name) for name in ("daemon_id", "node", "run_id")):
+        raise ValueError("attempt ID matches private identifier")
     uid = fields.get("guest_uid")
     rc = fields.get("firecracker_rc")
     interfaces = fields.get("network_interfaces")
@@ -262,13 +281,13 @@ def project_from_witness_fields(
             "attempt_public_id": attempt_public_id,
             "dvr_manifest_sha256": dvr_manifest_sha256,
             "sealed_sandbox": True,
+            "outcome": outcome,
             **{
                 name: fields.get(name)
                 for name in (
                     "base_sha",
                     "patch_sha256",
                     "verify_cmd_sha256",
-                    "outcome",
                     "issued_at",
                     "request_nonce",
                 )

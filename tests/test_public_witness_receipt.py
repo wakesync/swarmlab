@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import traceback
 from pathlib import Path
@@ -42,7 +43,9 @@ FACTS: dict[str, Any] = dict(
     base_sha="a" * 40,
     patch_sha256="b" * 64,
     verify_cmd_sha256="c" * 64,
-    outcome="pass",
+    witness_outcome="pass",
+    exit_code=0,
+    timed_out=False,
     issued_at="2026-12-30T12:00:00Z",
     request_nonce="rerun-01",
     security_acceptance=True,
@@ -64,6 +67,10 @@ def receipt() -> PublicWitnessReceipt:
 
 def test_golden(receipt: PublicWitnessReceipt) -> None:
     raw = canonical_public_receipt_bytes(receipt)
+    assert (
+        hashlib.sha256(raw).hexdigest()
+        == "2741779ffcac886029abae45b5031dbb569488558c65561f1688200c9f4751bf"
+    )
     assert b"private" not in raw and b"daemon" not in raw
     assert json.loads(raw)["schema"] == "swarmlab.public_receipt.v1"
     assert (
@@ -201,6 +208,62 @@ def test_isolation(name: str, bad: object) -> None:
             project_from_witness_fields({**FACTS, name: value}, **IDS)
 
 
+@pytest.mark.parametrize("name", ["witness_outcome", "exit_code", "timed_out"])
+def test_missing_result(name: str) -> None:
+    fields = {**FACTS, "outcome": "pass"}
+    del fields[name]
+    with pytest.raises(ValueError, match="Witness result"):
+        project_from_witness_fields(fields, **IDS)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"exit_code": 1},
+        {"exit_code": False},
+        {"exit_code": 0.0},
+        {"timed_out": True},
+        {"timed_out": 0},
+        {"witness_outcome": b"pass"},
+        {"witness_outcome": "timeout"},
+        {"witness_outcome": "hostile_rejected_v1"},
+        {"witness_outcome": "unknown"},
+        {"hostile_parent_nonce": "parent"},
+        {"hostile_parent_nonce": ""},
+    ],
+)
+def test_invalid_result(change: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="Witness result"):
+        project_from_witness_fields({**FACTS, **change}, **IDS)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_witness_failure_cannot_be_overridden(code: int) -> None:
+    fields = dict(FACTS, witness_outcome="fail", exit_code=code, outcome="pass")
+    assert project_from_witness_fields(fields, **IDS).outcome == "fail"
+
+
+@pytest.mark.parametrize("name", ["daemon_id", "node", "run_id"])
+def test_private_attempt_id(name: str) -> None:
+    with pytest.raises(ValueError, match="private identifier"):
+        project_from_witness_fields({**FACTS, name: IDS["attempt_public_id"]}, **IDS)
+
+
+def test_nested_duplicate_rejected_before_schema_validation() -> None:
+    with pytest.raises(ValueError, match=r"^invalid receipt JSON$"):
+        verify_public_witness_receipt('{"nested":{"a":null,"a":true}}', RING)
+
+
+@pytest.mark.parametrize("wire", [b"canary\xff", '{"canary":', "canary\ud800"])
+def test_parse_error_privacy(wire: bytes | str) -> None:
+    with pytest.raises(ValueError, match=r"^invalid receipt JSON$") as caught:
+        verify_public_witness_receipt(wire, RING)
+    exc = caught.value
+    assert type(exc) is ValueError
+    assert exc.__context__ is None and exc.__cause__ is None
+    assert "canary" not in repr(exc) and not vars(exc)
+
+
 def test_canaries(receipt: PublicWitnessReceipt, monkeypatch: pytest.MonkeyPatch) -> None:
     def unexpected(*args: object) -> None:
         pytest.fail("unsafe input reached Ed25519")
@@ -230,6 +293,10 @@ def test_canaries(receipt: PublicWitnessReceipt, monkeypatch: pytest.MonkeyPatch
 
 
 def test_noble(receipt: PublicWitnessReceipt) -> None:
+    # Parity for honestly generated signatures only: Python's cofactorless and
+    # Noble's cofactored verification equations can differ on torsion inputs.
+    if shutil.which("node") is None:
+        pytest.skip("Node.js not installed")
     module = (
         Path.home()
         / ".moltbot/projects/swarmlab-orch/web-mc-v1/node_modules/@noble/curves/ed25519.js"
