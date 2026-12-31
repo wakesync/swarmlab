@@ -15,6 +15,10 @@ page or number is refused, and so is an export from another renderer version.
 ``inbox_path`` is a ``DecisionInbox`` JSON file, as the ingestor reads it. It replaces the
 exported inbox in the decision-inbox JSON only. The page always shows its own snapshot.
 
+An export may hold a decision inbox with costs, commands and internal context.
+:func:`read_public_view` is the only way to publish one: it builds the dashboard again with an
+empty inbox and renders that, so the result passes the same byte-for-byte check.
+
 Limit: the artifacts are unsigned. Whoever can write a consistent export decides what is shown.
 """
 
@@ -30,6 +34,7 @@ from typing import Any, Final, Protocol, cast
 
 from pydantic import BaseModel
 
+from swarmlab.contracts.mission_control import assert_public_safe
 from swarmlab.dashboard.bounded_io import open_directory, read_at
 
 DASHBOARD_JSON: Final = "dashboard.json"
@@ -38,6 +43,15 @@ INBOX_SCHEMA: Final = "swarmlab-decision-inbox-view/v1"
 MAX_DASHBOARD_JSON_BYTES: Final = 8 * 1024 * 1024
 MAX_DASHBOARD_HTML_BYTES: Final = 32 * 1024 * 1024
 MAX_INBOX_BYTES: Final = 8 * 1024 * 1024
+MAX_PUBLIC_POINTS_PER_SERIES: Final = 512
+MAX_PUBLIC_POINTS: Final = 2048
+# Copied from the source dashboard. Anything else, the inbox above all, keeps its empty default.
+_PUBLIC_FIELDS: Final = ("title", "source", "as_of", "series")
+_EMPTY_DERIVED_INBOX: Final[dict[str, object]] = {
+    "item_sha256": {},
+    "pending": 0,
+    "pending_cost_usd_micros": 0,
+}
 
 # The page allows its own inline style and script by hash, and nothing else.
 _HASH = r"'sha256-[A-Za-z0-9+/]{43}='"
@@ -136,6 +150,49 @@ def verify_inbox(codec: LossCurveCodec, data: bytes) -> bytes:
 def read_view(codec: LossCurveCodec, directory: Path) -> LossCurveView:
     """Read and verify an exported directory."""
     return verify_view(codec, *_read_export(directory))
+
+
+def read_public_view(codec: LossCurveCodec, directory: Path) -> LossCurveView:
+    """Verify an exported directory, then build it again without its decision inbox.
+
+    Raises :class:`LossCurveError`, or ``PublicLeakError`` if the public result still holds
+    private text. Neither repeats any content.
+    """
+    dashboard_json, page = _read_export(directory)
+    verify_view(codec, dashboard_json, page)
+    try:
+        board = codec.load_dashboard_json(dashboard_json.decode("utf-8"))
+        public = codec.LossCurveDashboard.model_validate(
+            {name: getattr(board, name) for name in _PUBLIC_FIELDS}
+        )
+        public_json = codec.render_dashboard_json(public).encode()
+        public_page = codec.render_dashboard_html(public).encode()
+    except Exception as exc:
+        raise LossCurveError("the public dashboard cannot be built") from exc
+    view = verify_view(codec, public_json, public_page)
+    check_public_files(view.dashboard_json, view.page, view.inbox_json)
+    return view
+
+
+def check_public_files(dashboard_json: bytes, page: bytes, inbox_json: bytes) -> None:
+    """Require an empty inbox, bounded series and no private text in the three public files."""
+    try:
+        payload = json.loads(dashboard_json)
+        view = json.loads(inbox_json)
+        inbox = payload["dashboard"]["inbox"]
+        derived = payload["derived"]["inbox"]
+        empty = inbox["items"] == [] and derived == _EMPTY_DERIVED_INBOX
+        same = view["inbox"] == inbox and view["derived"] == derived
+        counts = [len(series["points"]) for series in payload["dashboard"]["series"]]
+        text = page.decode("utf-8")
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise LossCurveError("the public dashboard is malformed") from exc
+    if not empty or not same:
+        raise LossCurveError("the public decision inbox is not empty")
+    if max(counts, default=0) > MAX_PUBLIC_POINTS_PER_SERIES or sum(counts) > MAX_PUBLIC_POINTS:
+        raise LossCurveError("the public dashboard has too many points")
+    for public in (payload, view, text):
+        assert_public_safe(public)
 
 
 def _read_export(directory: Path) -> tuple[bytes, bytes]:

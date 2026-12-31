@@ -42,6 +42,10 @@ Guarantees:
   also holds ``loss-curve/`` with the verified page, its JSON and the decision inbox. All
   three files are present and in the manifest, or none is. See
   :mod:`swarmlab.dashboard.loss_curve` for what is verified.
+- **Optional mission document.** With ``mission_path`` and ``mission_codec`` the bundle also
+  holds ``data/mission.json``. It must be canonical ``swarmlab.mission.v1`` that passes the
+  public leak gate. Readers that do not know the file can ignore it, so the schema version stays
+  the same. Such a bundle is public, so its loss-curve view always has an empty decision inbox.
 
 This module reads the ledger and writes only into ``output_dir``. It never
 executes candidate code and performs no network I/O.
@@ -65,8 +69,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
+from swarmlab.contracts import mission_control
 from swarmlab.contracts.atomic import atomic_place_new as _atomic_place_new
 from swarmlab.contracts.frontier import (
     FrontierDeterminismError,
@@ -79,6 +84,7 @@ from swarmlab.contracts.invariants import (
     receipt_binding_matches,
 )
 from swarmlab.contracts.ledger import LedgerError, LedgerStore
+from swarmlab.contracts.mission_control import MAX_MISSION_BYTES, PublicLeakError
 from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
@@ -93,6 +99,8 @@ from swarmlab.dashboard.loss_curve import (
     LossCurveCodec,
     LossCurveError,
     LossCurveView,
+    check_public_files,
+    read_public_view,
     read_view,
     verify_view,
 )
@@ -101,8 +109,10 @@ __all__ = [
     "BUNDLE_FILES",
     "BUNDLE_KIND",
     "LOSS_CURVE_FILES",
+    "MISSION_FILE",
     "REPLACEABLE_SCHEMA_VERSIONS",
     "SCHEMA_VERSION",
+    "MissionCodec",
     "StaticExportError",
     "StaticExportLeakError",
     "StaticExportManifest",
@@ -110,6 +120,7 @@ __all__ = [
     "asset_version",
     "build_frontier_payload",
     "export_static_frontier",
+    "publish_new_directory",
     "scan_export_for_leaks",
     "verify_static_bundle",
 ]
@@ -127,6 +138,7 @@ BUNDLE_KIND = "swarmlab.frontier_static_explorer"
 ASSET_DIR = Path(__file__).resolve().parent / "static_explorer"
 ASSET_FILES = ("index.html", "styles.css", "explorer.js")
 DATA_FILE = "data/frontier.json"
+MISSION_FILE = "data/mission.json"
 MANIFEST_FILE = "manifest.json"
 BUNDLE_FILES = (*ASSET_FILES, DATA_FILE)
 LOSS_CURVE_DIR = "loss-curve"
@@ -221,6 +233,19 @@ class StaticExportError(RuntimeError):
 
 class StaticExportLeakError(StaticExportError):
     """An emitted file matched a private path or credential pattern."""
+
+
+class MissionCodec(Protocol):
+    """The part of ``swarmlab.contracts.mission_control`` that the export needs.
+
+    ``parse_mission_document`` must validate the schema and run the public leak gate.
+    """
+
+    def parse_mission_document(
+        self, raw: str | bytes, *, check_public_safe: bool = True
+    ) -> Any: ...
+
+    def canonical_mission_bytes(self, doc: Any) -> bytes: ...
 
 
 @dataclass(frozen=True)
@@ -688,7 +713,9 @@ _MAIN_TAG = '<main id="main">'
 
 
 def _render_bundle(
-    payload: Mapping[str, Any], loss_curve: LossCurveView | None = None
+    payload: Mapping[str, Any],
+    loss_curve: LossCurveView | None = None,
+    mission: bytes | None = None,
 ) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for name in ASSET_FILES:
@@ -719,6 +746,8 @@ def _render_bundle(
         files[LOSS_CURVE_PAGE] = loss_curve.page
         files[LOSS_CURVE_JSON] = loss_curve.dashboard_json
         files[LOSS_CURVE_INBOX] = loss_curve.inbox_json
+    if mission is not None:
+        files[MISSION_FILE] = mission
     manifest = _manifest_for(files)
     files[MANIFEST_FILE] = _dump_json(manifest.to_json()).encode("utf-8")
     for name, data in files.items():
@@ -816,9 +845,9 @@ def _read_regular_bytes(path: Path) -> bytes:
 
 def _bundle_files(root: Path) -> tuple[str, ...]:
     """Files that ``root`` must hold. The loss-curve view is complete or absent."""
-    if os.path.lexists(root / LOSS_CURVE_DIR):
-        return (*BUNDLE_FILES, *LOSS_CURVE_FILES)
-    return BUNDLE_FILES
+    mission = (MISSION_FILE,) if os.path.lexists(root / MISSION_FILE) else ()
+    view = LOSS_CURVE_FILES if os.path.lexists(root / LOSS_CURVE_DIR) else ()
+    return (*BUNDLE_FILES, *mission, *view)
 
 
 def _load_manifest(
@@ -1014,8 +1043,9 @@ def _stage(files: Mapping[str, bytes], parent: Path, name: str) -> Path:
             target = staging / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             _write_new(target, files[rel])
-        for directory in sorted({(staging / rel).parent for rel in files}, reverse=True):
-            directory.chmod(DIR_MODE)
+        parents = {parent for rel in files for parent in Path(rel).parents}
+        for directory in sorted(parents, reverse=True):
+            (staging / directory).chmod(DIR_MODE)
         staging.chmod(DIR_MODE)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -1089,6 +1119,47 @@ def _install(files: Mapping[str, bytes], output_dir: Path) -> None:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def publish_new_directory(files: Mapping[str, bytes], output_dir: Path) -> None:
+    """Write ``files`` to the new directory ``output_dir`` in one step, or nothing at all."""
+    if os.path.lexists(output_dir):
+        raise StaticExportError("output path already exists")
+    try:
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = _stage(files, output_dir.parent, output_dir.name)
+        try:
+            _atomic_place_new(staging, output_dir)
+        finally:
+            if os.path.lexists(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+    except OSError as exc:
+        raise StaticExportError(f"failed to publish export: {type(exc).__name__}") from exc
+
+
+def _check_mission(codec: MissionCodec, data: bytes) -> None:
+    """Refuse a mission document that is invalid, not canonical, or not safe to publish."""
+    try:
+        doc = codec.parse_mission_document(data, check_public_safe=True)
+        canonical = codec.canonical_mission_bytes(doc)
+    except PublicLeakError as exc:
+        # Holds only rule names and field paths.
+        raise StaticExportLeakError(f"mission document refused: {exc}") from None
+    except Exception as exc:
+        # A parser error can hold the input, so it is neither repeated nor chained.
+        raise StaticExportError(f"mission document refused: {type(exc).__name__}") from None
+    if canonical != data:
+        raise StaticExportError("mission document refused: not canonical JSON")
+
+
+def _read_mission(codec: MissionCodec, path: Path) -> bytes:
+    try:
+        with open_directory(path.parent) as directory:
+            data = read_at(directory, (path.name,), MAX_MISSION_BYTES)
+    except (OSError, ValueError) as exc:
+        raise StaticExportError(f"mission document unreadable: {type(exc).__name__}") from exc
+    _check_mission(codec, data)
+    return data
+
+
 def export_static_frontier(
     ledger_dir: Path,
     output_dir: Path,
@@ -1099,6 +1170,9 @@ def export_static_frontier(
     loss_curve_dir: Path | None = None,
     loss_curve_codec: LossCurveCodec | None = None,
     trusted_pubkeys: TrustedPubkeys | None = None,
+    mission_path: Path | None = None,
+    mission_codec: MissionCodec | None = None,
+    public_loss_curve: bool = False,
 ) -> StaticExportResult:
     """Verify the ledger, render the explorer, leak-scan it, and install it into ``output_dir``.
 
@@ -1107,18 +1181,33 @@ def export_static_frontier(
     absent, empty, or a clean earlier export, and must not overlap an input directory.
     ``loss_curve_dir`` adds the verified loss-curve view and needs ``loss_curve_codec``.
     ``trusted_pubkeys`` pins the Witness keys. Without it the page warns about E3 and E4 receipts.
+    ``mission_path`` adds a canonical mission document and needs ``mission_codec``.
+    ``public_loss_curve`` builds the loss-curve view again with an empty decision inbox. It is
+    implied by a mission document.
     """
     out = Path(output_dir)
     if (loss_curve_dir is None) != (loss_curve_codec is None):
         raise StaticExportError("loss_curve_dir and loss_curve_codec go together")
+    if (mission_path is None) != (mission_codec is None):
+        raise StaticExportError("mission_path and mission_codec go together")
+    if public_loss_curve and loss_curve_dir is None:
+        raise StaticExportError("public_loss_curve needs loss_curve_dir")
     _check_no_overlap(Path(ledger_dir), out)
     if loss_curve_dir is not None:
         _check_no_overlap(loss_curve_dir, out, "loss-curve")
+    if mission_path is not None:
+        _check_no_overlap(mission_path, out, "mission")
     _check_replaceable(out)
+    mission = None
+    if mission_path is not None and mission_codec is not None:
+        mission = _read_mission(mission_codec, mission_path)
     loss_curve = None
     if loss_curve_dir is not None and loss_curve_codec is not None:
         try:
-            loss_curve = read_view(loss_curve_codec, loss_curve_dir)
+            read = read_public_view if public_loss_curve or mission is not None else read_view
+            loss_curve = read(loss_curve_codec, loss_curve_dir)
+        except PublicLeakError as exc:
+            raise StaticExportLeakError(f"loss-curve view refused: {exc}") from None
         except LossCurveError as exc:
             raise StaticExportError(f"loss-curve view refused: {exc}") from exc
     payload = build_frontier_payload(
@@ -1128,7 +1217,7 @@ def export_static_frontier(
         require_security_acceptance=require_security_acceptance,
         trusted_pubkeys=trusted_pubkeys,
     )
-    files = _render_bundle(payload, loss_curve)
+    files = _render_bundle(payload, loss_curve, mission)
     _scan_bundle(payload, files)
     _install(files, out)
     problems: list[Any] = payload["problems"]
@@ -1144,19 +1233,23 @@ def export_static_frontier(
 
 
 def verify_static_bundle(
-    output_dir: Path, *, loss_curve_codec: LossCurveCodec | None = None
+    output_dir: Path,
+    *,
+    loss_curve_codec: LossCurveCodec | None = None,
+    mission_codec: MissionCodec = mission_control,
 ) -> list[str]:
     """Re-check a bundle against its manifest; returns problems, never raises on bad input.
 
     The directory must be a real directory (not a symlink) holding exactly the
     exporter file set plus ``manifest.json``, with no symlinks anywhere. The
     manifest must be exporter-owned and list exactly :data:`BUNDLE_FILES`
-    (and :data:`LOSS_CURVE_FILES` if that view is there) before any listed file is opened,
+    (and :data:`MISSION_FILE` or :data:`LOSS_CURVE_FILES` if they are there) before any listed file is opened,
     and only those fixed paths are read. A loss-curve view is checked against the manifest;
-    ``loss_curve_codec`` also recomputes it from its own data.
+    ``loss_curve_codec`` also recomputes it from its own data. A mission document is always
+    validated and leak-checked, and a loss-curve view next to it must have an empty inbox.
     """
     try:
-        return _verify_bundle(Path(output_dir), loss_curve_codec)
+        return _verify_bundle(Path(output_dir), loss_curve_codec, mission_codec)
     except OSError as exc:
         return [f"bundle unreadable ({type(exc).__name__})"]
 
@@ -1171,7 +1264,25 @@ def _loss_curve_problems(codec: LossCurveCodec, files: Mapping[str, bytes]) -> l
     return []
 
 
-def _verify_bundle(root: Path, codec: LossCurveCodec | None) -> list[str]:
+def _mission_problems(codec: MissionCodec, files: Mapping[str, bytes]) -> list[str]:
+    problems: list[str] = []
+    try:
+        _check_mission(codec, files[MISSION_FILE])
+    except StaticExportError as exc:
+        problems.append(f"{MISSION_FILE}: {exc}")
+    if LOSS_CURVE_JSON in files:
+        try:
+            check_public_files(
+                files[LOSS_CURVE_JSON], files[LOSS_CURVE_PAGE], files[LOSS_CURVE_INBOX]
+            )
+        except (LossCurveError, PublicLeakError) as exc:
+            problems.append(f"{LOSS_CURVE_DIR}: {exc}")
+    return problems
+
+
+def _verify_bundle(
+    root: Path, codec: LossCurveCodec | None, mission_codec: MissionCodec
+) -> list[str]:
     try:
         mode = root.lstat().st_mode
     except FileNotFoundError:
@@ -1218,4 +1329,6 @@ def _verify_bundle(root: Path, codec: LossCurveCodec | None) -> list[str]:
         problems.extend(_consistency_problems(contents))
         if codec is not None and LOSS_CURVE_JSON in contents:
             problems.extend(_loss_curve_problems(codec, contents))
+        if MISSION_FILE in contents:
+            problems.extend(_mission_problems(mission_codec, contents))
     return problems
