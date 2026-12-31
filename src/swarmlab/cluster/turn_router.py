@@ -162,6 +162,7 @@ class TurnRouter:
             or "#" in origin
             or not origin.isascii()
             or not origin.isprintable()
+            or any(ch.isspace() for ch in origin)  # urlsplit strips leading spaces.
             or "\\" in origin
             or "%" in origin
         ):

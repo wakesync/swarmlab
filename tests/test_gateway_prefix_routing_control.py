@@ -199,6 +199,23 @@ def test_origins_with_anything_after_the_port_are_refused(suffix: str) -> None:
     assert list(router.backends) == ["default"]
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        " http://127.0.0.1:8000",
+        "http://127.0.0.1:8000 ",
+        "http://127.0.0.1 :8000",
+        "\thttp://127.0.0.1:8000",
+        "http://127.0.0.1:8000\n",
+    ],
+)
+def test_origins_with_whitespace_are_refused(origin: str) -> None:
+    router = TurnRouter("http://127.0.0.1:1", frozenset({origin}))
+    with pytest.raises(ValueError, match="invalid backend origin"):
+        router.add_backend("pod", origin)
+    assert list(router.backends) == ["default"]
+
+
 # Retirement
 
 
@@ -784,6 +801,91 @@ def test_restart_fences_unfinished_requests_of_the_old_listener(kind: str, tmp_p
         control.stop()
 
 
+@pytest.mark.parametrize("kind", ["tcp", "unix"])
+def test_stop_waits_for_a_concurrent_start(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    control = GatewayControlServer(pool(1), control_config(kind, tmp_path))
+    build = gateway_control._ControlHTTPServer
+    threads = set(threading.enumerate())
+    listeners: list[socket.socket] = []
+    serving_enabled, resume, stop_called = (threading.Event() for _ in range(3))
+
+    def paused(
+        listener: socket.socket, owner: GatewayControlServer, generation: int
+    ) -> gateway_control._ControlHTTPServer:
+        # start() has enabled serving but not yet published its handles.
+        listeners.append(listener)
+        serving_enabled.set()
+        assert resume.wait(5)
+        return build(listener, owner, generation)
+
+    def stop() -> None:
+        stop_called.set()
+        control.stop()
+
+    with ThreadPoolExecutor(2) as executor:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(gateway_control, "_ControlHTTPServer", paused)
+                starting = executor.submit(control.start)
+                assert serving_enabled.wait(5)
+                generation = control._listener_generation
+                stopping = executor.submit(stop)
+                assert stop_called.wait(5)
+                with pytest.raises(TimeoutError):
+                    stopping.result(timeout=0.2)
+                assert control._serving and control._listener_generation == generation
+                resume.set()
+                starting.result(timeout=5)
+                stopping.result(timeout=5)
+        finally:
+            resume.set()
+    assert not control._serving
+    assert control._httpd is control._unix is control._thread is None
+    assert [listener.fileno() for listener in listeners] == [-1]
+    assert not [
+        thread
+        for thread in set(threading.enumerate()) - threads
+        if thread.name == "swarmlab-gateway-control"
+    ]
+    assert not list(tmp_path.iterdir())
+    with control:
+        assert call(control, "GET", BACKENDS)[0] == 200
+
+
+@pytest.mark.parametrize("kind", ["tcp", "unix"])
+def test_stop_does_not_deadlock_with_a_change_in_flight(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router = pool(1)
+    control = GatewayControlServer(router, control_config(kind, tmp_path))
+    transition = router.transition
+    applying, resume = threading.Event(), threading.Event()
+
+    def paused(name: str, ready: bool) -> None:
+        applying.set()  # The handler holds the router lock here.
+        assert resume.wait(5)
+        transition(name, ready)
+
+    monkeypatch.setattr(router, "transition", paused)
+    control.start()
+    with ThreadPoolExecutor(2) as executor:
+        try:
+            change = executor.submit(call, control, "POST", f"{BACKENDS}/default/drain")
+            assert applying.wait(5)
+            stopping = executor.submit(control.stop)
+            with pytest.raises(TimeoutError):
+                stopping.result(timeout=0.2)
+            resume.set()
+            stopping.result(timeout=5)
+            assert change.result(timeout=5)[0] == 200
+        finally:
+            resume.set()
+    assert router.backend_snapshot()[0]["ready"] is False
+    assert not list(tmp_path.iterdir())
+
+
 def test_failed_gateway_start_closes_the_control_socket(tmp_path: Path) -> None:
     with socket.create_server(("127.0.0.1", 0)) as busy:
         gateway = InferenceGatewayServer(
@@ -852,6 +954,33 @@ def test_unix_socket_checks_every_ancestor(tmp_path: Path) -> None:
             GatewayControlServer(pool(1), config).start()
     assert not list(private.iterdir())
     shared.chmod(0o1777)
+    with GatewayControlServer(pool(1), config) as control:
+        assert call(control, "GET", BACKENDS)[0] == 200
+
+
+def test_unix_socket_refuses_an_ancestor_of_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    foreign = tmp_path / "foreign"
+    private = foreign / "private"
+    private.mkdir(parents=True)
+    private.chmod(0o700)
+    foreign.chmod(0o755)
+    inode = foreign.stat().st_ino
+    fstat = os.fstat
+
+    def other_owner(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        if info.st_ino != inode:
+            return info
+        return os.stat_result((*info[:4], os.geteuid() + 1, *info[5:10]))
+
+    config = GatewayControlConfig(TOKEN, unix_socket=private / "c.sock")
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_control.os, "fstat", other_owner)
+        with pytest.raises(ValueError, match="ancestor owned by another user"):
+            GatewayControlServer(pool(1), config).start()
+    assert not list(private.iterdir())
     with GatewayControlServer(pool(1), config) as control:
         assert call(control, "GET", BACKENDS)[0] == 200
 

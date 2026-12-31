@@ -80,14 +80,17 @@ class GatewayControlConfig:
 def _open_private_dir(path: Path) -> int:
     """Open a directory without following symlinks. Only trusted users may write to it.
 
-    An ancestor that others can write to must be sticky, like /tmp. Otherwise they could
-    rename the next component away.
+    Every ancestor must belong to root or to us, and one that others can write to must be
+    sticky, like /tmp. Otherwise they could rename the next component away.
     """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)
     try:
         for part in path.parts[1:]:
-            mode = os.fstat(fd).st_mode
+            ancestor = os.fstat(fd)
+            if ancestor.st_uid not in (0, os.geteuid()):
+                raise ValueError("control socket path has an ancestor owned by another user")
+            mode = ancestor.st_mode
             if mode & 0o022 and not mode & stat.S_ISVTX:
                 raise ValueError("control socket path has an ancestor writable by other users")
             child = os.open(part, flags, dir_fd=fd)
@@ -396,6 +399,9 @@ class GatewayControlServer:
     def __init__(self, router: TurnRouter, config: GatewayControlConfig) -> None:
         self.config = config
         self._router = router
+        # Held for all of start() and stop(), and always taken before the router lock.
+        # apply() must never take it: with the router lock held, that could deadlock stop().
+        self._lifecycle_lock = threading.Lock()
         self._serving = False
         # Handler threads can outlive their listener. Every start and stop moves this on.
         self._listener_generation = 0
@@ -439,6 +445,10 @@ class GatewayControlServer:
             return 201 if action == "register" else 200, {"backend": state}
 
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start()
+
+    def _start(self) -> None:
         if self._httpd is not None:
             return
         unix: _UnixListener | None = None
@@ -467,6 +477,10 @@ class GatewayControlServer:
 
     def stop(self) -> None:
         """Close the listener. Its requests change nothing after this returns."""
+        with self._lifecycle_lock:
+            self._stop()
+
+    def _stop(self) -> None:
         self._set_serving(False)
         httpd, unix, thread = self._httpd, self._unix, self._thread
         self._httpd = self._unix = self._thread = None

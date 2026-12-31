@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/inference_gateway.py, src/swarmlab/cluster/inference_gateway.py, src/swarmlab/cluster/turn_router.py
-// last_checked_digest: c8cd1bda959e1aed7a5557de325a865f2714baa8a38947de3e8ef28bb1692f95
+// last_checked_digest: 2de8eeef7535adfb636589325eb3cc8a311f4d97461aadf23c3a70b06a758e6b
 // Schedule slices, not a product of all possible histories. One handler plus a
 // second connection/claim/reservation. Budget 3, prompt 1, explicit cap 1.
 // Retry uses the same uncapped request (default reserve 2 clipped to remaining).
