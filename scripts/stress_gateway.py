@@ -145,7 +145,7 @@ _IPV4_CANDIDATE_RE = re.compile(
 _IPV6_CANDIDATE_RE = re.compile(
     r"\[([A-Fa-f0-9:.]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5}(?![0-9]))?|"
     r"(?<![A-Fa-f0-9:])"
-    r"([A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,8}(?:\.\d{1,3}){0,3})"
+    r"([A-Fa-f0-9]{0,64}(?::[A-Fa-f0-9]{0,64}){2,10}(?:\.\d{1,3}){0,3})"
     r"(?![A-Fa-f0-9]|:[A-Fa-f0-9:]|\.[0-9])"
 )
 
@@ -300,16 +300,37 @@ def _extract_non_loopback_ipv6(match: re.Match[str]) -> tuple[bool, str, str]:
     raw = match.group(2) or ""
     if not raw:
         return (False, "", "")
-    if _is_non_loopback_ipv6(raw):
-        return (True, "", "")
-    if raw.endswith(":") and _is_non_loopback_ipv6(raw[:-1]):
-        return (True, "", ":")
-    if raw.startswith(":") and (not raw.startswith("::") or raw.startswith(":::")):
-        trimmed = raw[1:]
-        if _is_non_loopback_ipv6(trimmed):
-            return (True, ":", "")
-        if trimmed.endswith(":") and _is_non_loopback_ipv6(trimmed[:-1]):
-            return (True, ":", ":")
+
+    def _check_candidate(candidate: str, leading: str) -> tuple[bool, str, str] | None:
+        if _is_non_loopback_ipv6(candidate):
+            return (True, leading, "")
+        if (
+            candidate.endswith(":")
+            and (not candidate.endswith("::") or candidate.endswith(":::"))
+            and _is_non_loopback_ipv6(candidate[:-1])
+        ):
+            return (True, leading, ":")
+        return None
+
+    direct = _check_candidate(raw, "")
+    if direct is not None:
+        return direct
+
+    # If a label (including hex-ending labels like ``node:``, ``peer1:``, or
+    # ``abc123:``) precedes an IPv6 address, retry after each colon boundary
+    # while preserving the label text as ``preserved_leading``.
+    pos = 0
+    while True:
+        colon_idx = raw.find(":", pos)
+        if colon_idx < 0:
+            break
+        leading = raw[: colon_idx + 1]
+        rest = raw[colon_idx + 1 :]
+        if rest:
+            found = _check_candidate(rest, leading)
+            if found is not None:
+                return found
+        pos = colon_idx + 1
     return (False, "", "")
 
 
