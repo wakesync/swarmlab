@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Final
 
@@ -244,16 +244,24 @@ def load_stops(db: sqlite3.Connection, after: int = 0) -> dict[int, bytes]:
     nonpositive sequence numbers are never silently skipped.
     """
     # Pin the same snapshot for validation and fetch even in autocommit mode.
+    outer = db.in_transaction
     db.execute("SAVEPOINT read_stops")
     try:
-        if _meta(db, "schema") == SCHEMA_VERSION:
-            return {}
-        _check_stops(db, max(0, after))
-        if after > 0:
-            return dict(db.execute("SELECT seq, body FROM stops WHERE seq > ?", (after,)))
-        return dict(db.execute("SELECT seq, body FROM stops"))
-    finally:
+        stops: dict[int, bytes] = {}
+        if _meta(db, "schema") != SCHEMA_VERSION:
+            _check_stops(db, max(0, after))
+            if after > 0:
+                stops = dict(db.execute("SELECT seq, body FROM stops WHERE seq > ?", (after,)))
+            else:
+                stops = dict(db.execute("SELECT seq, body FROM stops"))
         db.execute("RELEASE read_stops")
+        return stops
+    except BaseException:
+        # SQLite may have rolled everything back already, for example on an I/O error.
+        # On a damaged file RELEASE can fail and keep our own transaction open.
+        with suppress(sqlite3.Error):
+            db.execute("RELEASE read_stops" if outer else "ROLLBACK")
+        raise
 
 
 def audit_key(root: Path, *, check: Callable[[], None] | None = None) -> bytes:

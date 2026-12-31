@@ -2527,6 +2527,50 @@ def test_a_damaged_run_is_numbered_without_its_name(tmp_path: Path) -> None:
     assert SECRET not in chain(db.value)
 
 
+@pytest.mark.parametrize(
+    ("secret", "prefix"), [(SECRET, "run 2: "), ("run 2", "[REDACTED]: ")], ids=["plain", "secret"]
+)
+@pytest.mark.parametrize("with_errno", [False, True])
+def test_the_run_number_of_a_ledger_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_errno: bool, secret: str, prefix: str
+) -> None:
+    good, bad = (
+        ledger_db_run(tmp_path / "good"),
+        ledger_db_run(tmp_path / "bad", (BATCH, ("p", "{"))),
+    )
+    kind: type[Exception] = LedgerIntegrityError
+    reason = "corrupt batch of problem"
+    if with_errno:
+        kind, reason = ledger_db.LedgerUnavailableError, "disk"
+        real_view = trace_harvester.file_view
+
+        def view(root: Path) -> contextlib.AbstractContextManager[Path]:
+            if root.parent == bad:
+                raise ledger_db.LedgerUnavailableError(5, reason)
+            return real_view(root)
+
+        monkeypatch.setattr(trace_harvester, "file_view", view)
+    config, out = HarvestConfig(extra_secrets=(secret,)), tmp_path / "out"
+
+    def shown(call: Callable[[], object]) -> str:
+        with pytest.raises(kind) as caught:
+            call()
+        error = caught.value
+        assert type(error) is kind and secret not in str(error)
+        if isinstance(error, OSError):
+            assert error.errno == 5 and str(error) == f"[Errno 5] {error.strerror}"
+            return str(error.strerror)
+        return str(error)
+
+    # Only a position among several runs says something.
+    assert shown(lambda: harvest_run(bad, config)) == reason
+    assert shown(lambda: harvest_runs([bad], config)) == reason
+    assert shown(lambda: harvest_to_jsonl([bad], out, config)) == reason
+    assert shown(lambda: harvest_runs([good, bad], config)) == prefix + reason
+    assert shown(lambda: harvest_to_jsonl([good, bad], out, config)) == prefix + reason
+    assert not out.exists()
+
+
 def test_a_corrupt_and_a_busy_ledger_stay_distinct(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

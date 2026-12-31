@@ -4841,7 +4841,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
         try:
             os.link(tmp_path, path)
         except FileExistsError:
-            conflict = f"conflicting transcript: {path.parent.name}/{path.name}"
+            name = f"{path.parent.name}/{path.name}"
+            conflict = f"conflicting transcript: {name}"
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
@@ -4852,8 +4853,11 @@ def _atomic_write(path: Path, data: bytes) -> None:
                             raise LedgerIntegrityError(conflict)
                 finally:
                     os.close(fd)
-            except OSError:
-                raise LedgerIntegrityError(conflict) from None
+            except OSError as exc:
+                # A symlink or socket cannot be opened here. Like any non-regular file, it conflicts.
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise LedgerIntegrityError(conflict) from None
+                raise OSError(f"cannot check existing transcript {name}: {exc}") from exc
     finally:
         tmp_path.unlink(missing_ok=True)
 
