@@ -20,6 +20,7 @@ from dataclasses import asdict, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from runpy import run_path
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -59,6 +60,10 @@ from test_two_stage_witness import ScriptedChatClient, StubWorker, _tool_turn
 from witness_signing import WITNESS_KEY, seal, sign_receipt, sign_reply
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/run_coordination_ablation.py"
+FP2_HOSTILE_RENDER = cast(
+    Callable[[str, str | None], str],
+    run_path(str(SCRIPT.with_name("make_fp2_hostile_command.py")))["render"],
+)
 spec = importlib.util.spec_from_file_location(SCRIPT.stem, SCRIPT)
 assert spec and spec.loader
 a: Any = importlib.util.module_from_spec(spec)
@@ -104,8 +109,8 @@ def study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Row:
             "llm-url": ["https://router.example"],
             "price": ["m=1,2"],
             "hostile-cmd": [
-                "python3 check.py --mutant zero --swarmlab-hostile-v1",
-                "python3 check.py --mutant 'bad proof' --swarmlab-hostile-v1",
+                FP2_HOSTILE_RENDER(FP2_INDEX, "merkle"),
+                FP2_HOSTILE_RENDER(FP2_INDEX, "pow"),
             ],
             "witness-pubkey": [WITNESS_KEY.public_key_hex],
         },
@@ -1872,6 +1877,12 @@ def test_contradictory_failover(study: Row, tmp_path: Path) -> None:
         assert settle(study, tmp_path / str(i), rows, 0) is None, rows
 
 
+class _Fp2PassGate(_PassGate):
+    """Fleet refuses any hostile command that is not a reviewed FP2 control."""
+
+    hostile_commands = (shlex.join(("bash", "-c", FP2_HOSTILE_RENDER(FP2_INDEX, "merkle"))),)
+
+
 class SigningWitness(StubWorker):
     """Signs a faster FP2 time for every patch and rejects the hostile mutants."""
 
@@ -2114,7 +2125,7 @@ def test_inline_salvage_after_witness_queue(
 
     cfg = replace(
         cfg,
-        tasks=(replace(cfg.tasks[0], gate=_PassGate()),),
+        tasks=(replace(cfg.tasks[0], gate=_Fp2PassGate()),),
         gateway=GatewayRoute(FakeAuthority(), client_factory, turn_retries=0),
         board=None,
         require_note_delivery=False,
@@ -2341,7 +2352,7 @@ def test_inline_lane_not_needed(study: Row, tmp_path: Path, case: str) -> None:
     path = "verifier/src/a.rs"
     patch_text = fp2_patch(path, "mine")
 
-    class Reject(_PassGate):
+    class Reject(_Fp2PassGate):
         def inspect(self, problem: ProblemSpec, patch_diff: str) -> live.GateDecision:
             if patch_diff == patch_text:
                 return live.GateDecision(False, live.Verdict.REJECTED_HOSTILE, "policy")
@@ -2416,7 +2427,7 @@ def test_salvage_keeps_the_place_in_the_witness_queue(study: Row, tmp_path: Path
 
     cfg = replace(
         cfg,
-        tasks=(replace(cfg.tasks[0], gate=_PassGate()),),
+        tasks=(replace(cfg.tasks[0], gate=_Fp2PassGate()),),
         llm_factory=factory,
         board=None,
         require_note_delivery=False,

@@ -38,7 +38,7 @@ def fp2_inline_test_rules(problem_id: str) -> str | None:
     return _FP2_INLINE_TEST_RULES if problem_id in FP2_INLINE_TEST_IDS else None
 
 
-_FP2_SCREEN_PROFILES: dict[str, str] = {
+FP2_SCREEN_PROFILES: dict[str, str] = {
     FP2_FAST: "proved-fast",
     FP2_INDEX: "verifier-indexer",
 }
@@ -52,7 +52,7 @@ def fp2_screen_command_allowed(problem_id: str, command: Sequence[str] | str) ->
     entry point with `--reps` in 1..5 and `--warmup` in 0..1 so the worker stages
     the identical narrow FP2 mirror and emits the identical `fp2_schema=1` scale.
     """
-    profile = _FP2_SCREEN_PROFILES.get(problem_id)
+    profile = FP2_SCREEN_PROFILES.get(problem_id)
     if profile is None:
         return False
     if isinstance(command, str):
@@ -74,6 +74,51 @@ def fp2_screen_command_allowed(problem_id: str, command: Sequence[str] | str) ->
         and argv[8] in ("0", "1")
         and argv[9] == "--json"
     )
+
+
+# Named Surface C negative controls per certified pack (first entry is the default).
+FP2_HOSTILE_MUTANTS: dict[str, tuple[str, ...]] = {
+    FP2_FAST: ("panic-rc4", "panic-rc5"),
+    FP2_INDEX: ("merkle", "pow"),
+}
+
+# Digests of the reviewed Surface C commands per certified pack, as printed by
+# scripts/make_fp2_hostile_command.py. Each command carries the checker source, so a
+# change to the checker, its interpreter flags, profile or mutant changes the digest.
+FP2_HOSTILE_COMMAND_SHA256: dict[str, frozenset[str]] = {
+    FP2_FAST: frozenset(
+        (
+            "97279adbe7fe7186a7c279617985fa1587a30de6e0ceb09ba34ba91acd97a30a",
+            "51d8f470f2648af06b3bbd614e84b3186258484a689936c760fed7deb8bb0075",
+        )
+    ),
+    FP2_INDEX: frozenset(
+        (
+            "111ad8095a698d5f53b25ccfd8fa48801284181cdf62382b95b2a7eb373ced5c",
+            "9ab0eb35771ab3c680753aa9fe5b2807528e7e1f0523deb963103a317b048d00",
+        )
+    ),
+}
+
+
+def fp2_hostile_command_allowed(problem_id: str | None, command: Sequence[str] | str) -> bool:
+    """Return True iff *command* is a reviewed Surface C command of *problem_id*.
+
+    Accepts the exact canonical command text, a direct argv sequence for it, or that
+    text wrapped in the one canonical ``bash -c`` that the fleet adds. The protocol
+    flag alone never qualifies a command.
+    """
+    expected = FP2_HOSTILE_COMMAND_SHA256.get(problem_id) if problem_id is not None else None
+    if expected is None:
+        return False
+    try:
+        text = command if isinstance(command, str) else shlex.join(command)
+        argv = shlex.split(text)
+        if len(argv) == 3 and argv[:2] == ["bash", "-c"] and shlex.join(argv) == text:
+            text = argv[2]
+        return hashlib.sha256(text.encode("utf-8")).hexdigest() in expected
+    except (TypeError, ValueError):
+        return False
 
 
 FP2_SCHEMA_VERSION = 1

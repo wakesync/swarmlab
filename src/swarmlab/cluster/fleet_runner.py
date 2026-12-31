@@ -132,7 +132,11 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.board import RunnerReplacedError
-from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
+from swarmlab.contracts.fp2 import (
+    FP2_IDS,
+    fp2_hostile_command_allowed,
+    fp2_screen_command_allowed,
+)
 from swarmlab.contracts.harness_policy import HarnessPolicy, load_harness_policy
 from swarmlab.contracts.ledger_db import (
     DEFAULT_LOCK_TIMEOUT_S,
@@ -1598,6 +1602,16 @@ class FleetConfig:
                         "witness_screen command is not an allowlisted FP2 screen command for "
                         f"{task.problem.problem_id}"
                     )
+        for task in self.tasks:
+            pid = task.problem.problem_id
+            if pid in FP2_IDS and not all(
+                fp2_hostile_command_allowed(pid, command) for command in task.gate.hostile_commands
+            ):
+                # Workers bind no mirror for unreviewed hostile commands, so every PASS would error.
+                raise ValueError(
+                    f"hostile command is not an allowlisted FP2 control for {pid}; "
+                    "use scripts/make_fp2_hostile_command.py"
+                )
         if not self.tasks:
             raise ValueError("at least one task is required")
         if (

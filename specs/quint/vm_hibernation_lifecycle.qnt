@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/hibernation.py, src/swarmlab/cluster/hibernation.py, src/swarmlab/cluster/worker_daemon.py, tests/test_hibernation_runtime.py]
-// last_checked_digest: 0b496a20a25447c0449e8e3b1654e9c9686ffc5fb62652ec1afe79b4fc46244d
+// last_checked_digest: 960df8ec419b9326cc0d59291b1c01fb53878547b33c09899150d9f68f1a15f0
 // Two tenants, two attempts (a1 interactive tenant 1, a2 witness tenant 2),
 // one active physical token, two sleep tokens, shared immutable base dependency.
 module vm_hibernation_lifecycle {

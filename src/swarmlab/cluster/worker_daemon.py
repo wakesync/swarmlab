@@ -47,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
 from swarmlab.adapters.yukon_commit_golf import MIN_LANDLOCK_ABI, is_commit_golf_request
-from swarmlab.contracts.fp2 import fp2_screen_command_allowed
+from swarmlab.contracts.fp2 import fp2_hostile_command_allowed, fp2_screen_command_allowed
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import (
     witness_envelope_signing_payload,
@@ -616,12 +616,35 @@ class _Verify(_Repo):
     )
 
 
-def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
-    """Replace only a disposable verification checkout, before guest patch application."""
+def _stage_fp2(
+    dest: Path,
+    sha: str | None,
+    command: str,
+    *,
+    requested_problem_id: str | None = None,
+    hostile: bool = False,
+) -> dict[str, str]:
+    """Replace only a disposable verification checkout, before guest patch application.
+
+    CPU packs share a mirror, so a Surface C command binds only for a hostile replay of
+    the exact pack that the request names. Primary and screen commands never bind for
+    hostile replays, and hostile commands never bind for primary or screen replays.
+    """
     for problem_id, pack in FP2_PACKS.items():
-        if command != shlex.join(pack.verifier.command) and not fp2_screen_command_allowed(
-            problem_id, command
-        ):
+        primary_or_screen = (
+            not hostile
+            and (requested_problem_id is None or requested_problem_id == problem_id)
+            and (
+                command == shlex.join(pack.verifier.command)
+                or fp2_screen_command_allowed(problem_id, command)
+            )
+        )
+        reviewed_hostile = (
+            hostile
+            and requested_problem_id == problem_id
+            and fp2_hostile_command_allowed(problem_id, command)
+        )
+        if not (primary_or_screen or reviewed_hostile):
             continue
         if sha != BASE_SHA:
             raise ValueError("unreviewed FP2 base")
@@ -3182,7 +3205,17 @@ class ClusterWorkerDaemon:
                 artifact_stage_mib=self.backend.pending_artifact_stage_mib(),
             )
             with self._workspace(req) as (dest, sha, _):
-                binding = _stage_fp2(dest, sha, req.verify_cmd)
+                binding = (
+                    {}
+                    if req.hostile_parent_nonce is not None and req.hostile_set_sha256 is None
+                    else _stage_fp2(
+                        dest,
+                        sha,
+                        req.verify_cmd,
+                        requested_problem_id=req.problem_id,
+                        hostile=req.hostile_parent_nonce is not None,
+                    )
+                )
                 failure: str | None = None
                 script = req.verify_cmd
                 if req.patch:
@@ -3318,7 +3351,17 @@ class ClusterWorkerDaemon:
                 gpu = self._reserve_gpu("verify")
                 with self._workspace(req) as (dest, sha, source):
                     base_sha = sha
-                    binding = _stage_fp2(dest, sha, req.verify_cmd)
+                    binding = (
+                        {}
+                        if req.hostile_parent_nonce is not None and req.hostile_set_sha256 is None
+                        else _stage_fp2(
+                            dest,
+                            sha,
+                            req.verify_cmd,
+                            requested_problem_id=req.problem_id,
+                            hostile=req.hostile_parent_nonce is not None,
+                        )
+                    )
                     if req.patch:
                         if not sha:
                             raise _PatchRejected("patch rejected")

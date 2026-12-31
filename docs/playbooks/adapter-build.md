@@ -32,6 +32,7 @@ A Surface C command (`AntiVacuityConfig`, fleet `--hostile-cmd`) must report a j
 - Give one plain command that ends in `--swarmlab-hostile-v1`, without shell logic, launchers such as `env` or `timeout`, shell names or `NAME=value` prefixes. Others are refused before any spending.
 - The flag declares the protocol. It does not make a checker trustworthy. Never import patched code into the judge, and never forward the output or exit code of a child as its verdict.
 - Test one accepted and one rejected mutant before spending. [ASR turn-taking runs](asr_turn_taking_runs.md) has a complete example.
+- FP2 packs accept only their own reviewed negative controls. Pass the output of `python3 scripts/make_fp2_hostile_command.py <problem_id>` (and optional `--mutant`) as `--hostile-cmd`. It swaps the candidate's editable files for a known soundness bypass and requires the frozen benchmark to reject it. Workers bind the mirror digest for no other hostile command.
 - A receipt above `LIMITED` needs these rejections signed by the Witness. An unsigned pass, or an old signature over a generic failure, does not count above `LIMITED`.
 
 ## 3. Content-Addressed Pack Locks

@@ -953,7 +953,7 @@ def test_task_prompt_states_source_rules_only_where_they_apply() -> None:
 def _finish_agent(
     pid: str, tmp_path: Path, diffs: list[str], decisions: list[live.GateDecision]
 ) -> tuple[live.LiveMicroVMAgent, Mock, Mock]:
-    worker, gate = Mock(spec=live.RemoteWorkerClient), Mock()
+    worker, gate = Mock(spec=live.RemoteWorkerClient), Mock(hostile_commands=())
     problem = build_fp2_problem(pid)
     worker.diff.side_effect = [live.DiffResult(d, (), problem.base_sha) for d in diffs]
     gate.inspect.side_effect = decisions

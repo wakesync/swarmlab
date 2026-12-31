@@ -105,6 +105,7 @@ from swarmlab.contracts.fp2 import (
     FP2_INDEX,
     fp2_bound,
     fp2_extract_timing_samples,
+    fp2_hostile_command_allowed,
     fp2_inline_test_rules,
     fp2_invalid_output,
     fp2_rejection_reason,
@@ -6892,6 +6893,14 @@ class LiveMicroVMAgent:
         ):
             raise ValueError(
                 f"witness_screen command is not an allowlisted FP2 screen command for {problem.problem_id}"
+            )
+        if problem.problem_id in FP2_IDS and not all(
+            fp2_hostile_command_allowed(problem.problem_id, command)
+            for command in gate.hostile_commands
+        ):
+            raise ValueError(
+                f"hostile command is not an allowlisted FP2 control for {problem.problem_id}; "
+                "use scripts/make_fp2_hostile_command.py"
             )
         self._stale_policy = stale_policy
         self._stale_threshold = stale_threshold
