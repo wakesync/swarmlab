@@ -1784,6 +1784,13 @@ _TIMED_MAIN = (
         # The alias keeps the number of type names, so the reads themselves must count.
         ("Instant;\nfn main() {", "Instant as I;\nfn main() {\n    let _ = I::now();", False),
         ("Instant::now(), 1", "Instant::now, 1", False),
+        ("Instant::now()", "(|| Instant::now())()", False),
+        ("Instant::now()", "{ let now = || Instant::now(); now(); now() }", False),
+        ("Instant::now()", "loop { break Instant::now() }", False),
+        ("report(start.elapsed());", "let read = || start.elapsed(); read(); read();", False),
+        ("report(start.elapsed());", "for _ in 0..2 { report(start.elapsed()); }", False),
+        ("(start, n)", "(saved, n)", False),
+        ("work(n);", "for i in 0..n { work(i); }", True),
         ("    work(n);", "    let _ = crate::bill::clock();\n    work(n);", False),
         ("    work(n);", "    work(n + 1);", True),
         ("    work(n);", "    // std::time::Instant::now()\n    work(n + 1);", True),
@@ -1812,6 +1819,48 @@ def test_fp2_clock_reads_are_budgeted(
     assert decision.ok == allowed, decision
     if not allowed:
         assert decision.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [
+        ("let run = || {", "}; run(); run();"),
+        ("fn timed() {", "} timed(); timed();"),
+        ("for _ in 0..2 {", "}"),
+        ("loop {", "}"),
+    ],
+)
+@pytest.mark.usefixtures("direct_checks")
+def test_fp2_clock_context_cannot_be_wrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opener: str, closer: str
+) -> None:
+    name = "verifier/src/main.rs"
+    after = _TIMED_MAIN.replace("    let", opener + "\n    let").replace(
+        "\n}\n", f"\n{closer}\n}}\n"
+    )
+    diff = "".join(
+        difflib.unified_diff(
+            _TIMED_MAIN.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    assert "     let (start, n) = (Instant::now(), 1);" in diff
+    assert not fp2_rust_policy_preserved(FP2_INDEX, name, _TIMED_MAIN, after)
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", _TIMED_MAIN)
+    repo = tmp_path / "repo"
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_VACUOUS
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert receipt.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+def test_fp2_existing_timer_helper_references(pid: str) -> None:
+    path = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    before = "fn sample() -> Instant { Instant::now() }\nfn run() { sample(); work(); }\n"
+    for replacement in ("sample(); sample();", "loop { sample(); }", "let f = sample; f(); f();"):
+        assert not fp2_rust_policy_preserved(
+            pid, path, before, before.replace("sample();", replacement)
+        )
+    assert fp2_rust_policy_preserved(pid, path, before, before.replace("work();", "fast();"))
 
 
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(

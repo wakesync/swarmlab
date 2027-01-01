@@ -2005,6 +2005,42 @@ class _RustView:
         return f"{digest}\n{self._source_digests.digest(start, end)}"
 
 
+def _clock_prefixes(code: str) -> Counter[str]:
+    """Screen edited lines even when a diff fragment lacks enclosing scopes."""
+    prefixes: Counter[str] = Counter()
+    for line in code.split("\n"):
+        # Ignore unrelated trailing tuple fields and preceding statements.
+        for statement in line.split(";"):
+            end = 0
+            for match in _CLOCKS.finditer(statement):
+                end = match.end()
+            if end:
+                prefixes[statement[:end].strip()] += 1
+    return prefixes
+
+
+def _clock_sites(view: _RustView) -> Counter[str]:
+    """Pin the expression prefix and all enclosing headers, even on context lines."""
+    sites: Counter[str] = Counter()
+    for match in _CLOCKS.finditer(view.code):
+        # A braceless closure changes the statement prefix. A new block, loop,
+        # helper or parenthesized expression changes the enclosing digest.
+        sites[view.key(view.item_start(match.start()), match.end())] += 1
+    # A pre-existing local timing helper can also be called again without
+    # adding clock tokens. Bind references to the same scopes as the calls.
+    names: set[str] = set()
+    for opening in view.enclosing_opens_union([m.start() for m in _CLOCKS.finditer(view.code)]):
+        if view.code[opening] == "{":
+            fn = _FN_NAME.search(view.code, view.item_start(opening), opening)
+            if fn:
+                names.add(fn[1].strip())
+    if names:
+        for word in _WORD.finditer(view.code):
+            if word[0] in names:
+                sites[view.key(view.item_start(word.start()), word.end())] += 1
+    return sites
+
+
 def _counted(keys: Iterable[Callable[[], str]], limit: int | None) -> Counter[str] | None:
     """Count keys, or None as soon as there are more than ``limit``.
 
@@ -2560,13 +2596,12 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         or before == after
     ):
         return True
-    old, old_ok = _scan_rust(before, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
-    new, new_ok = _scan_rust(after, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
-    if not old_ok or not new_ok:
+    base, candidate = _RustView(before), _RustView(after)
+    old, new = base.code, candidate.code
+    if not base.lex_ok or not candidate.lex_ok:
         return False
     _, nonstr = _masked_delta(old, new)
-    old_lit, _ = _scan_rust(before, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
-    new_lit, _ = _scan_rust(after, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
+    old_lit, new_lit = base.literal, candidate.literal
     removed, added = _masked_delta(old_lit, new_lit)
     if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
         return False
@@ -2584,6 +2619,11 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         return False
     if not _clock_uses(new) <= _clock_uses(old):
         return False
+    if _CLOCKS.search(new):
+        if base.spans is None or candidate.spans is None:
+            return False
+        if not _clock_sites(candidate) <= _clock_sites(base):
+            return False
     return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
 
 
@@ -2619,8 +2659,12 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
                 return True
             if _rust_violation(problem, path, added_nonstr, added_code, changed):
                 return True
-            # An edited line may keep its clock read. The full-file check is authoritative.
+            # Only the full-file check can see wrappers outside the hunk.
             if not _clock_uses(added_nonstr) <= _clock_uses(removed_nonstr):
+                return True
+            if _CLOCKS.search(added_nonstr) and not _clock_prefixes(
+                added_nonstr
+            ) <= _clock_prefixes(removed_nonstr):
                 return True
         return False
     if problem == FP2_PLAN:
