@@ -2,7 +2,7 @@
 
 With independent receipt pins and Witness keys, also validate each arm's private
 receipts.jsonl before upgrading a telemetry outcome. This does not authenticate
-experimental provenance. If records agree and the tests below pass, telemetry_outcome says
+experimental provenance. Without pins, if records agree and the tests below pass, telemetry_outcome says
 UNVERIFIED_WIN or UNVERIFIED_TIE. In this text a win or TIE means only that outcome.
 A leg without a recorded evidence level or acceptance has no score.
 
@@ -1002,6 +1002,7 @@ def _compute(
     start: Fraction,
     flags: set[str],
     seen: set[str],
+    signed: dict[str, Fraction] | None,
 ) -> tuple[Row, Row]:
     legs = [e for e in events if e["kind"] == "leg.completed"]
     oracles: dict[str, Row] = {}
@@ -1097,7 +1098,12 @@ def _compute(
             niches.add(_text(niche))
         if score is not None:
             passes += 1
-            if leg["promoted"]:
+            promote = leg["promoted"]
+            if signed is not None:
+                score = signed[_text(aid)]
+                promote = incumbent is None or (score > incumbent if up else score < incumbent)
+                _require(leg["promoted"] is promote)
+            if promote:
                 best = score if best is None else choose(best, score)
                 incumbent = score if incumbent is None else choose(incumbent, score)
                 if hit is None and target is not None and choose(score, target) == score:
@@ -1436,7 +1442,7 @@ def _differences(reference: Any, score: Any, usd: Any, up: bool) -> Row:
     )
 
 
-type ReceiptPins = Mapping[tuple[str, str], str]
+type ReceiptPins = Mapping[tuple[int, str, str, str], str]
 
 
 def _verify_scores(
@@ -1444,32 +1450,39 @@ def _verify_scores(
     run: str,
     events: list[Row],
     config: Row,
+    block: int,
+    arm: str,
     pins: ReceiptPins,
     keys: TrustedPubkeys,
     seen: set[str],
-) -> None:
-    """Require one independently pinned primary per scored Fleet attempt.
+) -> dict[str, Fraction]:
+    """Require one independently pinned primary per submitted Fleet attempt.
 
     The Witness signs a replay, not the coordinator's attempt ID or arm assignment.
     A pin from outside the export binds those fields. Never certify a multi-replay
     median from just the primary, or an anonymous compact score.
     """
-    _require(data.endswith(b"\n") and data.count(b"\n") <= MAX_ROWS)
+    _require(b"\r" not in data and (not data or data.endswith(b"\n")))
+    _require(data.count(b"\n") <= MAX_ROWS)
+    scores: dict[str, Fraction] = {}
     receipts: dict[str, VerificationReceipt] = {}
-    for line in data.splitlines():
+    for line in data.split(b"\n")[:-1]:
         _require(len(line) <= 1024 * 1024)
         wire = _parse(line)
         receipt = VerificationReceipt.model_validate_json(line, strict=True)
         aid = receipt.attempt_id
-        _require(aid not in receipts and receipt.receipt_id == pins[run, aid])
+        _require(aid not in receipts and receipt.receipt_id == pins[block, arm, run, aid])
         _require(receipt_id_matches_content(receipt))
         _require(
             receipt.problem_id == config["problem_id"]
             and receipt.replayed_from_base_sha == config["base_sha"]
         )
-        _require(receipt.verdict is Verdict.PASS and receipt.security_acceptance)
-        _require(receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE)
-        _require(_number(wire["metric_value"]) == Fraction(str(receipt.metric_value)))
+        if receipt.verdict is Verdict.PASS:
+            _require(
+                receipt.security_acceptance
+                and receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+            )
+            _require(_number(wire["metric_value"]) == Fraction(str(receipt.metric_value)))
         _require(receipt_evidence_supported(receipt, trusted_pubkeys=keys, require_signed=True))
         token = "signature:" + _text(receipt.signature_hex)
         _require(token not in seen)
@@ -1483,23 +1496,35 @@ def _verify_scores(
             continue
         leg = event["payload"]
         if leg.get("attempt_id") is None:
-            _require(leg["stop_reason"] != "verified" and not leg["promoted"])
+            _require(leg["stop_reason"] not in ("verified", "submitted") and not leg["promoted"])
             continue
         aid = leg["attempt_id"]
         oracle = oracles[aid]
         receipt = receipts.pop(aid)
-        metric = Fraction(str(receipt.metric_value))
-        _require(oracle["receipt_id"] == receipt.receipt_id and oracle["verdict"] == "pass")
-        _require(oracle["security_acceptance"] is True and _count(oracle["evidence_level"]) == 4)
+        verdict = receipt.verdict.value
+        _require(oracle["receipt_id"] == receipt.receipt_id and oracle["verdict"] == verdict)
         _require(leg["stop_reason"] == "submitted" and oracle.get("run_id", run) == run)
+        _require(leg.get("receipt_id", receipt.receipt_id) == receipt.receipt_id)
+        _require(leg.get("verdict", verdict) == verdict)
+        for row in (oracle, leg):
+            _require(
+                row.get("security_acceptance", receipt.security_acceptance)
+                is receipt.security_acceptance
+            )
+            _require(
+                _count(row.get("evidence_level", receipt.evidence_level.value))
+                == receipt.evidence_level.value
+            )
+        if receipt.verdict is not Verdict.PASS:
+            _require(not leg["promoted"] and leg["metric"] is None and not leg.get("verified"))
+            continue
+        metric = Fraction(str(receipt.metric_value))
         _require(oracle["replicates"] == 1 and config.get("min_witness_replicates", 1) == 1)
         _require(_number(oracle["metric_value"]) == metric == _number(leg["metric"]))
-        _require(leg.get("receipt_id", receipt.receipt_id) == receipt.receipt_id)
-        _require(
-            leg.get("verdict", "pass") == "pass" and leg.get("security_acceptance", True) is True
-        )
-        _require(_count(leg.get("evidence_level", 4)) == 4 and leg.get("verified", True) is True)
+        _require(leg.get("verified", True) is True)
+        scores[aid] = metric
     _require(not receipts)
+    return scores
 
 
 def _block(
@@ -1514,6 +1539,7 @@ def _block(
     context: Row,
     disagreements: set[str],
     untracked: set[str],
+    signatures: set[str],
     receipt_pins: ReceiptPins | None,
     trusted_pubkeys: TrustedPubkeys | None,
 ) -> list[Row]:
@@ -1577,10 +1603,21 @@ def _block(
             seen.add(fingerprint)
         context["file"] = "conditions"
         config = _conditions(status, meta, events, context)
+        signed = None
         if receipt_pins is not None and trusted_pubkeys is not None:
             context["file"] = "receipts.jsonl"
-            _verify_scores(
-                receipts or b"", run, events, config, receipt_pins, trusted_pubkeys, seen
+            if receipts is None:
+                raise ValueError
+            signed = _verify_scores(
+                receipts,
+                run,
+                events,
+                config,
+                index,
+                name,
+                receipt_pins,
+                trusted_pubkeys,
+                signatures,
             )
         configs.append(config)
         _require(
@@ -1590,7 +1627,9 @@ def _block(
         context["file"] = "meta.json"
         aux = _lifecycle(meta, events, local)
         context["file"] = event_file
-        result, raw = _compute(events, config, up, target, meta["started_epoch_s"], local, seen)
+        result, raw = _compute(
+            events, config, up, target, meta["started_epoch_s"], local, seen, signed
+        )
         context["file"] = "status.json"
         summary = _row(status["summary"])
         n = result["episodes_completed"]
@@ -1802,9 +1841,12 @@ def audit(
     receipt_pins: ReceiptPins | None = None,
     trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> Row:
-    """Supply both trusted Witness keys and independent (fleet run, attempt) to
+    """Supply both trusted Witness keys and independent
+    (one-based root index, arm, fleet run, attempt) to
     receipt ID pins for verified verdicts. Never derive pins from the audit input.
     Each arm needs receipts.jsonl with one VerificationReceipt per submitted leg.
+    Signed failures are unscored. Unsigned coordinator verdicts cannot certify
+    a submission. An empty file is valid for an arm without submissions.
     """
     label: Row = dict(score_evidence=SCORE_EVIDENCE, telemetry_outcome=None)
     result: Row = dict(verdict="REFUSED", **label, scope=NOTE, rule=RULE, blocks=[])
@@ -1814,6 +1856,18 @@ def audit(
         _require(1 <= len(roots) <= 24 and direction in ("minimize", "maximize"))
         _require((receipt_pins is None) == (trusted_pubkeys is None))
         _require(not isinstance(trusted_pubkeys, str))
+        if receipt_pins is not None:
+            context = dict(file="receipt_pins")
+            _require(
+                all(
+                    isinstance(k, tuple)
+                    and len(k) == 4
+                    and type(k[0]) is int
+                    and 1 <= k[0] <= len(roots)
+                    and k[1] in ARMS
+                    for k in receipt_pins
+                )
+            )
         up = direction == "maximize"
         score = _decimal(target) if target is not None else None
         configs: list[Row] = []
@@ -1823,6 +1877,7 @@ def audit(
         untracked: set[str] = set()
         blocks: list[list[Row]] = []
         episodes = 0
+        signatures: set[str] = set()
         for i, root in enumerate(roots, 1):
             block = _block(
                 root,
@@ -1836,6 +1891,7 @@ def audit(
                 context,
                 disagreements,
                 untracked,
+                signatures,
                 receipt_pins,
                 trusted_pubkeys,
             )
@@ -1887,18 +1943,22 @@ def audit(
                     ):
                         result["telemetry_outcome"] = "UNVERIFIED_TIE"
         if receipt_pins is not None:
-            _require(len(receipt_pins) == sum(arm["verified"] for arm in arms))
+            context = dict(file="receipt_pins")
+            _require(len(receipt_pins) == len(signatures))
+        if receipt_pins is not None and not errors:
             result["score_evidence"] = "verified_receipts"
             result["scope"] = (
-                "Scores checked against pinned signed Witness receipts. Costs, model identity, "
-                "promotions and experimental conditions remain telemetry. Router deltas include other traffic. "
-                + COMMON_NOTE
+                "Signed Witness scores pinned by one-based block index, arm, run and attempt. Strict improvements recomputed. Costs, model identity, "
+                "baseline and experimental conditions remain telemetry. Router deltas include other traffic. "
+                + COMMON_NOTE.replace("UNVERIFIED_", "VERIFIED_")
             )
+            result["rule"] = RULE.replace("UNVERIFIED_", "VERIFIED_")
             if result["telemetry_outcome"]:
                 result["verdict"] = {
                     "UNVERIFIED_WIN": "VERIFIED_WIN",
                     "UNVERIFIED_TIE": "VERIFIED_TIE",
                 }[result["telemetry_outcome"]]
+                result["telemetry_outcome"] = None
         return _public(result)
     except (
         ValueError,
@@ -1946,13 +2006,17 @@ def emit(out: Path, result: Row) -> None:
         + (
             "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
             if result["score_evidence"] == SCORE_EVIDENCE
-            else "\n\n**Scores backed by signed Witness receipts.** Telemetry outcome: "
+            else "\n\n**Scores backed by signed Witness receipts.** Outcome: "
         )
-        + (result["telemetry_outcome"] or "none")
+        + (
+            (result["telemetry_outcome"] or "none")
+            if result["score_evidence"] == SCORE_EVIDENCE
+            else result["verdict"]
+        )
         + ".\n\n"
         + result["scope"]
         + "\n\n"
-        + RULE
+        + result["rule"]
         + "\n\n"
         + "\n".join(lines)
         + "\n\n```json\n"
