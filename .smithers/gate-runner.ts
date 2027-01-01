@@ -33,8 +33,8 @@ import { EXISTENCE_SENSITIVE_GATES, GATE_NAMES, Package, type GateName } from ".
 import { Workspace } from "./WORKSPACE.ts";
 
 // Mirrors the hygiene contract in scripts/gate.py.
-const WATCHED_DIRS = ["src", "tests", "scripts", "specs/quint"] as const;
-const WATCHED_FILES = ["pyproject.toml", "AGENTS.md", "README.md"] as const;
+const WATCHED_DIRS = ["src", "tests", "scripts", "specs", "problems"] as const;
+const WATCHED_FILES = ["pyproject.toml", "uv.lock", "AGENTS.md", "README.md"] as const;
 const FORBIDDEN_ARTIFACTS = new Set(["__pycache__", ".pytest_cache", ".ruff_cache"]);
 
 const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v4";

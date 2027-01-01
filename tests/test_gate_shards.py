@@ -186,6 +186,39 @@ def test_all_stays_unsharded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     ]
 
 
+@pytest.mark.parametrize(
+    ("name", "script"),
+    [("arch", "arch_lint.py"), ("docs", "docs_check.py"), ("locks", "spec_lock.py")],
+)
+def test_integrity_gate_fails_closed_without_its_script(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, script: str
+) -> None:
+    expected = gate._gate_commands()
+    assert expected[name] == [["uv", "run", "--locked", "python3", "-B", f"scripts/{script}"]]
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_cancel", False)
+    assert gate._gate_commands() == expected
+    # Run the script itself without uv, which needs a project.
+    command = [sys.executable, *expected[name][0][4:]]
+    result = gate._run_gate(name, [command], 60.0)
+    assert result["verdict"] == "FAILED" and result["ok"] is False
+    assert script in result["commands"][0]["stderr"]
+
+
+@pytest.mark.parametrize("name", ["problems/p/lock.json", "specs/a.dfy", "uv.lock"])
+def test_tree_digest_covers_locked_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("a")
+    before = gate._tree_digest()
+    path.write_text("b")
+    after = gate._tree_digest()
+    assert before[0] != after[0] and before[1] == after[1] == []
+
+
 def _run_parallel(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdicts: dict[str, list[str]]
 ) -> tuple[list[dict[str, Any]], list[tuple[str, list[list[str]]]]]:
@@ -291,7 +324,7 @@ def test_signal_stops_every_command(tmp_path: Path, signum: signal.Signals, jobs
     shutil.copyfile(ROOT / "scripts/gate.py", tmp_path / "scripts/gate.py")
     uv.write_text(_STUBBORN.format(python=sys.executable, started=str(started)))
     uv.chmod(0o755)
-    # This tree has three static gates and the first two run uv, so one is still queued.
+    # The first two static gates run uv, and the later ones are still queued.
     argv = ["scripts/gate.py", "static", "--no-smithers", "--jobs", str(jobs)]
     proc = subprocess.Popen(
         [sys.executable, "-B", *argv],

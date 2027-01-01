@@ -89,7 +89,7 @@ The simulator composes only core reducers with a virtual clock and seeded local 
 
 ### Layer 3: Thin CLI and Deterministic Gate Runner (`swarmlab.cli`, `scripts/gate.py`)
 - Thin command-line interface exposing `doctor`, `frontier`, `verify`, `replay`, `board`, `export-trajectories`, `import-flashprove`, and `step` (`propose`, `guard`, `witness`, `record` JSON stdio protocol for `.smithers/workflows/research-loop.ts`).
-- `scripts/gate.py`: hashes `src/`, `tests/`, `scripts/`, and root manifests before and after every gate run, refuses unexpected mutations or bytecode in source directories, delegates step caching to `.smithers/gate-runner.ts` (with `--no-smithers` Python fallback), and writes JSON receipts to `.runs/gates/`.
+- `scripts/gate.py`: hashes `src/`, `tests/`, `scripts/`, `specs/`, `problems/`, and root manifests before and after every gate run, refuses unexpected mutations or bytecode in source directories, delegates step caching to `.smithers/gate-runner.ts` (with `--no-smithers` Python fallback), and writes JSON receipts to `.runs/gates/`.
 
 ### Ticket jobs
 

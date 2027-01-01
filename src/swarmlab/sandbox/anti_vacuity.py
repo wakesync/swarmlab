@@ -1233,6 +1233,43 @@ def _std_imports(code: str) -> Counter[str]:
     return counts
 
 
+# A candidate that reads a clock can act honestly while it is checked and skip work later.
+_CLOCKS = re.compile(
+    # ``clock`` is the pinned verifier's own wrapper, in verifier/src/bill.rs.
+    r"\b(?:Instant|SystemTime|UNIX_EPOCH|clock|clock_gettime|_rdtsc|__rdtscp)\b"
+    r"|\b(?:std|core)\s*::\s*time\b"
+    r"|\btime\s*::"
+    # Reads through an alias or an existing value. A function value is not a call.
+    r"|::\s*now\b(?:\s*\()?"
+    r"|(?:\.|::)\s*(?:elapsed|(?:checked_|saturating_)?duration_since)\b"
+)
+
+
+def _clock_uses(code: str) -> Counter[str]:
+    """Clock names and ``std::time`` imports in masked code.
+
+    Budgeted, because the pinned verifier times itself.
+    """
+    counts = Counter("".join(m[0].split()) for m in _CLOCKS.finditer(code))
+    for decl in _USE_DECL.finditer(code):
+        parents: list[str] = []
+        parent = ""
+        for token in re.findall(r"::|\w+|\S", decl[0]):
+            if token == "{":
+                parents.append(parent)
+            elif token == "}" and parents:
+                parent = parents.pop()
+            elif token == ",":
+                parent = parents[-1] if parents else ""
+            elif token != "::":
+                if token == "self" and parent not in ("use", "crate", "super"):
+                    continue
+                if parent in ("std", "core") and token == "time":
+                    counts["time_import"] += 1
+                parent = token
+    return counts
+
+
 _MODULES = set(
     [
         "alloc",
@@ -2545,6 +2582,8 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         return False
     if not Counter(re.findall(_ARGS, new)) <= Counter(re.findall(_ARGS, old)):
         return False
+    if not _clock_uses(new) <= _clock_uses(old):
+        return False
     return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
 
 
@@ -2564,6 +2603,9 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
         shebang_modes = (
             (False, True) if (added.startswith("#!") or added.startswith("\ufeff#!")) else (False,)
         )
+        removed_nonstr, _ = _scan_rust(
+            removed, blank_strings=True, strip_raw_ident=True, allow_shebang=False
+        )
         for allow_shebang in shebang_modes:
             added_code, _ = _scan_rust(
                 added, blank_strings=False, strip_raw_ident=True, allow_shebang=allow_shebang
@@ -2576,6 +2618,9 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             ):
                 return True
             if _rust_violation(problem, path, added_nonstr, added_code, changed):
+                return True
+            # An edited line may keep its clock read. The full-file check is authoritative.
+            if not _clock_uses(added_nonstr) <= _clock_uses(removed_nonstr):
                 return True
         return False
     if problem == FP2_PLAN:
