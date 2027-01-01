@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import combinations, product
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -142,7 +142,7 @@ def key(x: dict[str, Any]) -> Key:
     return (
         *(tuple(x["hills"][h][f] for f in HILL) for h in "ab"),
         *(
-            tuple("".join(sorted(v)) if f == "tags" else v for f in WORKER for v in (row[f],))
+            tuple(tuple(sorted(row[f])) if f == "tags" else row[f] for f in WORKER)
             for row in (x["workers"][w] for w in "uv")
         ),
         *(x["f"], x["o"], x["pack"]),
@@ -155,7 +155,7 @@ def expected_domain() -> dict[str, list[Key]]:
     scores = (((2, 2), (1, 1)), ((1, 1), (2, 1)), ((4, 1), (1, 1)))
 
     def up(tags: str, most: int, active: int = 0, bps: int = 0, sat: bool = False) -> Key:
-        return ("x", tags, most, active, bps, sat, "ok")
+        return ("x", tuple(tags), most, active, bps, sat, "ok")
 
     mix: list[Key] = [
         ((*na, *sa, "any", "run"), (*nb, *sb, "any", "run"), up(tu, ru), up(tv, rv), 1, o, pack)
@@ -201,8 +201,8 @@ def expected_domain() -> dict[str, list[Key]]:
         (
             (*na, 2, 2, "any", a),
             (2, 2, 0, 3, 3, "oss", b),
-            (hw, "ab", 2, 0, 0, False, u),
-            ("x", tv, 2, 0, 0, False, v),
+            (hw, ("a", "b"), 2, 0, 0, False, u),
+            ("x", tuple(tv), 2, 0, 0, False, v),
             *(1, o, False),
         )
         for a, b, u, v, hw, na, tv, o in product(
@@ -223,7 +223,7 @@ ARMS = expected_domain()
 DOMAIN = frozenset(k for rows in ARMS.values() for k in rows)
 # The state before the first step is no input of the domain.
 START_HILL = (1, 1, 2, 2, 2, "any", "manual")
-START_WORKER = ("x", "", 0, 0, 0, False, "drain")
+START_WORKER = ("x", (), 0, 0, 0, False, "drain")
 START: Key = (START_HILL, START_HILL, START_WORKER, START_WORKER, 0, 0, False)
 
 
@@ -475,11 +475,12 @@ def export(tmp_path: Path, rows: str, text: str = "") -> list[dict[str, Any]]:
     oracle.write_text(
         (text or SPEC.read_text()).rsplit("}", 1)[0]
         + f"""
-  pure def row(i: Input): {{x: Input, p: Plan, bad: Set[str]}} = {{
+  type Row = {{x: Input, same: bool, p: Plan, bad: Set[str]}}
+  pure def row(i: Input): Row = {{
     val r = call(i, "")
-    {{x: r.x, p: r.p, bad: broken(r.x, r.p)}}
+    {{x: i, same: r.x == i, p: r.p, bad: broken(i, r.p)}}
   }}
-  var rows: Set[{"{x: Input, p: Plan, bad: Set[str]}" if "(row)" in rows else "Input"}]
+  var rows: Set[{"Row" if "(row)" in rows else "Input"}]
   action exportRows = all {{init, rows'={rows}}}
   action clear = all {{x'=x, p'=p, rows'=Set()}}
 }}
@@ -503,6 +504,22 @@ def test_rows_and_distinct_inputs() -> None:
     assert sum(ROWS.values()) == 20406 and len(DOMAIN) == DISTINCT
 
 
+def test_tag_sets_keep_their_own_key() -> None:
+    def start(tags: list[str]) -> dict[str, Any]:
+        worker = dict(zip(WORKER, START_WORKER, strict=True))
+        return {
+            "hills": {h: dict(zip(HILL, START_HILL, strict=True)) for h in "ab"},
+            "workers": {"u": worker, "v": {**worker, "tags": tags}},
+            **{"f": 0, "o": 0, "pack": False},
+        }
+
+    none, blank, joined, both, turned = (
+        key(start(tags)) for tags in ([], [""], ["ab"], ["a", "b"], ["b", "a"])
+    )
+    assert none == START and both == turned
+    assert len({none, blank, joined, both}) == 4
+
+
 @pytest.mark.parametrize("name", ROWS)
 def test_every_input_of_the_domain_gives_the_model_plan(tmp_path: Path, name: str) -> None:
     # A product beyond the fourth would land in one of these tests and fail it.
@@ -511,7 +528,8 @@ def test_every_input_of_the_domain_gives_the_model_plan(tmp_path: Path, name: st
     keys = [key(row["x"]) for row in rows]
     assert len(keys) == ROWS[name] and set(keys) == set(ARMS[name])
     for row in rows:
-        assert row["bad"] == [], row
+        # x is the input before the call, and the call has to keep it.
+        assert row["same"] is True and row["bad"] == [], row
         check_model_state(row["x"], row["p"])
 
 
@@ -531,13 +549,40 @@ def sampled(tmp_path: Path, text: str = "") -> list[dict[str, Any]]:
     return [s for t in traces for s in t]
 
 
+def unreached(keys: set[Key]) -> set[tuple[object, ...]]:
+    """Pairs of field values that a product of the domain has and keys do not."""
+
+    def columns(rows: Iterable[Key]) -> list[tuple[object, ...]]:
+        flat = [(*(v for part in cast(tuple[Key, ...], k[:4]) for v in part), *k[4:]) for k in rows]
+        return list(zip(*flat, strict=True))
+
+    missing: set[tuple[object, ...]] = set()
+    for name, rows in ARMS.items():
+        want, got = columns(rows), columns(keys.intersection(rows))
+        if not got:
+            missing.add((name,))
+            continue
+        fields = [i for i, values in enumerate(want) if len(set(values)) > 1]
+        for i, j in combinations(fields, 2):
+            lost = set(zip(want[i], want[j], strict=True)) - set(zip(got[i], got[j], strict=True))
+            missing.update((name, i, j, *values) for values in lost)
+    return missing
+
+
 def steps_fit(keys: set[Key]) -> bool:
-    """Only inputs of the domain, and at least 100 that only one product has."""
+    """Only inputs of the domain, and at least 100 that only one product has.
+
+    Each product has to show all its pairs of field values, so that a step which
+    swaps some inputs for others of the domain is noticed."""
     alone = {
         name: set(rows).difference(*(other for n, other in ARMS.items() if n != name))
         for name, rows in ARMS.items()
     }
-    return keys <= DOMAIN and all(len(keys & rows) >= 100 for rows in alone.values())
+    return (
+        keys <= DOMAIN
+        and all(len(keys & rows) >= 100 for rows in alone.values())
+        and not unreached(keys)
+    )
 
 
 def test_replay(tmp_path: Path) -> None:
@@ -554,10 +599,15 @@ STEP = """
   action step = {
     nondet k = domain.indices().oneOf()
     nondet i = domain[k].oneOf()
-    pick(i, "")
+    val r = call(i, "")
+    all {x'=r.x, p'=r.p}
   }
 """
 PACKED = "tiers.map(t => {...tier(t), pack: true})"
+
+
+def step_over(domain: str) -> str:
+    return f"\n  pure val changed = {domain}" + STEP.replace("domain", "changed")
 
 
 @pytest.mark.parametrize(
@@ -583,14 +633,18 @@ def test_changed_domain_is_noticed(
 
 
 @pytest.mark.parametrize(
-    "domain",
-    ["[domain[0], domain[2], domain[3]]", f"domain.append({PACKED})"],
-    ids=["arm removed", "arm added"],
+    "changed",
+    [
+        step_over("[domain[0], domain[2], domain[3]]"),
+        step_over(f"domain.append({PACKED})"),
+        # 972 inputs are never used, and each step still has a right plan.
+        STEP.replace("call(i,", "call(if (i.pack and i.o==3) {...i, pack: false} else i,"),
+    ],
+    ids=["arm removed", "arm added", "packed inputs swapped"],
 )
-def test_changed_step_is_noticed(tmp_path: Path, domain: str) -> None:
+def test_changed_step_is_noticed(tmp_path: Path, changed: str) -> None:
     text = SPEC.read_text()
-    assert text.count(STEP) == 1
-    changed = f"\n  pure val changed = {domain}" + STEP.replace("domain", "changed")
+    assert text.count(STEP) == 1 and changed != STEP
     seen = sampled(tmp_path, text.replace(STEP, changed))
     assert not steps_fit({key(s["x"]) for s in seen} - {START})
 

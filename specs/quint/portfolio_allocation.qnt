@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/portfolio.py, tests/test_itf_portfolio.py
-// last_checked_digest: 44f1f25f11e539548ca6b46e969d03e11e1c8a0f478bc54f7a2aad5a665b99e7
+// last_checked_digest: 602d091406a594028f145f03c66f7c4f7ca66006ac6ae368432b3f76f6b09233
 // One call of allocate_portfolio: a step picks any input of domain and stores
 // it with its plan. Calls share no state, so neither do steps.
 // Bounds: hills a and b, workers u and v, at most 2 new slots per hill, at
@@ -203,6 +203,7 @@ module portfolio_allocation {
 
   var x: Input
   var p: Plan
+  // For init and the fixed faults. step makes its own call, with no detour.
   action pick(i: Input, bug: str): bool = {
     val r = call(i, bug)
     all {x'=r.x, p'=r.p}
@@ -215,7 +216,8 @@ module portfolio_allocation {
   action step = {
     nondet k = domain.indices().oneOf()
     nondet i = domain[k].oneOf()
-    pick(i, "")
+    val r = call(i, "")
+    all {x'=r.x, p'=r.p}
   }
 
   // Each fault runs on one fixed input of domain, so that no seed matters.
