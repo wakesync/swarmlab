@@ -23,8 +23,8 @@ The caller turns validated scores into sidecars before they get here:
   hostile replay and no metric.
 - ``no_patch``, ``malformed_action`` and ``sensitive_patch`` end before the ledger, so they
   have no receipt, attempt or backend. A static gate rejection (``static_patch_guard``),
-  hostile or vacuous, becomes ``static_reject``. It has a receipt and an attempt, but no
-  Witness signature.
+  hostile or vacuous, becomes ``static_reject``. It must have the receipt's verdict, backend,
+  receipt ID and attempt ID, but it has no Witness signature.
 - A Witness timeout becomes ``error``, even when it is signed and the score validator calls it
   negative, because a slow host can cause it. A Witness or worker error and a Witness-stage
   ``rejected_vacuous`` also become ``error``.
@@ -161,8 +161,9 @@ class Evidence(_Episode):
     backend: str | None = None
     security_acceptance: bool = False
     evidence_level: int = Field(default=0, ge=0, le=int(EvidenceLevel.VERIFIED_ORACLE))
-    receipt_id: str | None = Field(default=None, pattern=_ID)
-    attempt_id: str | None = Field(default=None, pattern=_ID)
+    # The same length limits as in ``VerificationReceipt``.
+    receipt_id: str | None = Field(default=None, min_length=16, max_length=128, pattern=_ID)
+    attempt_id: str | None = Field(default=None, min_length=16, max_length=128, pattern=_ID)
     signer_key_id: str | None = Field(default=None, pattern=_ID)
     distinct_hosts_verified: bool = False
     hostile_verified: bool = False
@@ -310,13 +311,13 @@ def _eligible_metric(task: str, value: float | None) -> bool:
 def _policy_faults(grade: Grade, proof: Evidence) -> dict[str, bool]:
     # The static gate is the only policy failure for which the server writes a receipt.
     static = proof.status == "static_reject"
-    verdicts = (None, Verdict.REJECTED_HOSTILE.value, Verdict.REJECTED_VACUOUS.value)
+    verdicts = (Verdict.REJECTED_HOSTILE.value, Verdict.REJECTED_VACUOUS.value)
     return {
         "passed": grade.passed is not False,
         "failure_class": proof.failure_class != proof.status,
         "verdict": proof.verdict not in (verdicts if static else (None,)),
         # A static receipt names the configured backend, although nothing ran on it.
-        "backend": proof.backend is not None and not (static and proof.backend in _BACKENDS),
+        "backend": proof.backend not in (_BACKENDS if static else (None,)),
         "security_acceptance": proof.security_acceptance,
         "evidence_level": proof.evidence_level != EvidenceLevel.UNTESTED,
         "receipt_id": (proof.receipt_id is not None) != static,

@@ -387,6 +387,8 @@ def test_unproven_pass_refuses_the_grid(change: e.Row, named: str, task: str) ->
     "change",
     [
         dict(backend="bwrap"),
+        # The enum name is not the wire value.
+        dict(backend="OPENSWARM_FIRECRACKER"),
         dict(evidence_level=1),
         dict(evidence_level=4),
         dict(hostile_verified=True),
@@ -422,7 +424,12 @@ def _without_proof(row: e.Row, status: str) -> e.Row:
     resolved = status not in ("error", "missing_proof")
     found = dict(**identity, status=status, failure_class=status if resolved else None)
     if status == "static_reject":
-        found.update(receipt_id=row["receipt_id"], attempt_id=row["attempt_id"])
+        found.update(
+            verdict="rejected_hostile",
+            backend="openswarm_firecracker",
+            receipt_id=row["receipt_id"],
+            attempt_id=row["attempt_id"],
+        )
     return found
 
 
@@ -450,13 +457,18 @@ NO_RECEIPT = ["no_patch", "malformed_action", "sensitive_patch"]
         (status, change, named)
         for status in NO_RECEIPT
         for change, named in (
-            (dict(receipt_id="r"), "receipt_id"),
-            (dict(attempt_id="a"), "attempt_id"),
+            (dict(receipt_id="receipt-00000001"), "receipt_id"),
+            (dict(attempt_id="attempt-00000001"), "attempt_id"),
             (dict(backend="openswarm_firecracker"), "backend"),
             (dict(verdict="rejected_hostile"), "verdict"),
         )
     ]
     + [
+        ("static_reject", dict(verdict=None), "verdict"),
+        ("static_reject", dict(verdict="pass"), "verdict"),
+        ("static_reject", dict(verdict="REJECTED_HOSTILE"), "verdict"),
+        ("static_reject", dict(backend=None), "backend"),
+        ("static_reject", dict(verdict=None, backend=None), "verdict, backend"),
         ("static_reject", dict(receipt_id=None), "receipt_id"),
         ("static_reject", dict(attempt_id=None), "attempt_id"),
         ("static_reject", dict(receipt_id=None, attempt_id=None), "receipt_id, attempt_id"),
@@ -480,6 +492,32 @@ def test_static_reject_keeps_its_receipt_fields(verdict: str) -> None:
     row.update(verdict=verdict, backend="openswarm_firecracker")
     proof = e.Evidence.model_validate(row)
     assert e._outcome(e.Grade.model_validate(grades[at]), proof) == "static_reject"
+
+
+@pytest.mark.parametrize("change", [dict(verdict=None), dict(backend=None)])
+def test_incomplete_static_reject_refuses_the_grid(change: e.Row) -> None:
+    grades, evidence = episodes()
+    at = position(grades, passed=False)
+    evidence[at] = {**_without_proof(evidence[at], "static_reject"), **change}
+    with pytest.raises(ValueError, match="invalid static_reject record"):
+        e.evaluate(GYM, checkpoints(), grades, evidence)
+
+
+@pytest.mark.parametrize("kind", ["pass", "witness_fail", "static_reject"])
+@pytest.mark.parametrize("name", ["receipt_id", "attempt_id"])
+def test_proof_ids_have_receipt_bounds(kind: str, name: str) -> None:
+    grades, evidence = episodes()
+    at = position(grades, passed=kind == "pass")
+    row = evidence[at]
+    if kind == "static_reject":
+        row = _without_proof(row, kind)
+    grade = e.Grade.model_validate(grades[at])
+    for value in ("x" * 16, "x" * 128):
+        assert e._outcome(grade, e.Evidence.model_validate({**row, name: value})) == kind
+    for value in ("", "x", "x" * 15, "x" * 129, " " * 16, " " + "x" * 16, "x" * 16 + "\n"):
+        evidence[at] = {**row, name: value}
+        with pytest.raises(ValueError, match=name):
+            e.evaluate(GYM, checkpoints(), grades, evidence)
 
 
 @pytest.mark.parametrize("status", [*NO_RECEIPT, "static_reject"])
