@@ -4,7 +4,7 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 
@@ -355,7 +355,7 @@ def test_maximize_noise_band() -> None:
 
 
 def test_alternate_limits() -> None:
-    samples = [BenchSample(t, 6) for t in (5, 6, 7)]
+    samples = [BenchSample(t, 6) for t in (4, 5, 6)]
     for turn, calls, count, expected in (
         (6, 4, 3, False),
         (7, 3, 3, False),
@@ -376,6 +376,22 @@ def test_alternate_limits() -> None:
             assert combine_gates(ALT, signal, verdict).should_stop is (
                 expected and confidence >= 65
             )
+
+
+def test_gate1_only_alternate_regression_limit() -> None:
+    config = replace(ALT, gate1_only=True)
+    samples = [BenchSample(t, 6) for t in (4, 5, 6)]
+    for count, expected in ((2, RefereeAction.STOP_PLATEAU), (3, RefereeAction.STOP_REGRESSED)):
+        signal = evaluate_gate1(
+            config,
+            turn=7,
+            tool_calls=4,
+            turns_without_edit=4,
+            bench_samples=samples[:count],
+            baseline_metric=8,
+        )
+        assert signal.consecutive_regressions == count
+        assert combine_gates(config, signal, None).action is expected
 
 
 def test_order_and_baselines() -> None:
