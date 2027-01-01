@@ -147,12 +147,14 @@ def test_public_hygiene(tmp_path: Path) -> None:
     pem = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
     home = "/" + "home" + "/example/config"
     mac_home = "/" + "Users" + "/example/config"
-    lines = [*prefixes, pem, home, mac_home, chr(0x2014)]
+    workspace = 'Path.home() / ".molt' + 'bot/projects/example"'
+    lines = [*prefixes, pem, home, mac_home, workspace, chr(0x2014)]
     _write(tmp_path, "board/nested/notes.md", "\n".join(lines))
     labels = ["API key prefix"] * len(prefixes) + [
         "PEM private key header",
         "absolute home path",
         "absolute home path",
+        "private workspace path",
         "em dash",
     ]
     assert check_public_hygiene(tmp_path) == [

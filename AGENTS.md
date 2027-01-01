@@ -25,7 +25,7 @@ python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
 python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
 ```
 
-Keep all caches, build artifacts, and run logs outside `src/` and `tests/` (`.runs/`, `.build/`, `.venv/`, `.flows/`). `scripts/gate.py` hashes `src/`, `tests/`, `scripts/`, and root manifests before and after each gate and fails if any command mutates tracked source trees or leaves bytecode behind.
+Keep all caches, build artifacts, and run logs outside `src/` and `tests/` (`.runs/`, `.build/`, `.venv/`, `.flows/`). `scripts/gate.py` hashes `src/`, `tests/`, `scripts/`, `specs/`, `problems/`, and root manifests before and after each gate and fails if any command mutates tracked source trees or leaves bytecode behind.
 
 ## Module Architecture and Layer Boundaries
 

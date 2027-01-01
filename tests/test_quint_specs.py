@@ -28,6 +28,7 @@ SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "map_elites_archive",
     "task_ownership",
     "harness_turns",
     OUTBOX,
@@ -97,6 +98,17 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_duplicate step=reuseStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_baseline step=baselineStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_dominance step=weakStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_victim step=victimStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_champion step=tieStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_counters step=creditStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_parents step=excludeStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_parents step=reserveStep seed=35 exit=1",
         "PASS counterexample task_ownership inv_create step=overwrite seed=35 exit=1",
         "PASS counterexample task_ownership inv_claim step=steal seed=35 exit=1",
         "PASS counterexample task_ownership inv_complete step=foreign seed=35 exit=1",

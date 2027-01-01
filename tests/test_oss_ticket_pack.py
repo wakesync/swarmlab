@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -144,6 +145,14 @@ def test_lock(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     del lock["sha256"][name]
     (root / "lock.json").write_text(json.dumps(lock))
     assert not pack.verify_ticket_patch("query", patch)
+
+    # Rewriting both a fixture and lock.json together still fails the code-pinned LOCK_SHA256.
+    path.write_bytes(path.read_bytes() + b"\n")
+    lock["sha256"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (root / "lock.json").write_text(json.dumps(lock))
+    assert not pack.verify_ticket_patch("query", patch)
+    with pytest.raises(ValueError, match="digest"):
+        pack.materialize_ticket("query", tmp_path / "m2")
 
 
 def test_pointer_fix():

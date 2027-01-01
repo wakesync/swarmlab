@@ -2,7 +2,7 @@
 """Tamper-evident deterministic gate runner for SwarmLab.
 
 Inspired by dmarzzz/OpenSwarm's receipt-verified gate pattern:
-- Hashes src/, tests/, scripts/, and root manifests before and after each gate.
+- Hashes src/, tests/, scripts/, specs/, problems/, and root manifests before and after each gate.
 - Fails if a gate mutates source trees or writes __pycache__ / bytecode into them.
 - Emits structured JSON receipts under .runs/gates/.
 
@@ -37,9 +37,9 @@ from types import FrameType
 from typing import Any, Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
-WATCHED_DIRS = ("src", "tests", "scripts", "specs/quint")
+WATCHED_DIRS = ("src", "tests", "scripts", "specs", "problems")
 QUINT_TEST = "tests/test_quint_specs.py::test_lifecycle_simulations"
-WATCHED_FILES = ("pyproject.toml", "AGENTS.md", "README.md")
+WATCHED_FILES = ("pyproject.toml", "uv.lock", "AGENTS.md", "README.md")
 FORBIDDEN_ARTIFACTS = ("__pycache__", ".pytest_cache", ".ruff_cache")
 SIDECAR = ROOT / ".smithers"
 # Exit codes of .smithers/gate-runner.ts that mean it ran the gates to completion.
@@ -446,7 +446,7 @@ def _tree_digest() -> tuple[str, list[str]]:
 
 
 def _gate_commands() -> dict[str, list[list[str]]]:
-    gates: dict[str, list[list[str]]] = {
+    return {
         "lint": [
             ["uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"],
             ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"],
@@ -461,20 +461,17 @@ def _gate_commands() -> dict[str, list[list[str]]]:
         "test": [
             ["uv", "run", "--locked", "pytest"],
         ],
-    }
-    if (ROOT / "scripts" / "arch_lint.py").exists():
-        gates["arch"] = [
+        # Never conditional on the script: a missing one must fail its gate, not drop it.
+        "arch": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"],
-        ]
-    if (ROOT / "scripts" / "docs_check.py").exists():
-        gates["docs"] = [
+        ],
+        "docs": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"],
-        ]
-    if (ROOT / "scripts" / "spec_lock.py").exists():
-        gates["locks"] = [
+        ],
+        "locks": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"],
-        ]
-    return gates
+        ],
+    }
 
 
 def _parse_shard(spec: str) -> tuple[int, int]:
