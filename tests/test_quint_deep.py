@@ -518,6 +518,19 @@ def test_oversized_output_is_bounded_and_fails_closed(
     assert {run["status"] for run in report["runs"]} == {"error"}
 
 
+def test_truncated_version_output_fails_closed(
+    fake_quint: Callable[..., Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deep, "CAPTURE_LIMIT", 10_000)
+    padded_version = (" " * 12_000) + deep.QUINT_VERSION
+    fake_quint(_say(_covered()), version=padded_version)
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (1, "failed")
+    assert "truncated" in report["error"]
+
+
 def _wait_gone(pid: int) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:

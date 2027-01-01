@@ -350,6 +350,8 @@ def check_inventory(models: Sequence[str]) -> None:
 
 def check_version(quint: str, timeout: float) -> None:
     result = execute([quint, "--version"], min(timeout, 90.0))
+    if result.truncated:
+        raise ValueError(f"expected Quint {QUINT_VERSION}, version output was truncated")
     if result.returncode != 0 or result.stdout.strip() != QUINT_VERSION:
         got = redact(result.stdout.strip() or result.stderr.strip())[:200]
         raise ValueError(f"expected Quint {QUINT_VERSION}, got {got!r}")
