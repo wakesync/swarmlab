@@ -5,7 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from unittest.mock import Mock
 
 import pytest
@@ -52,7 +52,14 @@ def test_order_and_count(
     control_0 = (q.CONTROLS[0][0], f"--step={q.CONTROLS[0][1]}", f"--seed={q.CONTROLS[0][2]}")
     control_1 = (q.CONTROLS[1][0], f"--step={q.CONTROLS[1][1]}", f"--seed={q.CONTROLS[1][2]}")
 
+    # Mock.call_count is not thread-safe.
+    lock = Lock()
+    calls = 0
+
     def reordered(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        with lock:
+            calls += 1
         if args[0] == "typecheck":
             if Path(args[1]).name == SPECS[0].name:
                 assert second_typecheck.wait(5)
@@ -81,12 +88,11 @@ def test_order_and_count(
                 second_control.set()
         return success(quint, *args)
 
-    invoke = Mock(side_effect=reordered)
-    monkeypatch.setattr(q, "invoke", invoke)
+    monkeypatch.setattr(q, "invoke", reordered)
     assert q.check("quint", 2) == 0
     parallel = capsys.readouterr().out
     assert parallel.startswith("Quint 0.33.1\n")
-    assert invoke.call_count == 1 + len(SPECS) + len(q.FIXED) + len(q.CONTROLS)
+    assert calls == 1 + len(SPECS) + len(q.FIXED) + len(q.CONTROLS)
     monkeypatch.setattr(q, "invoke", success)
     assert q.check("quint", 1) == 0
     assert capsys.readouterr().out == parallel
@@ -98,6 +104,7 @@ def test_failure(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stage: str, fault: str
 ) -> None:
     models = list(q.FIXED)
+    lock = Lock()
     started: list[str] = []
 
     def fail(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -106,7 +113,8 @@ def test_failure(
             kind = "control"
             if "--witnesses" in args:
                 model = Path(args[1]).stem
-                started.append(model)
+                with lock:
+                    started.append(model)
                 if model not in models[:2]:
                     return success(quint, *args)
                 kind = "warmup" if model == models[0] else "fixed"
@@ -139,6 +147,8 @@ def test_bad_version(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_cancel_queued_typechecks(monkeypatch: pytest.MonkeyPatch) -> None:
     release = Event()
+    lock = Lock()
+    calls = 0
 
     class Pool(ThreadPoolExecutor):
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
@@ -149,17 +159,19 @@ def test_cancel_queued_typechecks(monkeypatch: pytest.MonkeyPatch) -> None:
                 super().shutdown(wait=True)
 
     def fail_first(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        with lock:
+            calls += 1
         if args[0] == "typecheck":
             if Path(args[1]).name == SPECS[0].name:
                 return subprocess.CompletedProcess([quint, *args], 1, "")
             assert release.wait(5)
         return success(quint, *args)
 
-    invoke = Mock(side_effect=fail_first)
     monkeypatch.setattr(q, "ThreadPoolExecutor", Pool)
-    monkeypatch.setattr(q, "invoke", invoke)
+    monkeypatch.setattr(q, "invoke", fail_first)
     assert q.check("quint", 2) == 1
-    assert 2 <= invoke.call_count <= 4 < 1 + len(SPECS)
+    assert 2 <= calls <= 4 < 1 + len(SPECS)
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "bad", "", "999999", "65", "   "])
@@ -167,6 +179,7 @@ def test_cancel_queued_typechecks(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_invalid_jobs(monkeypatch: pytest.MonkeyPatch, value: str, cli: bool) -> None:
     monkeypatch.setenv("SWARMLAB_QUINT_JOBS", "2" if cli else value)
     monkeypatch.setattr(sys, "argv", ["check", "--jobs", value] if cli else ["check"])
+    monkeypatch.setattr(q, "check", Mock(side_effect=AssertionError("check should not run")))
     with pytest.raises(SystemExit) as exc:
         q.main()
     assert exc.value.code == 2
