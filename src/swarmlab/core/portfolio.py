@@ -616,6 +616,36 @@ def _shares(group: list[HillSpec]) -> Mapping[str, int]:
     return _FrozenMapping(units)
 
 
+def _blocked_hills(
+    eligible: set[str],
+    hill_ids: tuple[str, ...],
+    neighbors: Mapping[str, int],
+    remaining: Mapping[str, int],
+    assignments: Mapping[str, Mapping[str, int]],
+) -> set[str]:
+    """Reverse all augmenting paths in one traversal from the free workers.
+
+    A worker's neighbors form a bit set indexed by hill_ids. Merging dense
+    neighborhoods then needs no Python loop over every matching edge.
+    Even a hill at its maximum can move a slot to free its assigned worker.
+    """
+    reached = 0
+    for w, room in remaining.items():
+        if room:
+            reached |= neighbors[w]
+    blocked = {k for i, k in enumerate(hill_ids) if k in eligible and not (reached >> i) & 1}
+    pending = reached
+    while pending and blocked:
+        bit = pending & -pending
+        pending ^= bit
+        k = hill_ids[bit.bit_length() - 1]
+        blocked.discard(k)
+        for w in assignments[k]:
+            pending |= neighbors[w] & ~reached
+            reached |= neighbors[w]
+    return blocked
+
+
 def _credit_groups(
     contenders: list[HillSpec],
     matching: Mapping[str, tuple[str, ...]],
@@ -869,11 +899,13 @@ def allocate_portfolio(
     grants: list[str] = []
     until: dict[str, int] = {}
     eligible = {k for group in groups for k in group}
-    # Compress identical worker sets once. A hill's outgoing edges alone
-    # determine whether a free sink is reachable, even behind a shift.
-    classes: dict[tuple[str, ...], list[str]] = {}
-    for k in sorted(eligible):
-        classes.setdefault(matching_by_hill[k], []).append(k)
+    hill_ids = tuple(matching_by_hill)
+    neighbors = dict.fromkeys(worker_remaining, 0)
+    if eligible:
+        for i, k in enumerate(hill_ids):
+            bit = 1 << i
+            for w in matching_by_hill[k]:
+                neighbors[w] |= bit
 
     queue = sorted(contenders, key=cmp_to_key(compare), reverse=True)
     while queue and frontier_used + oss_used + any_used < total_cap:
@@ -908,21 +940,13 @@ def allocate_portfolio(
         # Moving a slot removes a backward edge from a full worker. Even
         # with room at the sink, another hill may have lost its only path.
         if (
-            shifted or not worker_remaining[sink]
-        ) and frontier_used + oss_used + any_used < total_cap:
-            for members in classes.values():
-                first = next((k for k in members if k in eligible), None)
-                if (
-                    first is not None
-                    and _find_augmenting_path(
-                        first, matching_by_hill, worker_remaining, worker_to_hills
-                    )
-                    is None
-                ):
-                    for k in members:
-                        if k in eligible:
-                            until[k] = len(grants)
-                            eligible.remove(k)
+            eligible
+            and (shifted or not worker_remaining[sink])
+            and frontier_used + oss_used + any_used < total_cap
+        ):
+            for k in _blocked_hills(eligible, hill_ids, neighbors, worker_remaining, assignments):
+                until[k] = len(grants)
+                eligible.remove(k)
         if allocated[hill.hill_id] < hill.remaining_max_slots:
             lo, hi = 0, len(queue)
             while lo < hi:
