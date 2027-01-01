@@ -1,6 +1,7 @@
 """Real seeded traces, with coverage measured on the files actually replayed."""
 
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Iterable
@@ -10,19 +11,33 @@ from typing import Any, cast
 
 import pytest
 
+from swarmlab.cluster.fleet_runner import FleetTask, NodePool, NodeState
+from swarmlab.contracts import ProblemSpec
+from swarmlab.contracts.ledger_db import LedgerUnavailableError
 from swarmlab.core.itf import load_itf_trace, replay_itf_trace
 from swarmlab.core.rlvr_session import Lifecycle, Session
+from swarmlab.harness.live_agent import RepoSource
+from swarmlab.rlvr import RLVREnvError, RLVREnvServer, env_server
+from test_live_agent_and_rlvr import FakeWorker
+from test_live_agent_and_rlvr import problem as problem
+from test_live_agent_and_rlvr import repo as repo
+from test_live_agent_and_rlvr import workers as workers
+
+SPEC = Path(__file__).resolve().parents[1] / "specs/quint/rlvr_session_lifecycle.qnt"
+
+
+def quint_bin() -> str:
+    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    assert quint, "Quint not installed"
+    return quint
 
 
 def test_quint_parity(tmp_path: Path) -> None:
-    spec = Path(__file__).resolve().parents[1] / "specs/quint/rlvr_session_lifecycle.qnt"
-    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
-    assert quint, "Quint not installed"
     subprocess.run(
         [
-            quint,
+            quint_bin(),
             "run",
-            str(spec),
+            str(SPEC),
             "--backend=rust",
             "--n-threads=1",
             "--seed=35",
@@ -60,6 +75,77 @@ def test_quint_parity(tmp_path: Path) -> None:
     broken["states"][2]["s"]["slots"]["#map"][0][1] = {"#bigint": "99"}
     with pytest.raises(ValueError, match="step 2: s"):
         replay_itf_trace(Lifecycle(), json.dumps(broken))
+
+
+def faults(row: dict[str, Any]) -> set[str]:
+    """What is wrong in one trace state. Three of these break the same invariant."""
+    state = json.loads(
+        json.dumps(row["s"]), object_hook=lambda d: int(d["#bigint"]) if "#bigint" in d else d
+    )
+    slots = dict[int, int](state["slots"]["#map"])
+    env = dict[int, dict[str, Any]](state["env"]["#map"])
+    owners = {
+        n: int(env[n]["phase"] != "idle") + sum(e["witness"] == n for e in env.values())
+        for n in slots
+    }
+    found: set[str] = set()
+    if state["status"] == "stopped" and any(e["phase"] != "idle" for e in env.values()):
+        found.add("stopped with an owner")
+    if any(slots[n] > owners[n] for n in slots):
+        found.add("slot without an owner")
+    if any(count > 1 for count in slots.values()):
+        found.add("counter above one")
+    if any(e["phase"] == "scoring" and not slots[3 - n] for n, e in env.items()):
+        found.add("scoring without the peer slot")
+    return found
+
+
+@pytest.mark.parametrize(
+    ("step", "invariant", "fault"),
+    [
+        ("buggyStopStep", "inv_shutdown_drained", "stopped with an owner"),
+        ("buggyLeakStep", "inv_capacity_bounds", "slot without an owner"),
+        ("buggyOverbookStep", "inv_capacity_bounds", "counter above one"),
+        ("buggySelfGradeStep", "inv_capacity_bounds", "scoring without the peer slot"),
+    ],
+)
+def test_control_violates_only_its_invariant(
+    tmp_path: Path, step: str, invariant: str, fault: str
+) -> None:
+    """All five invariants are checked, and the reducer refuses the faulty last step."""
+    declared = re.findall(r"\bval (inv_\w+)", SPEC.read_text())
+    assert len(declared) == 5
+    path = tmp_path / "fault.json"
+    proc = subprocess.run(
+        [
+            quint_bin(),
+            "run",
+            str(SPEC),
+            "--backend=rust",
+            "--n-threads=1",
+            "--seed=35",
+            "--max-samples=2000",
+            "--max-steps=40",
+            f"--step={step}",
+            f"--out-itf={path}",
+            "--invariants",
+            *declared,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=90,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    found = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
+    assert found == [invariant]
+    rows = json.loads(path.read_text())["states"]
+    last = len(rows) - 1
+    assert [faults(row) for row in rows] == [set[str]()] * last + [{fault}]
+    valid: list[Session] = []
+    with pytest.raises(ValueError, match=f"step {last}: "):
+        replay_itf_trace(Lifecycle(), path.read_text(), visit=valid.append)
+    assert len(valid) == last
 
 
 def test_nested_values() -> None:
@@ -229,3 +315,184 @@ class OverReset(Lifecycle):
 def test_reject_extra_actions(machine: Lifecycle) -> None:
     with pytest.raises(AssertionError, match="transition mismatch"):
         explore(machine)
+
+
+# -- what the reducer does not decide: the daemons behind its two logical slots ----
+
+
+def pool_server(
+    root: Path, problem: ProblemSpec, workers: list[FakeWorker], mode: str
+) -> tuple[RLVREnvServer, NodePool]:
+    pool = NodePool(
+        [w.url for w in (workers[:1] if mode == "same-node" else workers)],
+        witness_host=workers[1].node if mode == "dedicated" else None,
+    )
+    server = RLVREnvServer(
+        {"toy": FleetTask(problem, RepoSource.from_problem(problem))},
+        pool,
+        root / "ledger",
+        port=0,
+        allow_same_node_witness=mode == "same-node",
+        witness_timeout_s=2,
+    )
+    return server, pool
+
+
+type Look = tuple[str, list[tuple[int, int]], tuple[int, int]]
+
+
+@pytest.mark.parametrize("mode", ["pair", "dedicated", "same-node"])
+def test_logical_slots_enclose_pool_bookings(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Without a stop, the reducer takes the same path in every mode. Only NodePool differs."""
+    server, pool = pool_server(tmp_path, problem, workers, mode)
+    seen: list[Look] = []
+
+    def look(event: str) -> None:
+        witnesses = sum(n.witness_inflight for n in pool.nodes)
+        booked = sum(n.inflight for n in pool.nodes) - witnesses, witnesses
+        seen.append((event, [r.state.slots for r in server._reservations], booked))
+
+    acquire, release = pool.acquire_research, pool.release
+
+    def asked(**kwargs: Any) -> Any:
+        look("ask")
+        return acquire(**kwargs)
+
+    def released(node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
+        look("free witness" if witness else "free work")
+        release(node, failed=failed, witness=witness)
+
+    def verified(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        look("verify")
+
+    monkeypatch.setattr(pool, "acquire_research", asked)
+    monkeypatch.setattr(pool, "release", released)
+    for worker in workers:
+        worker.on_verify = verified
+    with server:
+        eid = cast(str, server.reset("toy")["env_id"])
+        look("reset")
+        action = {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}}
+        server.step(eid, action)
+        assert server.score(eid)["verdict"] == "pass"
+        look("scored")
+        server.close(eid)
+        look("closed")
+    lane = 0 if mode == "same-node" else 1
+    expected: list[Look] = [
+        ("ask", [(1, 1)], (0, 0)),
+        ("reset", [(1, 1)], (1, 1 if mode == "pair" else 0)),
+        ("verify", [(1, 1)], (1, lane)),
+        ("free witness", [(1, 1)], (1, lane)),
+        ("scored", [(1, 0)], (1, 0)),
+        ("free work", [(1, 0)], (1, 0)),
+        ("closed", [], (0, 0)),
+    ]
+    assert seen == [row for row in expected if lane or row[0] != "free witness"]
+
+
+def test_registry_outlasts_logical_slots_when_stop_refuses_handoff(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handoff drops the logical slots first. The registry entry covers the pool cleanup."""
+    server, pool = pool_server(tmp_path, problem, workers, "pair")
+    seen: list[tuple[str, list[tuple[int, int]], str, tuple[int, int]]] = []
+
+    def look(event: str) -> None:
+        witnesses = sum(n.witness_inflight for n in pool.nodes)
+        booked = sum(n.inflight for n in pool.nodes) - witnesses, witnesses
+        slots = [r.state.slots for r in server._reservations]
+        seen.append((event, slots, server._server.state.status, booked))
+
+    build, cleanup, release = server._build_env, server._release_session, pool.release
+
+    def built(*args: Any) -> Any:
+        result = build(*args)
+        server.stop()
+        look("stopped before handoff")
+        return result
+
+    def cleaned(*args: Any) -> bool:
+        look("cleanup")
+        return cleanup(*args)
+
+    def released(node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
+        look("free witness" if witness else "free work")
+        release(node, failed=failed, witness=witness)
+
+    monkeypatch.setattr(server, "_build_env", built)
+    monkeypatch.setattr(server, "_release_session", cleaned)
+    monkeypatch.setattr(pool, "release", released)
+    server.start()
+    with pytest.raises(RLVREnvError) as refused:
+        server.reset("toy")
+    look("end")
+    assert refused.value.status == 503
+    assert seen == [
+        ("stopped before handoff", [(1, 1)], "stopping", (1, 1)),
+        ("cleanup", [(0, 0)], "stopping", (1, 1)),
+        ("free work", [(0, 0)], "stopping", (1, 1)),
+        ("free witness", [(0, 0)], "stopping", (0, 1)),
+        ("end", [], "stopped", (0, 0)),
+    ]
+    assert not server._envs and not any(w.sessions for w in workers)
+
+
+@pytest.mark.parametrize(("mode", "witnesses"), [("pair", 1), ("dedicated", 0)])
+def test_retryable_score_keeps_the_logical_witness_only(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    witnesses: int,
+) -> None:
+    """Until the retry, the reducer holds both slots, but a dedicated lane is free for others."""
+    server, pool = pool_server(tmp_path, problem, workers, mode)
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise LedgerUnavailableError("ledger_unavailable")
+
+    with server:
+        eid = cast(str, server.reset("toy")["env_id"])
+        action = {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}}
+        server.step(eid, action)
+        with monkeypatch.context() as patch:
+            patch.setattr(env_server, "record_live_attempt", unavailable)
+            with pytest.raises(RLVREnvError) as error:
+                server.score(eid)
+        (slot,) = server._reservations
+        assert error.value.status == 503 and slot.state.phase == "scoring"
+        assert slot.state.slots == (1, 1)
+        assert sum(n.witness_inflight for n in pool.nodes) == witnesses
+        assert server.score(eid)["verdict"] == "pass" and slot.state.slots == (1, 0)
+        assert [(n.inflight, n.witness_inflight) for n in pool.nodes].count((1, 0)) == 1
+        assert sum(n.inflight for n in pool.nodes) == 1
+    assert all(not n.inflight and not n.bookings for n in pool.nodes)
+
+
+def test_pool_alone_limits_reservations_that_share_daemons(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    """The model has one owner of two one-slot nodes. The server runs one model per reservation."""
+    server, pool = pool_server(tmp_path, problem, workers, "pair")
+    with server:
+        first, _ = (cast(str, server.reset("toy")["env_id"]) for _ in range(2))
+        assert [r.state.slots for r in server._reservations] == [(1, 1), (1, 1)]
+        assert [(n.inflight, n.witness_inflight) for n in pool.nodes] == [(2, 1), (2, 1)]
+        # Each daemon has free work slots, but its only verify slot is booked.
+        server._witness_timeout_s = 0
+        with pytest.raises(RLVREnvError) as refused:
+            server.reset("toy")
+        assert refused.value.status == 503 and len(server._reservations) == 2
+        server._witness_timeout_s = 2
+        server.close(first)
+        server.reset("toy")
+    assert not server._reservations and server._server.state.status == "stopped"
+    assert all(not n.inflight and not n.bookings for n in pool.nodes)

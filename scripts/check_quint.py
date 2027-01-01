@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from check_spec_drift import verify
@@ -40,6 +43,46 @@ OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
 REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    "gpu_slot_pool_lifecycle": (
+        (
+            "inv_reserve",
+            "inv_refusal",
+            "inv_release",
+            "inv_teardown",
+            "inv_quarantine",
+            "inv_clear",
+        ),
+        (
+            "paired",
+            "independent",
+            "filtered",
+            "exhausted",
+            "splitDenied",
+            "dirtyPairReleased",
+            "markedLive",
+            "clearDenied",
+            "restored",
+        ),
+    ),
+    "referee_two_gate": (
+        (
+            "inv_two_gate",
+            "inv_disabled",
+            "inv_single",
+            "inv_minimums",
+            "inv_advisory",
+            "inv_streak",
+        ),
+        (
+            "atThreshold",
+            "doubtful",
+            "fallback",
+            "singleRegression",
+            "advisoryPass",
+            "improved",
+            "ignoredMiddle",
+        ),
+    ),
     MAP_ELITES: (
         (
             "inv_bin",
@@ -625,6 +668,18 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("gpu_slot_pool_lifecycle", "reuseDirty", 35, "inv_reserve"),
+    ("gpu_slot_pool_lifecycle", "partial", 35, "inv_refusal"),
+    ("gpu_slot_pool_lifecycle", "splitLease", 35, "inv_release"),
+    ("gpu_slot_pool_lifecycle", "forgetDirty", 35, "inv_teardown"),
+    ("gpu_slot_pool_lifecycle", "skipActive", 35, "inv_quarantine"),
+    ("gpu_slot_pool_lifecycle", "clearLive", 35, "inv_clear"),
+    ("referee_two_gate", "uncertain", 35, "inv_two_gate"),
+    ("referee_two_gate", "forceDisabled", 35, "inv_disabled"),
+    ("referee_two_gate", "dropStop", 35, "inv_single"),
+    ("referee_two_gate", "early", 35, "inv_minimums"),
+    ("referee_two_gate", "trustBench", 35, "inv_advisory"),
+    ("referee_two_gate", "resetIgnored", 35, "inv_streak"),
     (MAP_ELITES, "binStep", 35, "inv_bin"),
     (MAP_ELITES, "overflowStep", 35, "inv_capacity"),
     (MAP_ELITES, "forgetStep", 35, "inv_history"),
@@ -757,6 +812,8 @@ CONTROLS = (
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
+    (FLEET, "buggyUnownedCloseStep", 35, "inv_reader_accounted"),
+    (FLEET, "buggyUncountedCloseStep", 35, "inv_reader_accounted"),
     (QUORUM, "buggyCapacityStep", 35, "inv_capacity"),
     (QUORUM, "buggyBindingStep", 35, "inv_binding"),
     (QUORUM, "buggyIndependenceStep", 35, "inv_independence"),
@@ -771,6 +828,10 @@ CONTROLS = (
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
+    (RLVR, "buggyStopStep", 35, "inv_shutdown_drained"),
+    (RLVR, "buggyLeakStep", 35, "inv_capacity_bounds"),
+    (RLVR, "buggyOverbookStep", 35, "inv_capacity_bounds"),
+    (RLVR, "buggySelfGradeStep", 35, "inv_capacity_bounds"),
     (ENV, "unlocked", 35, "inv_one_rpc"),
     (ENV, "closing", 35, "inv_no_late_work"),
     (ENV, "thaw", 35, "inv_no_late_work"),
@@ -782,6 +843,10 @@ CONTROLS = (
     (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch"),
     (TICKET, "doubleSettleStep", 35, "inv_single_settlement"),
+    (TICKET, "retryLaunchStep", 35, "inv_at_most_one_launch"),
+    (TICKET, "refundCommittedStep", 35, "inv_no_release_after_commit"),
+    (TICKET, "leakSlotStep", 35, "inv_capacity_accounting"),
+    (TICKET, "extendDeadlineStep", 35, "inv_deadlines"),
     (HIBERNATION, "buggyLogicalStep", 35, "inv_bounded_tokens_and_debt"),
     (HIBERNATION, "buggyDualOwnerStep", 35, "inv_unique_runnable_owner"),
     (HIBERNATION, "buggyStaleThawStep", 35, "inv_no_stale_thaw"),
@@ -923,26 +988,62 @@ def failure(proc: subprocess.CompletedProcess[str]) -> int:
     return 1
 
 
-def check(quint: str) -> int:
-    version = invoke(quint, "--version")
+DEFAULT_JOBS = min(4, os.cpu_count() or 1)
+MAX_JOBS = 64
+
+
+def check(quint: str, jobs: int = DEFAULT_JOBS) -> int:
+    try:
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            return run_checks(quint, pool)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL running Quint: {exc}", file=sys.stderr)
+        return 1
+
+
+def run_checks(quint: str, pool: ThreadPoolExecutor) -> int:
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return invoke(quint, *args)
+        except Exception as exc:
+            raise RuntimeError(f"{' '.join(args)}: {exc}") from exc
+
+    version = run(["--version"])
     if version.returncode or version.stdout.strip() != "0.33.1":
         print("Expected Quint 0.33.1", file=sys.stderr)
         return failure(version)
-    for path in sorted((ROOT / SPECS).glob("*.qnt")):
+    print("Quint", version.stdout.strip())
+    paths = sorted((ROOT / SPECS).glob("*.qnt"))
+    for path in paths:
         verify(ROOT, path)
         declared = set(re.findall(r"\bval\s+(inv_\w+)", path.read_text()))
         if path.stem not in FIXED or declared != set(FIXED[path.stem][0]):
             print(f"Invariant inventory mismatch: {path}: {sorted(declared)}", file=sys.stderr)
             return 1
-        proc = invoke(quint, "typecheck", str(path.relative_to(ROOT)))
+    # map yields in input order, regardless of worker completion order.
+    typechecks = (["typecheck", str(path.relative_to(ROOT))] for path in paths)
+    for path, proc in zip(paths, pool.map(run, typechecks), strict=True):
         if proc.returncode != 0:
             return failure(proc)
         print("PASS typecheck", path.name)
 
-    for model, (invariants, witnesses) in FIXED.items():
-        proc = invoke(
-            quint, *simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses
+    # Quint installs the Rust evaluator in ~/.quint on first use. Only fan
+    # out the remaining simulations after one successful run warms the cache.
+    def simulations() -> Iterator[subprocess.CompletedProcess[str]]:
+        commands = (
+            [*simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses]
+            for model, (invariants, witnesses) in FIXED.items()
         )
+        first = next(commands, None)
+        if first is None:
+            return
+        yield run(first)
+        yield from pool.map(run, commands)
+
+    for (model, (invariants, witnesses)), proc in zip(FIXED.items(), simulations(), strict=True):
         if proc.returncode != 0 or "[ok] No violation found" not in proc.stdout:
             return failure(proc)
         # Guard against vacuous success, e.g. a model that can only stutter.
@@ -956,13 +1057,18 @@ def check(quint: str) -> int:
         print(f"PASS fixed {model} seed=35 samples={SAMPLES} steps={STEPS}", *invariants)
         print("  coverage", *(f"{name}={count}" for name, count in counts))
 
+    controls: list[list[str]] = []
     for model, step, seed, target in CONTROLS:
         checks = FIXED[model][0] if model != RLVR else (target, "inv_capacity_bounds")
+        if model == RLVR and step != "buggyStep":
+            # Only buggyStep combines defects. The other RLVR controls check every invariant.
+            checks = FIXED[model][0]
         if model == GW and step == "leak":
             # Freeing a pinned slot also violates inv_pin, even before stop.
             # Keep that earlier release witness from masking the shutdown fault.
             checks = tuple(name for name in checks if name != "inv_pin")
-        proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
+        controls.append([*simulation(model, seed), f"--step={step}", "--invariants", *checks])
+    for (model, step, seed, target), proc in zip(CONTROLS, pool.map(run, controls), strict=True):
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (
             proc.returncode != 1
@@ -976,15 +1082,21 @@ def check(quint: str) -> int:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=os.environ.get("SWARMLAB_QUINT_JOBS", DEFAULT_JOBS),
+        help="parallel checks (default: SWARMLAB_QUINT_JOBS or up to 4 CPUs)",
+    )
+    jobs = parser.parse_args().jobs
+    if not 1 <= jobs <= MAX_JOBS:
+        parser.error(f"--jobs must be 1..{MAX_JOBS}")
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     if not quint:
         print("Quint not found on PATH or in the global npm bin directory", file=sys.stderr)
         return 127
-    try:
-        return check(quint)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"FAIL running Quint: {exc}", file=sys.stderr)
-        return 1
+    return check(quint, jobs)
 
 
 if __name__ == "__main__":

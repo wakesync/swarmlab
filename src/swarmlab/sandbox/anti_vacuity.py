@@ -1233,9 +1233,13 @@ def _std_imports(code: str) -> Counter[str]:
     return counts
 
 
+_BILL_HARNESS = "verifier/src/bill.rs"
+
 # A candidate that reads a clock can act honestly while it is checked and skip work later.
 _CLOCKS = re.compile(
-    # ``clock`` is the pinned verifier's own wrapper, in verifier/src/bill.rs.
+    # The billing guard reads the thread clock both on entry and on drop.
+    r"\bbill\s*::\s*(?:\w+\b(?:\s*\()?|[{}*])|\boptions\s*\.\s*bill\b(?:\s*=\s*\w+)?"
+    r"|\bNOW\b|"
     r"\b(?:Instant|SystemTime|UNIX_EPOCH|clock|clock_gettime|_rdtsc|__rdtscp)\b"
     r"|\b(?:std|core)\s*::\s*time\b"
     r"|\btime\s*::"
@@ -1252,6 +1256,8 @@ def _clock_uses(code: str) -> Counter[str]:
     """
     counts = Counter("".join(m[0].split()) for m in _CLOCKS.finditer(code))
     for decl in _USE_DECL.finditer(code):
+        if re.search(r"\bbill\b", decl[0]):
+            counts["billing_import:" + _normalize(decl[0])] += 1
         parents: list[str] = []
         parent = ""
         for token in re.findall(r"::|\w+|\S", decl[0]):
@@ -2005,6 +2011,483 @@ class _RustView:
         return f"{digest}\n{self._source_digests.digest(start, end)}"
 
 
+_CLOCK_EDGE = re.compile(r"[(){}\[\],;]")
+
+
+def _clock_call_end(code: str, pos: int) -> int:
+    """End of the call whose arguments start at ``pos``, or of an unclosed fragment."""
+    depth = 1
+    for edge in _CLOCK_EDGE.finditer(code, pos):
+        depth += (edge[0] in _MATCH_CLOSE) - (edge[0] in _CLOSERS)
+        if not depth:
+            return edge.end()
+    return len(code)
+
+
+def _clock_prefixes(code: str) -> Counter[str]:
+    """Screen edited lines even when a diff fragment lacks enclosing scopes.
+
+    Like ``_ClockView``, key each clock by its enclosing headers, its own
+    statement and its own argument. A semicolon only ends a statement of the
+    group that holds it, so ``[0; 2]`` does not split the call around it. A
+    comma whose opening parenthesis is not on the line stays strict.
+    """
+    prefixes: Counter[str] = Counter()
+    for line in _CLOCK_HINT.sub("", code).split("\n"):
+        digests = _RangeDigests(line)
+        headers, start, pos = "", _next_nonspace(line, 0), 0
+        stack: list[tuple[str, str, int]] = []
+        for match in _CLOCKS.finditer(line):
+            if match.start() < pos:
+                continue  # Already pinned as part of a billing call.
+            for edge in _CLOCK_EDGE.finditer(line, pos, match.start()):
+                if edge[0] in _MATCH_CLOSE:
+                    stack.append((edge[0], headers, start))
+                    header = digests.digest(start, edge.end())
+                    headers = hashlib.sha256(f"{headers}\0{header}".encode("ascii")).hexdigest()
+                    start = _next_nonspace(line, edge.end())
+                elif edge[0] == ";" or (edge[0] == "," and stack and stack[-1][0] == "("):
+                    start = _next_nonspace(line, edge.end())
+                elif edge[0] in _CLOSERS and stack:
+                    _, headers, start = stack.pop()
+            pos, end = match.start(), match.end()
+            if match[0].startswith("bill") and match[0].endswith("("):
+                pos = end = _clock_call_end(line, end)
+            prefixes[f"{headers}\n{digests.digest(start, end)}"] += 1
+    return prefixes
+
+
+_CLOCK_HINT = re.compile(r"#\s*\[\s*(?:inline(?:\s*\(\s*(?:never|always)\s*\))?|cold)\s*\]")
+_CLOCK_CLOSURE = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|")
+
+
+class _ClockView(_RustView):
+    """Clock-only boundaries. Test and macro fingerprints remain strict."""
+
+    def __init__(self, source: str) -> None:
+        super().__init__(source)
+        self.arguments: dict[int, list[int]] = {}
+        for m in re.finditer(",", self.code):
+            span = self._span_at(m.start())
+            if span >= 0 and self.code[self._span_opens[span]] == "(":
+                self.arguments.setdefault(span, []).append(_next_nonspace(self.code, m.end()))
+
+    def item_start(self, pos: int) -> int:
+        start = super().item_start(pos)
+        args = self.arguments.get(self._span_at(pos))
+        if args and (k := bisect_right(args, pos)):
+            start = max(start, args[k - 1])
+        return start
+
+
+@dataclass
+class _ClockScope:
+    owner: str = ""
+    associated: bool = False
+    definition: str = ""
+    binding: str = ""
+    pattern: bool = False
+
+
+def _clock_keys(tokens: list[str], i: int) -> tuple[str, ...]:
+    """Keep free values, associated items and macros in separate namespaces."""
+    word, nxt = tokens[i], tokens[i + 1]
+    prev, qualifier = tokens[i - 1], tokens[i - 2]
+    if (
+        prev in ("fn", "struct", "enum", "type", "mod", "trait", "impl", "as", "const", "static")
+        or nxt == ":"
+        or (prev == "!" and qualifier == "macro_rules")
+    ):
+        return ()
+    if nxt == "!":
+        return ("!" + word,)
+    if prev == ".":
+        if nxt == "(":
+            return ((".0" if tokens[i + 2] == ")" else ".+") + word,)
+        return ("::" + word,) if nxt == "::" else ()
+    if prev == "::" and qualifier not in ("self", "super", "crate"):
+        return ("::" + word, word) if qualifier.islower() else ("::" + word,)
+    return (word,)
+
+
+_CLOCK_NO_ARGS = re.compile(r"\(\s*(?:&\s*(?:'\w+\s*)?)?(?:mut\s+)?self\s*+(?:,\s*)?\)")
+_CLOCK_ALIAS = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*+(?=(?:&\s*)?\w+(?:\s*::\s*\w+)*\s*;)")
+
+
+_ITEM_WORDS = frozenset(
+    ("fn", "const", "static", "use", "mod", "impl", "trait", "struct", "enum", "union", "type")
+) | {"extern", "macro", "macro_rules"}
+# A mutable local could later hold a function, unless it starts as one of these.
+_SCALAR_INIT = re.compile(r"-?(?:\d\w*(?:\.\d\w*)?|true|false);")
+_RUST_KEYWORDS = frozenset(
+    _WORD.findall(
+        "as async await break const continue dyn else enum extern false fn for if impl in let loop"
+        " macro match mod move mut pub ref return static struct trait true try type unsafe use"
+        " where while yield"
+    )
+)
+# Match arm bodies that start like this can end without a comma.
+_BLOCK_BODIES = frozenset(("if", "match", "while", "for", "loop", "unsafe", "const", "async")) | {
+    "try",
+    "'",
+    "#",
+}
+
+
+def _clock_name(view: _RustView, match: re.Match[str], group: int = 0) -> str:
+    """The matched word, marked if it is a raw identifier spelled like a keyword.
+
+    The mark is a word character that no Rust identifier can contain, so ``r#if``
+    is still a name but never looks like ``if``.
+    """
+    word = match[group]
+    start = match.start(group)
+    raw = word in _RUST_KEYWORDS and start >= 2 and view.source.startswith("r#", start - 2)
+    return "\u00b2" + word if raw else word
+
+
+@dataclass
+class _LocalScope:
+    floor: int = -1  # Locals declared at or before this token are out of reach.
+    base: int = -1
+    macro: bool = False
+    flow: str = ""  # The local whose initializer contains the current token.
+    outer: str = ""
+    name: str = ""
+    declared: int = -1
+    arm: int = 0  # Where the current match arm, or its body, starts.
+    in_body: bool = False
+    angle: int = 0  # Possibly open `<` in the current arm body.
+    params: int = -1  # Where the latest closure parameter list ends.
+    grouped: bool = False  # Directly in `(` or `[`, where no statement can end.
+    saved: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+
+
+def _clock_barriers(tokens: list[str]) -> tuple[set[int], dict[int, int]]:
+    """Delimiters that directly hold an item, or a macro that could expand to one.
+
+    Items are visible throughout their block, so they can shadow an outer local
+    even before the line that declares them. Also maps each delimiter to its partner.
+    """
+    barriers: set[int] = set()
+    pairs: dict[int, int] = {}
+    stack = [-1]
+    head = ""  # The token before the current path.
+    for i, word in enumerate(tokens[:-4]):
+        prev = tokens[i - 1]
+        # A path can also start with `::`.
+        if prev != "::" if _WORD.fullmatch(word) else word == "::" and not _WORD.fullmatch(prev):
+            head = prev
+        if word in _ITEM_WORDS or (word == "!" and head in ("", "{", "}", ";", "]")):
+            barriers.add(stack[-1])
+        if word in _MATCH_CLOSE:
+            stack.append(i)
+        elif word in _CLOSERS:
+            pairs[i] = stack.pop()
+            pairs[pairs[i]] = i
+    return barriers, pairs
+
+
+def _clock_stop(
+    tokens: list[str], pairs: dict[int, int], start: int, stops: tuple[str, ...]
+) -> int:
+    """First of ``stops`` at this nesting level, or where the statement or group ends."""
+    j, end = start, len(tokens) - 4
+    while j < end:
+        word = tokens[j]
+        if word in stops or word == ";" or word in _CLOSERS:
+            return j
+        j = pairs.get(j, j) + 1  # Jump over nested groups.
+    return end
+
+
+def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int, grouped: bool) -> bool:
+    """Whether the ``|`` at ``i`` surely follows a value, so it cannot open a closure.
+
+    A block may end a statement unless ``grouped``, and ``>`` may end ``=>``.
+    """
+    prev = tokens[i - 1]
+    if prev == "}":
+        return grouped
+    if prev == "]":
+        open_b = pairs[i - 1]
+        # Closures can follow outer or inner attributes.
+        return tokens[open_b - 1] != "#" and not (
+            tokens[open_b - 1] == "!" and tokens[open_b - 2] == "#"
+        )
+    if _WORD.fullmatch(prev):
+        # `break 'a |x| x` returns a closure. Only raw labels (`'r#a`) keep their `#`.
+        return tokens[i - 2] not in ("'", "#") and (
+            prev in ("await", "true", "false") or prev not in _RUST_KEYWORDS
+        )
+    return prev in (")", "?")
+
+
+def _clock_guard(tokens: list[str], pairs: dict[int, int], start: int, end: int) -> int:
+    """Where the guard of the match arm in ``tokens[start:end]`` begins, or ``end``.
+
+    A comma means type arguments, or part of the previous arm. Any ``if`` may
+    then belong to that arm, so keep everything.
+    """
+    guard = end
+    j = start + (tokens[start] == ",")  # Optional after a block body.
+    while j < end:
+        if tokens[j] == ",":
+            return end
+        if tokens[j] == "if" and guard == end:
+            guard = j
+        j = pairs.get(j, j) + 1
+    return guard
+
+
+def _clock_params(tokens: list[str], pairs: dict[int, int], i: int) -> set[str]:
+    """Names bound by the parameters of the ``fn`` at ``i``, without their types."""
+    names: set[str] = set()
+    j, end, depth = i + 2, len(tokens) - 4, 0
+    while j < end and (depth or tokens[j] == "<"):  # Skip generics, which can hold `Fn(T)`.
+        if tokens[j] == ";" or tokens[j] in _CLOSERS:
+            return names
+        arrow = tokens[j - 1] in ("-", "=")
+        depth += (tokens[j] == "<") - (tokens[j] == ">" and not arrow)
+        j = pairs.get(j, j) + 1
+        if not depth:
+            break
+    if tokens[i + 1] == "(" or tokens[j] != "(" or j not in pairs:
+        return names  # A function pointer type binds nothing.
+    close, j, pattern, angle = pairs[j], j + 1, True, 0
+    while j < close:
+        after = pairs.get(j, j) + 1
+        if not angle and tokens[j] in (":", ","):
+            pattern = tokens[j] == ","
+        elif pattern:
+            names.update(tokens[j:after])
+        else:
+            arrow = tokens[j - 1] in ("-", "=")
+            angle += (tokens[j] == "<") - (bool(angle) and tokens[j] == ">" and not arrow)
+        j = after
+    return names
+
+
+def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], list[str]]:
+    """Resolve plain reads to simple ``let`` bindings by lexical scope.
+
+    Returns the local read at each token, the local whose initializer holds each
+    token, and the locals copied from a pattern binding of unknown value. A local
+    starts after its statement, so its initializer still sees the outer name. A
+    name that any pattern, parameter or macro in the file may also bind stays
+    unresolved, which keeps the stricter check by name.
+    """
+    reads: dict[int, str] = {}
+    flows: dict[int, str] = {}
+    visible: dict[str, int] = {}
+    ambiguous: set[str] = set()
+    in_macros: set[str] = set()
+    barriers, pairs = _clock_barriers(tokens)
+    scope = _LocalScope()
+    stack: list[_LocalScope] = []
+    for i, word in enumerate(tokens[:-4]):
+        prev, nxt = tokens[i - 1], tokens[i + 1]
+        if scope.flow:
+            flows[i] = scope.flow
+        if word == "let":
+            end = _clock_stop(tokens, pairs, i + 1, ("=", "let"))
+            at = i + 1 + (nxt == "mut")
+            if (
+                not scope.macro
+                and prev in ("{", "}", ";")  # Not conditional and not behind an attribute.
+                and tokens[end] == "="
+                and tokens[at + 1] in ("=", ":")
+                and (nxt != "mut" or _SCALAR_INIT.match("".join(tokens[end + 1 : end + 6])))
+            ):
+                scope.name, scope.declared, scope.flow = tokens[at], i, f"@{i}"
+            else:
+                ambiguous.update(tokens[i + 1 : end])
+        elif word == "for":
+            end = _clock_stop(tokens, pairs, i + 1, ("in", "for"))
+            if tokens[end] == "in":
+                ambiguous.update(tokens[i + 1 : end])
+        elif word == "|":
+            end = i
+            while end == i or tokens[end] == "||":  # In `|x||y| z`, `||` also opens a list.
+                if end == i and _clock_after_value(tokens, pairs, i, scope.grouped):
+                    break
+                start, end = end + 1, _clock_stop(tokens, pairs, end + 1, ("|", "||"))
+                if tokens[end] in ("|", "||"):
+                    ambiguous.update(tokens[start:end])
+                    scope.params = end
+        elif word == "=" and nxt == ">":
+            # If the previous body has no clear end, the pattern has no clear start.
+            end = i if scope.in_body else _clock_guard(tokens, pairs, scope.arm, i)
+            ambiguous.update(tokens[scope.arm : end])
+            scope.arm, scope.in_body, scope.angle = i + 2, True, 0
+        elif word == "<":
+            scope.angle += 1
+        elif word == ">":
+            if scope.angle and prev not in ("-", "="):
+                scope.angle -= 1
+        elif word == "else":
+            scope.angle = 0  # Type arguments cannot contain `else`, so any `<` was a comparison.
+        elif word == ",":
+            # After a block body, this comma may instead separate type arguments or closure
+            # parameters of a later arm's guard, as in `if size::<A, B>() > 0`.
+            if scope.in_body and (
+                tokens[scope.arm] not in _BLOCK_BODIES or (not scope.angle and i > scope.params)
+            ):
+                scope.arm, scope.in_body = i + 1, False
+        elif word == ";":
+            if scope.name:
+                scope.saved.append((scope.name, visible.get(scope.name, -1)))
+                visible[scope.name] = scope.declared
+            scope.name, scope.flow, scope.floor = "", scope.outer, scope.base
+            scope.arm, scope.in_body = i + 1, False
+        elif word in _ITEM_WORDS:
+            scope.floor = i
+            if word == "fn" and not scope.macro:
+                ambiguous.update(_clock_params(tokens, pairs, i))
+        elif word in _MATCH_CLOSE:
+            if word == "{" and prev not in ("<", ",", "=", "!", "const"):
+                # Only a const argument or a macro type can put a block inside type arguments,
+                # so before any other block, such as in `if 1 < 2 { .. }`, `<` was a comparison.
+                scope.angle = 0
+            macro = (prev == "!" and bool(_WORD.fullmatch(tokens[i - 2]))) or (
+                tokens[i - 2] == "!" and tokens[i - 3] == "macro_rules"
+            )
+            floor = i if i in barriers else scope.floor
+            stack.append(scope)
+            scope = _LocalScope(
+                floor,
+                floor,
+                scope.macro or macro,
+                scope.flow,
+                scope.flow,
+                arm=i + 1,
+                grouped=word != "{" and not (scope.macro or macro),
+            )
+        elif word in _CLOSERS:
+            for name, old in reversed(scope.saved):
+                visible[name] = old
+            scope = stack.pop()
+            if scope.in_body and pairs[i] == scope.arm and word == "}":
+                scope.arm, scope.in_body = i + 1, False
+        elif scope.macro:
+            in_macros.add(word)
+        elif (
+            visible.get(word, -1) > scope.floor
+            and prev not in (".", "::")
+            and nxt not in ("::", "!")
+        ):
+            reads[i] = f"@{visible[word]}"
+    names = {w for w in ambiguous if re.match(r"[^\W\d]", w)} - {"mut", "ref", "_"}
+    unknown = [
+        flow
+        for i, flow in flows.items()
+        if tokens[i] in names and tokens[i - 1] not in ("let", "mut", ".", "::", ":", "as")
+    ]
+    hidden = ambiguous | in_macros
+    return {i: at for i, at in reads.items() if tokens[i] not in hidden}, flows, unknown
+
+
+def _clock_references(view: _RustView) -> set[tuple[int, int]]:
+    matches = list(re.finditer(r"::|\|\||\w+|\S", view.code))
+    # Two sentinels on either side.
+    tokens = [_clock_name(view, m) for m in matches] + ["", "", "", ""]
+    bindings = {m.end() - 1: _clock_name(view, m, 1) for m in _CLOCK_CLOSURE.finditer(view.code)}
+    bindings.update({m.end(): _clock_name(view, m, 1) for m in _CLOCK_ALIAS.finditer(view.code)})
+    # A flag assignment is pinned, but parsing options is not a clock read.
+    clocks = {m.start() for m in _CLOCKS.finditer(view.code) if not m[0].startswith("options")}
+    # Each reference points to its innermost owner. A closure also belongs
+    # to its enclosing callable. Process each reverse edge at most once.
+    # A read of a local counts only if both its name and that local reach a clock.
+    callers: dict[str, list[tuple[int, str, str]]] = {}
+    reads, flows, pending = _clock_locals(tokens)
+
+    def link(key: str, index: int, caller: str, local: str = "") -> None:
+        callers.setdefault(key, []).append((index, caller, local))
+        if local:
+            callers.setdefault(local, []).append((index, caller, key))
+
+    scope = _ClockScope()
+    stack: list[_ClockScope] = []
+    for i, m in enumerate(matches):
+        word, nxt = tokens[i], tokens[i + 1]
+        if binding := bindings.get(m.start()):
+            link(binding, -1, scope.owner)
+            scope.binding = binding
+        owner = scope.binding or scope.owner
+        if m.start() in clocks:
+            pending += [owner, flows.get(i, "")]
+        if word == "let":
+            scope.pattern = True
+            # A local inside another initializer can become part of that value.
+            if (outer := flows.get(i)) and (inner := flows.get(i + 1, outer)) != outer:
+                link(inner, -1, outer)
+        elif word == "=":
+            scope.pattern = False
+        elif word == ";":
+            scope.binding = scope.definition = ""
+            scope.pattern = False
+        elif word in ("impl", "trait") and not scope.definition:
+            scope.definition = "impl:"
+        elif word == "fn" and nxt != "(":
+            scope.definition = ("::" if scope.associated else "") + nxt
+        elif word == "macro_rules" and nxt == "!":
+            scope.definition = "!" + tokens[i + 2]
+        elif word in _MATCH_CLOSE:
+            body = ""
+            if word == "{" or scope.definition.startswith("!"):
+                body, scope.definition = scope.definition, ""
+            elif word == "(" and scope.definition.startswith("::"):
+                # A zero-argument pool.run() cannot invoke run(&self, client, ...).
+                # Unknown receiver types with compatible signatures stay protected.
+                prefix = ".0" if _CLOCK_NO_ARGS.match(view.code, m.start()) else ".+"
+                link(scope.definition, -1, prefix + scope.definition[2:])
+            stack.append(scope)
+            scope = _ClockScope(body or owner, body == "impl:", pattern=scope.pattern)
+        elif word in _CLOSERS:
+            scope = stack.pop()
+        elif not scope.pattern and _WORD.fullmatch(word):
+            local = reads.get(i, "")
+            for key in _clock_keys(tokens, i):
+                link(key, i, owner, local)
+                if flow := flows.get(i):
+                    # A value copied from a local depends on that local, not on its name.
+                    link(local or key, -1, flow)
+
+    sites: set[tuple[int, int]] = set()
+    seen = {""}
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for index, caller, other in callers.get(key, ()):
+            if other and other not in seen:
+                continue
+            pending.append(caller)
+            if index >= 0:
+                ref = matches[index]
+                end = matches[index + 1].end() if tokens[index + 1] in ("(", "!") else ref.end()
+                sites.add((ref.start(), end))
+    return sites
+
+
+def _clock_sites(view: _RustView) -> Counter[str]:
+    """Pin timing expressions and their transitive callers in source order."""
+    # Ignore code-generation hints only here, not in the inline-test policy.
+    source = list(view.source)
+    for hint in _CLOCK_HINT.finditer(view.code):
+        source[hint.start() : hint.end()] = _blank(hint[0])
+    scoped = _ClockView("".join(source))
+    sites = _clock_references(scoped)
+    ends = dict(scoped.spans or ())
+    for match in _CLOCKS.finditer(scoped.code):
+        end = match.end()
+        if match[0].startswith("bill") and end - 1 in ends:
+            end = ends[end - 1] + 1
+        sites.add((match.start(), end))
+    return Counter(scoped.key(scoped.item_start(start), end) for start, end in sorted(sites))
+
+
 def _counted(keys: Iterable[Callable[[], str]], limit: int | None) -> Counter[str] | None:
     """Count keys, or None as soon as there are more than ``limit``.
 
@@ -2560,13 +3043,16 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         or before == after
     ):
         return True
-    old, old_ok = _scan_rust(before, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
-    new, new_ok = _scan_rust(after, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
-    if not old_ok or not new_ok:
+    # Pure profiling infrastructure. In particular, never expose NOW through
+    # an accessor that would be invisible to a caller's single-file scan.
+    if path == _BILL_HARNESS:
+        return False
+    base, candidate = _RustView(before), _RustView(after)
+    old, new = base.code, candidate.code
+    if not base.lex_ok or not candidate.lex_ok:
         return False
     _, nonstr = _masked_delta(old, new)
-    old_lit, _ = _scan_rust(before, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
-    new_lit, _ = _scan_rust(after, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
+    old_lit, new_lit = base.literal, candidate.literal
     removed, added = _masked_delta(old_lit, new_lit)
     if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
         return False
@@ -2584,6 +3070,11 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         return False
     if not _clock_uses(new) <= _clock_uses(old):
         return False
+    if _CLOCKS.search(new):
+        if base.spans is None or candidate.spans is None:
+            return False
+        if not _clock_sites(candidate) <= _clock_sites(base):
+            return False
     return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
 
 
@@ -2598,7 +3089,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             if path != "proved/FV/Gen/FunsExternal.lean":
                 banned += "|opaque|extern"
             return _rust_in_lean(added) or bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
-        if not path.endswith(".rs"):
+        if path == _BILL_HARNESS or not path.endswith(".rs"):
             return True
         shebang_modes = (
             (False, True) if (added.startswith("#!") or added.startswith("\ufeff#!")) else (False,)
@@ -2619,8 +3110,12 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
                 return True
             if _rust_violation(problem, path, added_nonstr, added_code, changed):
                 return True
-            # An edited line may keep its clock read. The full-file check is authoritative.
+            # Only the full-file check can see wrappers outside the hunk.
             if not _clock_uses(added_nonstr) <= _clock_uses(removed_nonstr):
+                return True
+            if _CLOCKS.search(added_nonstr) and not _clock_prefixes(
+                added_nonstr
+            ) <= _clock_prefixes(removed_nonstr):
                 return True
         return False
     if problem == FP2_PLAN:

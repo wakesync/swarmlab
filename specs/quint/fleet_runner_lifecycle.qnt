@@ -158,4 +158,8 @@ module fleet_runner_lifecycle {
     s' = { ...s, visible: 2, receipts: s.receipts + 1, late: 2 } else step
   action buggyLeakStep = if (s.phase == "draining_normal" and pending)
     s' = s.with("phase", "stopped") else step
+  action buggyUnownedCloseStep = if (s.pipe_open and s.reader_owner == "none")
+    s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } else step
+  action buggyUncountedCloseStep = if (s.pipe_open and s.reader_owner == "dispatcher")
+    s' = s.with("pipe_open", false) else step
 }

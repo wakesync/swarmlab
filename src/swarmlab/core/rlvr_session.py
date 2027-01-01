@@ -1,4 +1,11 @@
-"""Fixed RLVR lifecycle. Reserving both slots permits exactly one work owner."""
+"""Fixed RLVR lifecycle. Reserving both slots permits exactly one work owner.
+
+One Session is one reservation. Its slots are logical ownership, not pool bookings: NodePool
+alone picks daemons and limits how many reservations share them, and env_server counts
+max_envs. A handoff on a stopping server sets the slots to zero before the pool bookings are
+released. Until that cleanup ends, only the entry in env_server's registry keeps the
+reservation, and the server counts as drained only when the registry is empty.
+"""
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace

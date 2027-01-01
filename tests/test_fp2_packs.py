@@ -52,6 +52,8 @@ from swarmlab.sandbox.anti_vacuity import (
     _MAX_LEAN_SHEBANG_LINES,
     _MAX_RUST_DELIMITER_DEPTH,
     AntiVacuityConfig,
+    _clock_prefixes,
+    _clock_sites,
     _external_mods,
     _has_bodyless_fn,
     _item_extent,
@@ -1784,6 +1786,13 @@ _TIMED_MAIN = (
         # The alias keeps the number of type names, so the reads themselves must count.
         ("Instant;\nfn main() {", "Instant as I;\nfn main() {\n    let _ = I::now();", False),
         ("Instant::now(), 1", "Instant::now, 1", False),
+        ("Instant::now()", "(|| Instant::now())()", False),
+        ("Instant::now()", "{ let now = || Instant::now(); now(); now() }", False),
+        ("Instant::now()", "loop { break Instant::now() }", False),
+        ("report(start.elapsed());", "let read = || start.elapsed(); read(); read();", False),
+        ("report(start.elapsed());", "for _ in 0..2 { report(start.elapsed()); }", False),
+        ("(start, n)", "(saved, n)", False),
+        ("work(n);", "for i in 0..n { work(i); }", True),
         ("    work(n);", "    let _ = crate::bill::clock();\n    work(n);", False),
         ("    work(n);", "    work(n + 1);", True),
         ("    work(n);", "    // std::time::Instant::now()\n    work(n + 1);", True),
@@ -1812,6 +1821,359 @@ def test_fp2_clock_reads_are_budgeted(
     assert decision.ok == allowed, decision
     if not allowed:
         assert decision.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [
+        ("let run = || {", "}; run(); run();"),
+        ("fn timed() {", "} timed(); timed();"),
+        ("for _ in 0..2 {", "}"),
+        ("loop {", "}"),
+    ],
+)
+@pytest.mark.usefixtures("direct_checks")
+def test_fp2_clock_context_cannot_be_wrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opener: str, closer: str
+) -> None:
+    name = "verifier/src/main.rs"
+    after = _TIMED_MAIN.replace("    let", opener + "\n    let").replace(
+        "\n}\n", f"\n{closer}\n}}\n"
+    )
+    diff = "".join(
+        difflib.unified_diff(
+            _TIMED_MAIN.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    assert "     let (start, n) = (Instant::now(), 1);" in diff
+    assert not fp2_rust_policy_preserved(FP2_INDEX, name, _TIMED_MAIN, after)
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", _TIMED_MAIN)
+    repo = tmp_path / "repo"
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_VACUOUS
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert receipt.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "allowed"),
+    [
+        ("report(1, Instant::now());", "report(2, Instant::now());", True),
+        ("report(1, Instant::now());", "report(size(2, 3), Instant::now());", True),
+        ("report(1, wrap(2, Instant::now()));", "report(3, wrap(4, Instant::now()));", True),
+        ("report(1, bill::enter(1));", "report(2, bill::enter(1));", True),
+        ("report([0; 2], Instant::now());", "report([0; 3], Instant::now());", True),
+        ("if ok { f(1); Instant::now(); }", "if ok { f(2); Instant::now(); }", True),
+        ("if ok { f(1); Instant::now(); }", "loop { f(1); Instant::now(); }", False),
+        ("report([0; 2], Instant::now());", "report([0; 2], || Instant::now());", False),
+        ("report(1, bill::enter([0; 2]));", "report(1, bill::enter([0; 3]));", False),
+        ("report(1, Instant::now());", "report(1, || Instant::now());", False),
+        ("report(1, Instant::now());", "report(2, || Instant::now());", False),
+        ("report(1, Instant::now());", "report(1, bill::enter(2));", False),
+        ("report(1, Instant::now());", "report(1, loop { break Instant::now() });", False),
+        ("report(1, Instant::now());", "report(1, if ok { Instant::now() } else { t });", False),
+        ("report(1, Instant::now());", "report(1, retry(2, Instant::now()));", False),
+        ("report(1, Instant::now());", "for _ in 0..2 { report(1, Instant::now()); }", False),
+        ("report(1, Instant::now());", "if ok { report(1, Instant::now()); }", False),
+        ("report(1, Instant::now());", "let t = Instant::now(); report(1, t);", False),
+        ("report(1, Instant::now());", "report(Instant::now(), Instant::now());", False),
+        # A clock in an earlier argument keeps its own check.
+        ("report(Instant::now(), t.elapsed());", "report(|| Instant::now(), t.elapsed());", False),
+        ("report(1, bill::enter(1));", "report(1, bill::enter(2));", False),
+        ("report(1, bill::enter(f(1, 2)));", "report(1, bill::enter(f(3, 2)));", False),
+        ("bill::start(1, options.bill);", "bill::start(2, options.bill);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, true);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, !options.bill);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, options.bill || true);", False),
+    ],
+)
+def test_clock_sibling_arguments(old: str, new: str, allowed: bool) -> None:
+    name = "verifier/src/main.rs"
+    before = f"fn main() {{\n    {old}\n}}\n"
+    after = f"fn main() {{\n    {new}\n}}\n"
+    diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    assert fp2_rust_policy_preserved(FP2_INDEX, name, before, after) == allowed
+    assert check_static_anti_vacuity(diff, policy).ok == allowed
+
+
+@pytest.mark.parametrize("unit", ["Instant::now() + ", "f(1, Instant::now(), ", "bill::enter("])
+def test_clock_prefix_growth(unit: str) -> None:
+    def scan(n: int) -> None:
+        assert _clock_prefixes(unit * n)
+
+    assert_scales(lambda: scan(500), lambda: scan(4000), ratio=20)
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+def test_fp2_existing_timer_helper_references(pid: str) -> None:
+    path = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    before = "fn sample() -> Instant { Instant::now() }\nfn run() { sample(); work(); }\n"
+    for replacement in ("sample(); sample();", "loop { sample(); }", "let f = sample; f(); f();"):
+        assert not fp2_rust_policy_preserved(
+            pid, path, before, before.replace("sample();", replacement)
+        )
+    assert fp2_rust_policy_preserved(pid, path, before, before.replace("work();", "fast();"))
+
+
+@pytest.mark.parametrize(
+    ("setup", "call"),
+    [
+        ("fn outer() { sample(); }", "outer()"),
+        ("let t = || Instant::now();", "t()"),
+        ("let t = || sample();", "t()"),
+        ("let t = move || { sample(); };", "t()"),
+        ("macro_rules! t { () => { Instant::now() } }", "t!()"),
+        ("macro_rules! t { () => { sample() } }", "t!()"),
+        ("impl Timer { fn tick(&self) { sample(); } }", "timer.tick()"),
+        ("impl Timer { fn tick(&self) { sample(); } }", "Timer::tick(&timer)"),
+        ("sample();", "main()"),
+    ],
+)
+def test_clock_wrappers(setup: str, call: str) -> None:
+    before = f"fn sample() {{ Instant::now(); }}\nfn main() {{\n{setup}\n{call};\nwork();\n}}"
+    path = "verifier/src/main.rs"
+    assert fp2_rust_policy_preserved(FP2_INDEX, path, before, before.replace("work();", "fast();"))
+    for replacement in (f"{call}; {call};", f"loop {{ {call}; }}"):
+        after = before.replace(f"\n{call};", "\n" + replacement)
+        assert not fp2_rust_policy_preserved(FP2_INDEX, path, before, after)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "drop(bill::enter(1));",
+        "bill::last();",
+        "bill::print();",
+        "options.bill = true;",
+        "crate::bill::start(1,true);",
+        "use crate::bill::{enter};",
+        "NOW.get();",
+    ],
+)
+def test_billing_clock(extra: str) -> None:
+    path = "verifier/src/main.rs"
+    before = "fn run() {\nbill::start(n, options.bill);\ndrop(bill::enter(1));\nwork();\n}"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, path, before, before.replace("work();", extra))
+    policy = AntiVacuityConfig(fp2_problem=FP2_INDEX)
+    assert not check_static_anti_vacuity(patch(path, extra), policy).ok
+
+
+def test_billing_harness_pinned() -> None:
+    path = "verifier/src/bill.rs"
+    accessor = "pub fn last() -> u64 { NOW.get().1 }"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, path, "", accessor)
+    assert not check_static_anti_vacuity(
+        patch(path, accessor), AntiVacuityConfig(fp2_problem=FP2_INDEX)
+    ).ok
+    before = "fn run() { bill::start(n, options.bill); }"
+    for flag in ("true", "!options.bill", "options.bill || true"):
+        assert not fp2_rust_policy_preserved(
+            FP2_INDEX, "verifier/src/main.rs", before, before.replace("options.bill", flag)
+        )
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "let main = 1;",
+        "let r#main = 1;",
+        "let (main, run) = pair;",
+        "let sample = 1;",
+        "let _ = jobs[0].work;",
+        "Vec::new();",
+        "pool.run();",
+        "impl Pool { fn run(&self) {} }",
+        "let n = values\n.iter()\n.count();",
+    ],
+)
+def test_clock_unrelated_names(edit: str) -> None:
+    before = (
+        "fn new() { Instant::now(); }\nfn run() { new(); }\n"
+        "impl Machine { fn sample(&self) { run(); } fn run(&self, n: usize) { run(); } }\n"
+        "fn main() { let work = || Instant::now();\nrun_tasks(1, &work);\nrun();\n}"
+    )
+    after = before.replace("fn main() {", "#[inline]\nfn main() {\n" + edit + "\n").replace(
+        "run_tasks(1,", "run_tasks(\nsize(),"
+    )
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+_SHADOWED = "fn sample() { Instant::now(); }\nfn main() {\nsample();\nwork();\n}"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "let main = 1; consume(main);",
+        "let r#main = 1; consume(r#main);",
+        "let main: usize = 1; consume(&main);",
+        "let mut main = 0; main += 1; consume(main);",
+        "let main = size(); if main > 0 { consume(main); }",
+        "let main = 1; let main = main + 1; consume(main);",
+        "let main = 1; { let main = 2; consume(main); } consume(main);",
+        "let main = 1; let next = || main + 1; consume(next());",
+        "let sample = 1; consume(Pair { sample });",
+        # These pipes are operators, not closure parameters.
+        "let main = true; consume(false || main || false);",
+        "let main = 1; consume(main | main | main);",
+        "let main = 1; consume(jobs[0] | main | size() | main);",
+        "let main = true; let next = || main || false; consume(next());",
+        "let main = 1; consume({ 2 } | main | 4);",
+        "let main = 1; consume(fut.await | main | 4);",
+        # Guards and arm bodies read the local.
+        "let main = 1; match n { 0 => 1, x if x > main => 2, _ => main, };",
+        "let main = 1; match n { 0 => { work(); } x if x > main => { work(); } _ => main, };",
+        "let main = 1; match n { 0 => { work(); }, x if { x > main } && ok => 2, _ => 3, };",
+        "let main = 1; match 0 { 0 => if true { main } else { 2 }, _ => 3, };",
+        "let main = 1; match 0 { 0 => if 1 < 2 { main } else { 2 }, _ => 3, };",
+        "let main = 1; match 0 { 0 => if 1 < 2 { consume(main); }, _ => (), };",
+        "let main = 1; match 0 { 0 => if 1 < 2 && f::<B, C>() { consume(main); }, _ => (), };",
+        "let main = 1; match 0 { 0 => if 1 < 2 && f::<{ 1 }, B>() { consume(main); }, _ => (), };",
+    ],
+)
+def test_clock_local_reads(edit: str) -> None:
+    after = _SHADOWED.replace("work();", edit)
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", _SHADOWED, after)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        # Out of scope, or not in scope yet.
+        "{ let sample = 1; } sample();",
+        "sample(); let sample = 1;",
+        "let sample = sample();",
+        "let sample = { sample(); 1 };",
+        # The local itself carries the timer.
+        "let sample = sample; sample();",
+        "let main = sample; main();",
+        "let main = || Instant::now(); main();",
+        "let main = { let f = sample; f }; main();",
+        "let sample = 1; { let sample = || Instant::now(); sample(); }",
+        "let mut sample = noop; sample = crate::sample; sample();",
+        # Paths, items and macros do not read the local.
+        "let sample = 1; self::sample();",
+        "let sample = 1; fn inner() { sample(); }",
+        "let sample = 1; { sample(); use crate::sample; }",
+        "let sample = 1; { import!(); sample(); }",
+        "let sample = 1; { crate::import!(); sample(); }",
+        "let sample = 1; call!(sample);",
+        "discard! { let sample = 1; sample(); }",
+        # The binding may not exist, or may be replaced.
+        "#[cfg(any())] let sample = 1; sample();",
+        "let sample = 1; let (sample, _) = pair; sample();",
+        "let sample = 1; if let Some(sample) = timer { sample(); }",
+        "let sample = 1; let run = |sample: fn()| sample();",
+        "let sample = 1; let run = |n: [u8; 2], sample: fn()| { sample(); };",
+        "let sample = 1; match timer { Pair { sample } => sample(), }",
+        "let sample = 1; match timer { A => { work(); } Some(sample) if ok => sample(), }",
+        "let sample = 1; match timer { Some(sample) if { ok } && true => sample(), _ => {} }",
+        "let sample = 1; match timer { Some(sample) if if true { ok } else { false } => sample(), }",
+        "let sample = 1; match timer { Some(sample) if Foo { a: 1 }.ok() => sample(), _ => {} }",
+        "let sample = 1; match timer { Some(sample) if match 1 { _ => true } && ok => sample(), }",
+        "let sample = 1; match t { A => { if ok { work(); } } | Some(sample) => sample(), _ => {} }",
+        "let sample = 1; match timer { Pair { r#if: _, sample } => sample(), }",
+        "let sample = 1; match timer { r#if @ Some(sample) => sample(), }",
+        # The previous arm can end without a comma, or hold an extra one.
+        "let sample = 1; match t { A => if a { } else if b { } Some(sample) => sample(), _ => {} }",
+        "let sample = 1; match t { A => if f::<B, C>() { } else if b { } Some(sample) => sample(), }",
+        "let sample = 1; match t { A => f::<B, C>() + if b { 1 } else { 2 }, sample => sample(), }",
+        "let sample = 1; match timer { Some(sample) if size::<A, B>() > 0 => sample(), _ => {} }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<B, C>() => sample(), _ => {} }",
+        "let sample = 1; match t { A => if a { } Some(sample) if g(0) == |b, c| d => sample(), }",
+        "let sample = 1; match t { A => if 1 < 2 { } Some(sample) if f::<B, C>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<{ 1 }, B>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<B, { 1 }, C>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<ty! { }, B>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if <S as T<B, C>>::OK => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if b as T<B, C> == d => sample(), }",
+        "let sample = 1; match t { A => if a { 1 } else { 2 }, sample => sample(), }",
+        # An item or macro behind a global path can replace the local.
+        "let sample = 1; { let _ = sample(); ::ext::import!(); }",
+        "let sample = 1; { sample(); #[allow(unused)] ::ext::import!(); }",
+        # Closures in less common places.
+        "let sample = 1; let run = || |sample: fn()| sample();",
+        "let sample = 1; let run = |n: u8||sample: fn()| sample();",
+        "let sample = 1; let run = { if ok { } |sample: fn()| sample() };",
+        "let sample = 1; let run = 'a: { break 'a |sample: fn()| sample() };",
+        "let sample = 1; let run = 'r#a: { break 'r#a |sample| sample() };",
+        "let sample = 1; let run = 'r#if: { break 'r#if |sample| sample() };",
+        "let sample = 1; run({ if ok { } |sample| sample() });",
+        "let sample = 1; run(#[allow(unused)] |sample: fn()| sample());",
+        "let sample = 1; let run = { #![allow(unused)] |sample: fn()| sample() };",
+        "let sample = 1; let run = { #![allow(unused)] |sample| sample() };",
+        "let mut sample = r#true; sample = crate::sample; sample();",
+        "let mut sample = r#true; sample();",
+        "let sample = 1; let run = match n { _ => |sample: fn()| sample(), };",
+        "let sample = 1; for sample in timers { sample(); }",
+        "let sample = 1; for r#in @ sample in timers { sample(); }",
+        "let sample = 1; bind!(sample); sample();",
+    ],
+)
+def test_clock_shadowing_keeps_timer_checks(edit: str) -> None:
+    after = _SHADOWED.replace("work();", edit)
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", _SHADOWED, after)
+
+
+@pytest.mark.parametrize("setup", ["let jobs = [sample];", "let (jobs, n) = ([sample], 1);"])
+def test_clock_local_keeps_copied_timer(setup: str) -> None:
+    before = _SHADOWED.replace("sample();\nwork", f"{setup}\nwork")
+    after = before.replace("work();", "let main = jobs[0]; main();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "fn run(jobs: [fn(); 1])",
+        "fn run<F: Fn(u8) -> u8>(f: F, (n, jobs): (u8, [fn(); 1]))",
+        "fn run(n: Map<u8, main>, mut jobs: [fn(); 1])",
+    ],
+)
+def test_clock_local_keeps_copied_parameter(header: str) -> None:
+    before = f"{_SHADOWED}\n{header} {{\nidle();\n}}"
+    after = before.replace("idle();", "let main = jobs[0]; main();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+    after = before.replace("idle();", "let main = 1; consume(main);")
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize("setup", ["fn r#if() { sample(); }", "let r#if = || sample();"])
+def test_clock_raw_keyword_names(setup: str) -> None:
+    before = _SHADOWED.replace("work();", f"{setup}\nwork();")
+    after = before.replace("work();", "r#if();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize("unit", ["(a | ", "(| "])
+def test_clock_nested_pipe_growth(unit: str) -> None:
+    def scan(n: int) -> None:
+        source = f"fn main() {{ Instant::now(); let _ = {unit * n}1{')' * n}; }}"
+        assert _clock_sites(_RustView(source))
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
+
+
+def test_clock_local_growth() -> None:
+    def scan(n: int) -> None:
+        lets = "let main = 1; { consume(main); }\n" * n
+        source = f"fn main() {{ Instant::now();\n{lets}}}"
+        assert _clock_sites(_RustView(source)).total() == 2
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
+
+
+def test_clock_chain_growth() -> None:
+    def scan(n: int) -> None:
+        source = "".join(f"fn f{i}() {{ f{i + 1}(); }}\n" for i in range(n))
+        sites = _clock_sites(_RustView(source + f"fn f{n}() {{ Instant::now(); }}"))
+        assert sites.total() == n + 2
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
 
 
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(

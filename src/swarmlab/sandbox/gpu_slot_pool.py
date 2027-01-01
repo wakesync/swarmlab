@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 
+from swarmlab.core.gpu_slots import Group, Slots
 from swarmlab.sandbox import _bounded as bounds
 
 
@@ -166,63 +167,51 @@ class GpuLease:
 class GpuSlotPool:
     def __init__(self, devices: Sequence[GpuDeviceSpec]) -> None:
         self._devices = _validated(devices)
-        self._indices = {d.index for d in self._devices}
+        self._by_index = {d.index: d for d in self._devices}
         self._lock = threading.Lock()
-        self._active: dict[int, GpuLease] = {}
-        self._quarantine: dict[int, str] = {}
-
-    def _free(self, minimum: int) -> list[GpuDeviceSpec]:
-        return [
-            d
-            for d in self._devices
-            if d.index not in self._active
-            and d.index not in self._quarantine
-            and d.vram_mib >= minimum
-        ]
+        self._slots = Slots(tuple((d.index, d.vram_mib) for d in self._devices))
+        self._leases: dict[Group, GpuLease] = {}
 
     def reserve(self, count: int = 1, *, min_vram_mib: int = 0, owner: str = "") -> GpuLease:
         _natural(count, 1)
         _natural(min_vram_mib)
         with self._lock:
-            devices = tuple(self._free(min_vram_mib)[:count])
-            if len(devices) != count:
+            slots, group = self._slots.reserve(count, min_vram_mib)
+            if not group:
                 raise GpuPoolExhausted("no suitable GPU slots")
+            devices = tuple(self._by_index[i] for i in group)
             lease = GpuLease(uuid.uuid4().hex, devices, time.monotonic(), owner)
-            for d in devices:
-                self._active[d.index] = lease
+            self._leases[group] = lease
+            self._slots = slots
             return lease
 
-    def _check(self, lease: GpuLease) -> None:
-        if not lease.devices or any(self._active.get(d.index) is not lease for d in lease.devices):
+    def _check(self, lease: GpuLease) -> Group:
+        group = tuple(d.index for d in lease.devices)
+        if not group or self._leases.get(group) is not lease:
             raise ValueError("unknown, forged or released GPU lease")
+        return group
 
     def release(
         self, lease: GpuLease, *, dirty: bool = False, fault_reason: str | None = None
     ) -> None:
         """Only the original live lease is accepted. Duplicate releases raise ValueError."""
         with self._lock:
-            self._check(lease)
-            for d in lease.devices:
-                if dirty:
-                    self._quarantine[d.index] = fault_reason or "unclean release"
-                del self._active[d.index]
+            group = self._check(lease)
+            self._slots = self._slots.release(group, dirty, fault_reason)
+            del self._leases[group]
 
     def quarantine(self, index: int, reason: str) -> None:
         _natural(index)
         if type(reason) is not str or not reason.isprintable() or not reason.strip():
             raise ValueError("invalid quarantine reason")
         with self._lock:
-            if index not in self._indices:
-                raise ValueError("unknown GPU")
-            self._quarantine[index] = reason.strip()
+            self._slots = self._slots.mark(index, reason)
 
     def clear_quarantine(self, index: int) -> None:
         """Operator only, after reset and hardware validation."""
         _natural(index)
         with self._lock:
-            if index not in self._indices or index in self._active:
-                raise ValueError("unknown or leased GPU")
-            self._quarantine.pop(index, None)
+            self._slots = self._slots.clear(index)
 
     def isolation_env(self, lease: GpuLease) -> dict[str, str]:
         with self._lock:
@@ -250,9 +239,9 @@ class GpuSlotPool:
         with self._lock:
             return dict(
                 gpu_slots=len(self._devices),
-                available_gpu_slots=len(self._free(min_vram_mib)),
-                active_gpu_slots=len(self._active),
-                quarantined_gpu_slots=len(self._quarantine),
-                quarantined_gpus=self._quarantine.copy(),
+                available_gpu_slots=len(self._slots.free(min_vram_mib)),
+                active_gpu_slots=len(self._slots.active),
+                quarantined_gpu_slots=len(self._slots.quarantine),
+                quarantined_gpus=dict(self._slots.quarantine),
                 gpu_devices=[asdict(d) for d in self._devices],
             )

@@ -19,8 +19,10 @@ from swarmlab.cluster import worker_daemon as wd
 from swarmlab.contracts.mission_control import scan_public_payload
 from swarmlab.contracts.public_receipt import (
     PinnedKeyring,
+    PublicWitnessPayload,
     PublicWitnessReceipt,
     canonical_public_receipt_bytes,
+    sign_public_witness_receipt,
     verify_public_witness_receipt,
 )
 from swarmlab.dashboard import StaticExportError, build_public_exhibit
@@ -52,7 +54,8 @@ def _worker(
     *,
     configured: bool = True,
     jailed: bool = True,
-    node: str = "private.example",
+    node: str | None = "private.example",
+    key_id: str = KEY_ID,
 ) -> Generator[tuple[wd.ClusterWorkerDaemon, CreateSpy, dict[str, object]]]:
     with tempfile.TemporaryDirectory(prefix="pub-") as tmp:
         root = Path(tmp)
@@ -73,7 +76,7 @@ def _worker(
             jailed_verify=jailed,
             witness_key_path=_key(root),
             witness_node_alias="node-04" if configured else None,
-            witness_key_id=KEY_ID if configured else None,
+            witness_key_id=key_id if configured else None,
         )
         daemon.start()
         try:
@@ -326,17 +329,175 @@ def test_public_node_exception(monkeypatch: pytest.MonkeyPatch) -> None:
         assert _post(daemon, request)["public_receipt"]
 
 
-def test_private_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("run_id", ["Fp2-NoDe", "Fp2_NoDe", "Node-04"])
+def test_private_run_id(monkeypatch: pytest.MonkeyPatch, run_id: str) -> None:
     with _worker(monkeypatch, node="NODE-04") as (daemon, _, request):
 
         def measured(**fields: object) -> RunReceipt:
-            return RunReceipt.model_validate({**fields, "run_id": "Fp2-NoDe"})
+            return RunReceipt.model_validate({**fields, "run_id": run_id})
 
         monkeypatch.setattr(wd, "RunReceipt", measured)
         reply = _post(daemon, request)
         assert reply.pop("public_receipt") is None
-        assert reply.pop("public_receipt_error") == "signing_failed"
+        assert reply.pop("public_receipt_error") == "private_identifier"
         parse_verify_envelope(reply)
+
+
+HOST = "KiLn-7.internal.example"
+HEX_HOST = "ABCDEF12.internal.example"
+ALIAS_HOST = "Node-04.internal.example"
+
+
+@pytest.mark.parametrize(
+    ("node", "fields", "refused", "accepted"),
+    [
+        # None takes the name from gethostname().
+        (None, ("fact_id", "request_nonce"), ("kiln-7",), ("kiln-8",)),
+        (
+            HOST,
+            ("fact_id", "request_nonce"),
+            ("kiln-7", "KILN_7", "kiln_7_internal-example"),
+            ("kiln7", "kiln-8", "kil-n-7", "internal-example", "example"),
+        ),
+        ("kiln_7", ("fact_id", "request_nonce"), ("kiln-7", "Kiln_7"), ("kiln7",)),
+        ("kiln-7", ("fact_id", "request_nonce"), ("kiln_7",), ("kiln7",)),
+        ("kiln-7.", ("fact_id", "request_nonce"), ("kiln-7",), ("kiln7",)),
+        # Attempt IDs are lowercase hex, so only a hex name can occur in one.
+        (HEX_HOST, ("attempt_public_id",), ("abcdef12",), ("abcdef13",)),
+        # The first label equals the alias and is public, the full name is not.
+        (
+            ALIAS_HOST,
+            ("fact_id", "request_nonce"),
+            ("node-04-internal-example", "NODE_04_internal_EXAMPLE"),
+            ("node-04", "NODE_04", "node-04-internal"),
+        ),
+        ("node-04.", ("fact_id", "request_nonce"), (), ("node-04",)),
+        # Only a whole address is private. ':' cannot occur in a label.
+        ("10.0.0.5", ("fact_id", "request_nonce"), ("10-0-0-5", "10_0_0_5"), ("10", "10-0-0-6")),
+        ("fd00::7", ("fact_id", "request_nonce"), (), ("fd00", "fd00-7")),
+    ],
+)
+def test_host_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    node: str | None,
+    fields: tuple[str, ...],
+    refused: tuple[str, ...],
+    accepted: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(wd.socket, "gethostname", lambda: HOST)
+    with _worker(monkeypatch, node=node) as (daemon, spy, request):
+        assert daemon.node == (node or HOST)
+        resources = _watch_resources(daemon, monkeypatch)
+
+        def change(field: str, value: str) -> dict[str, object]:
+            if field == "request_nonce":
+                return {**request, field: value}
+            return {**request, "public_receipt": {**PUBLIC, field: value}}
+
+        def values(field: str, name: str) -> tuple[str, ...]:
+            pad = "3456789012345678"
+            gap = "" if field == "attempt_public_id" else "-"
+            return (name + gap + pad, pad + gap + name + gap + pad, pad + gap + name)
+
+        for field in fields:
+            for value in (v for name in refused for v in values(field, name)):
+                assert api(daemon, "POST", "/v1/verify", change(field, value)) == (
+                    400,
+                    {"error": "invalid request"},
+                ), value
+        assert not spy.calls
+        for watch in resources:
+            watch.assert_not_called()
+        for field in fields:
+            for name in accepted:
+                value = values(field, name)[1]
+                wire = _post(daemon, change(field, value))["public_receipt"]
+                assert isinstance(wire, str) and value in wire
+
+
+def test_host_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wd.socket, "gethostname", lambda: HOST)
+    for node, key_id in (
+        (None, "key-kiln-7"),
+        (HOST, "kiln-7-key"),
+        (HOST, "key_kiln_7_extra"),
+        ("kiln_7", "key-kiln-7"),
+        (ALIAS_HOST, "key-node-04-internal-example"),
+        ("10.0.0.5", "key-10-0-0-5"),
+        # A short first label can occur in the alias or an ordinary key ID.
+        ("node.internal.example", KEY_ID),
+        ("e.internal.example", KEY_ID),
+        # Only equality with the alias makes a form public.
+        ("node_04", KEY_ID),
+    ):
+        with (
+            pytest.raises(ValueError, match="invalid public Witness identity"),
+            _worker(monkeypatch, node=node, key_id=key_id),
+        ):
+            pytest.fail(f"{node} started with {key_id}")
+    for node, key_id in (
+        (HOST, "key-kiln7-internal"),
+        (ALIAS_HOST, "key-node-04"),
+        ("10.0.0.5", "key-10"),
+        ("fd00::7", "key-fd00"),
+    ):
+        with _worker(monkeypatch, node=node, key_id=key_id) as (daemon, _, _):
+            assert daemon.node == node
+
+
+def test_private_manifest_digest(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _worker(monkeypatch, node=HEX_HOST) as (daemon, spy, request):
+        resources = _watch_resources(daemon, monkeypatch)
+        name = daemon.daemon_id
+        for digest in (name * 2, name + "0" * 32, "0" * 16 + name + "0" * 16, "0" * 32 + name):
+            request["public_receipt"] = {**PUBLIC, "dvr_manifest_sha256": digest}
+            assert api(daemon, "POST", "/v1/verify", request) == (400, {"error": "invalid request"})
+        assert not spy.calls
+        for watch in resources:
+            watch.assert_not_called()
+        # Digests may contain a hex node name by chance.
+        request["public_receipt"] = {**PUBLIC, "dvr_manifest_sha256": "abcdef12" * 8}
+        assert _post(daemon, request)["public_receipt"]
+
+
+def test_finished_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _worker(monkeypatch, node=HOST) as (daemon, _, request):
+        for change in (
+            {"fact_id": "fact-on-kiln_7"},
+            {"request_nonce": "fresh-challenge-kiln-7"},
+            {"dvr_manifest_sha256": daemon.daemon_id * 2},
+        ):
+
+            def changed(
+                payload: PublicWitnessPayload,
+                *,
+                seed: bytes,
+                key_id: str,
+                update: dict[str, str] = change,
+            ) -> PublicWitnessReceipt:
+                return sign_public_witness_receipt(
+                    payload.model_copy(update=update), seed=seed, key_id=key_id
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(wd, "sign_public_witness_receipt", changed)
+                reply = _post(daemon, request)
+            assert reply.pop("public_receipt") is None
+            assert reply.pop("public_receipt_error") == "private_identifier"
+            parse_verify_envelope(reply)
+        assert _post(daemon, request)["public_receipt"]
+
+
+def test_host_names_without_public_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    for node, configured in ((HOST, True), ("e.internal.example", False)):
+        with _worker(monkeypatch, node=node, configured=configured) as (daemon, _, request):
+            del request["public_receipt"]
+            request["request_nonce"] = "fresh-challenge-kiln-7-" + daemon.daemon_id
+            reply = _post(daemon, request)
+            parse_verify_envelope(reply)
+            assert reply["node"] == node and not {"public_receipt", "public_receipt_error"} & set(
+                reply
+            )
 
 
 def test_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

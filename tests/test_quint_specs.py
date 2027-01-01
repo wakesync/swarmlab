@@ -28,6 +28,8 @@ SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "gpu_slot_pool_lifecycle",
+    "referee_two_gate",
     "map_elites_archive",
     "task_ownership",
     "harness_turns",
@@ -98,6 +100,18 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample gpu_slot_pool_lifecycle inv_reserve step=reuseDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_refusal step=partial seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_release step=splitLease seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_teardown step=forgetDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_quarantine step=skipActive seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_clear step=clearLive seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_two_gate step=uncertain seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_disabled step=forceDisabled seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_single step=dropStop seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_minimums step=early seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_advisory step=trustBench seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_streak step=resetIgnored seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",
@@ -194,6 +208,8 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {FLEET} inv_strict_jail_precedence step=buggyMaskStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_no_double_reader_close step=buggyCloseStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_stopped_clean step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUnownedCloseStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUncountedCloseStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_capacity step=buggyCapacityStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_binding step=buggyBindingStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_independence step=buggyIndependenceStep seed=35 exit=1",
@@ -208,6 +224,10 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {RLVR} inv_shutdown_drained step=buggyStopStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyOverbookStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggySelfGradeStep seed=35 exit=1",
         f"PASS counterexample {ENV} inv_one_rpc step=unlocked seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=closing seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=thaw seed=35 exit=1",
@@ -219,6 +239,10 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_at_most_one_launch step=retryLaunchStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_no_release_after_commit step=refundCommittedStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_capacity_accounting step=leakSlotStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_deadlines step=extendDeadlineStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_bounded_tokens_and_debt step=buggyLogicalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_unique_runnable_owner step=buggyDualOwnerStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyStaleThawStep seed=35 exit=1",
