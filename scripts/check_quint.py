@@ -931,8 +931,11 @@ DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 
 def check(quint: str, jobs: int = DEFAULT_JOBS) -> int:
     try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
             return run_checks(quint, pool)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     except Exception as exc:
         print(f"FAIL running Quint: {exc}", file=sys.stderr)
         return 1
@@ -971,7 +974,10 @@ def run_checks(quint: str, pool: ThreadPoolExecutor) -> int:
             [*simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses]
             for model, (invariants, witnesses) in FIXED.items()
         )
-        yield run(next(commands))
+        first = next(commands, None)
+        if first is None:
+            return
+        yield run(first)
         yield from pool.map(run, commands)
 
     for (model, (invariants, witnesses)), proc in zip(FIXED.items(), simulations(), strict=True):

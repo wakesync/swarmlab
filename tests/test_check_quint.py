@@ -43,14 +43,35 @@ def success(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
 def test_order_and_count(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    second = Event()
+    models = list(q.FIXED)
+    second_typecheck = Event()
+    second_fixed = Event()
+    second_control = Event()
+    control_0 = (q.CONTROLS[0][0], f"--step={q.CONTROLS[0][1]}", f"--seed={q.CONTROLS[0][2]}")
+    control_1 = (q.CONTROLS[1][0], f"--step={q.CONTROLS[1][1]}", f"--seed={q.CONTROLS[1][2]}")
 
     def reordered(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
         if args[0] == "typecheck":
             if Path(args[1]).name == SPECS[0].name:
-                assert second.wait(5)
+                assert second_typecheck.wait(5)
             elif Path(args[1]).name == SPECS[1].name:
-                second.set()
+                second_typecheck.set()
+        elif args[0] == "run" and "--witnesses" in args:
+            model = Path(args[1]).stem
+            if model == models[1]:
+                assert second_fixed.wait(5)
+            elif model == models[2]:
+                second_fixed.set()
+        elif args[0] == "run":
+            key = (
+                Path(args[1]).stem,
+                next(arg for arg in args if arg.startswith("--step=")),
+                next(arg for arg in args if arg.startswith("--seed=")),
+            )
+            if key == control_0:
+                assert second_control.wait(5)
+            elif key == control_1:
+                second_control.set()
         return success(quint, *args)
 
     invoke = Mock(side_effect=reordered)
@@ -99,9 +120,17 @@ def test_invalid_jobs(monkeypatch: pytest.MonkeyPatch, value: str, cli: bool) ->
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("args,expected", [([], 3), (["--jobs", "1"], 1)])
-def test_jobs(monkeypatch: pytest.MonkeyPatch, args: list[str], expected: int) -> None:
-    monkeypatch.setenv("SWARMLAB_QUINT_JOBS", "3")
+@pytest.mark.parametrize(
+    "env_value,args,expected",
+    [(None, [], q.DEFAULT_JOBS), ("3", [], 3), ("3", ["--jobs", "1"], 1)],
+)
+def test_jobs(
+    monkeypatch: pytest.MonkeyPatch, env_value: str | None, args: list[str], expected: int
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("SWARMLAB_QUINT_JOBS", raising=False)
+    else:
+        monkeypatch.setenv("SWARMLAB_QUINT_JOBS", env_value)
     monkeypatch.setattr(sys, "argv", ["check", *args])
     monkeypatch.setattr(q.shutil, "which", Mock(return_value="quint"))
     check = Mock(return_value=0)
