@@ -1318,3 +1318,59 @@ def test_split_room_charges_only_final_competitors(
         "a": 0,
         "b": 0,
     }
+
+
+def dispatch_trace(sup: PortfolioSupervisor, count: int, room: PoolHeadroom) -> list[str]:
+    trace: list[str] = []
+    for _ in range(count):
+        tick = sup.tick(2, headroom=room)
+        trace.append("".join(slot.hill_id for slot in tick.dispatched_slots))
+        for slot in tick.dispatched_slots:
+            assert sup.release_slot(slot.hill_id, dispatch_id=slot.dispatch_id)
+    return trace
+
+
+@pytest.mark.parametrize("cap", ["max", "tier", "disjoint"])
+def test_scarce_slot_goes_only_to_eligible_peers(cap: str) -> None:
+    workers = registry(1 if cap == "disjoint" else 2)
+    workers.register(WorkerRecord("g", "http://g", "gpu", max_slots=8), now=1)
+    sup = PortfolioSupervisor(workers, noop)
+    for k, p in [("x", 5), ("z", 1)]:
+        sup.register_hill(HillSpec(k, k, "cpu", priority=p))
+    sup.register_hill(
+        HillSpec(
+            "y",
+            "y",
+            "gpu" if cap == "disjoint" else "cpu",
+            priority=100,
+            recent_improvements=16,
+            max_slots=1 if cap == "max" else 8,
+            inference_tier="any" if cap == "max" else "oss",
+        )
+    )
+    trace = dispatch_trace(sup, 3000, PoolHeadroom(5, 1))
+    assert [trace.count(k) for k in ("xy", "yz")] == [2500, 500]
+    assert max(map(len, "".join(t.replace("y", "") for t in trace).split("z"))) == (
+        5 if cap == "disjoint" else 6
+    )
+    if cap == "disjoint":
+        other = PortfolioSupervisor(registry(), noop)
+        for k in "xz":
+            other.register_hill(sup.get_hill(k))
+        assert [t.replace("y", "") for t in trace] == dispatch_trace(
+            other, 3000, PoolHeadroom(5, 1)
+        )
+
+
+def test_bridge_only_shares_slots_it_can_reach() -> None:
+    workers = WorkerRegistry()
+    for w, t in [("w1", "13"), ("w2", "23")]:
+        workers.register(
+            WorkerRecord(w, "http://" + w, "cpu", tags=frozenset(t), max_slots=1), now=1
+        )
+    sup = PortfolioSupervisor(workers, noop)
+    for k, p, tag in [("a", 5, "1"), ("b", 1, "1"), ("c", 1, "3"), ("d", 100, "2")]:
+        sup.register_hill(HillSpec(k, k, "cpu", frozenset(tag), priority=p))
+    trace = dispatch_trace(sup, 4000, ROOM)
+    assert [trace.count(k) for k in ("ad", "bd", "cd")] == [2858, 571, 571]
+    assert max(map(len, "".join(t[0] for t in trace).split("b"))) == 7

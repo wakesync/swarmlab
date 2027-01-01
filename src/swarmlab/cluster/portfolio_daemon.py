@@ -1132,12 +1132,73 @@ class PortfolioSupervisor:
         slots = MAX_TRACKED_SLOTS - sum(self._slots.values())
         return max(0, min(slots, free // len(json.dumps(rows))))
 
+    def _charge_locked(
+        self,
+        plan: AllocationPlan,
+        limits: Sequence[int],
+        successes: Counter[str],
+    ) -> None:
+        """Map interchangeable launches to minimums, then earliest grants per hill.
+
+        This charges the prefix a smaller successful batch would have used,
+        independent of worker order after shifts. Never let a wholly failed
+        offer accrue a backlog. Hills without an offer still compete.
+        """
+        offered = Counter(plan.credit_grants)
+        served: Counter[str] = Counter()
+        for k, n in offered.items():
+            minimum = plan.slots_by_hill[k] - n
+            served[k] = max(0, successes[k] - minimum)
+
+        # Collect successful indices once, not once per group.
+        owner = {k: i for i, group in enumerate(plan.credit_groups) for k in group}
+        indices: list[list[int]] = [[] for _ in plan.credit_groups]
+        left = served.copy()
+        for index, k in enumerate(plan.credit_grants):
+            if k in owner and left[k]:
+                indices[owner[k]].append(index)
+                left[k] -= 1
+
+        for group, limit, wins in zip(plan.credit_groups, limits, indices, strict=True):
+            if not wins:
+                continue
+            eligible = {
+                k: v
+                for k, v in group.items()
+                if (k not in offered or served[k]) and (not plan.slots_by_hill[k] or successes[k])
+            }
+            weight = sum(eligible.values())
+            # Membership only shrinks. Integrate the per-weight entitlement
+            # until each hill's cutoff instead of visiting all peers per grant.
+            pos = 0
+            rate = 0
+            scale = CREDIT_UNIT**2
+            for k in sorted(eligible, key=plan.credit_until.__getitem__):
+                start = pos
+                while pos < len(wins) and wins[pos] < plan.credit_until[k]:
+                    pos += 1
+                # Round the rate up by <1/scale. Even 16384 grants contribute
+                # less than one fixed-point unit of error per hill.
+                rate += ((pos - start) * CREDIT_UNIT * scale + weight - 1) // weight
+                weight -= eligible[k]
+                if pos and k in self._pending_credit:
+                    due = rate * eligible[k] // scale
+                    old = max(-limit, min(limit, self._credit.get(k, 0)))
+                    balance = old + due - served[k] * CREDIT_UNIT
+                    self._credit[k] = max(-limit, min(limit, balance))
+
     def tick(
         self,
         now: float | None = None,
         *,
         headroom: PoolHeadroom | RouterHeadroomSnapshot | None = None,
     ) -> SupervisorTickResult:
+        """Balance successful dispatch counts, not time spent holding slots.
+
+        A failing launch may cost an empty tick on every retry until the
+        circuit opens. Partly overlapping workers can transmit competition:
+        a bridge hill can claim a share on either side, not a fixed quota.
+        """
         with self._ticks:
             if self.poller:
                 self.poller.poll(now)
@@ -1202,10 +1263,7 @@ class PortfolioSupervisor:
                 tick_num = self._tick_seq
                 batch: list[DispatchedSlot] = []
                 limits = [credit_limit(group, self._hills) for group in plan.credit_groups]
-                phase_two: set[str] = set()
-                offered: set[str] = set()
                 for h, placements in sorted(plan.assignments.items()):
-                    minimum = self._hills[h].remaining_min_slots
                     for w, n in sorted(placements.items()):
                         if not n:
                             continue
@@ -1221,11 +1279,6 @@ class PortfolioSupervisor:
                             self._dispatch_seq += 1
                             did = f"d-{tick_num}-{self._dispatch_seq}"
                             self._reservations[did] = (h, w, snap.epoch)
-                            if minimum:
-                                minimum -= 1
-                            else:
-                                phase_two.add(did)
-                                offered.add(h)
                             batch.append(
                                 DispatchedSlot(
                                     h,
@@ -1241,7 +1294,7 @@ class PortfolioSupervisor:
             sent: list[Dispatch] = []
             sent_slots: list[DispatchedSlot] = []
             errors: list[str] = []
-            served: Counter[str] = Counter()
+            successes: Counter[str] = Counter()
             processed = 0
             try:
                 for item in batch:
@@ -1274,11 +1327,8 @@ class PortfolioSupervisor:
                     else:
                         # A dispatcher may release its reservation before returning.
                         with self._lock:
-                            if (
-                                item.dispatch_id in phase_two
-                                and item.dispatch_id in self._reservations
-                            ):
-                                served[item.hill_id] += 1
+                            if item.dispatch_id in self._reservations:
+                                successes[item.hill_id] += 1
                         sent.append((item.hill_id, item.worker_id, item.url))
                         sent_slots.append(item)
                         processed += 1
@@ -1286,20 +1336,7 @@ class PortfolioSupervisor:
                 with self._lock:
                     # Charge the actual batch once, including a successful prefix
                     # before interruption. Never charge a discarded room-split plan.
-                    for group, limit in zip(plan.credit_groups, limits, strict=True):
-                        total = sum(served[k] for k in group)
-                        if not total:
-                            continue
-                        # An offered hill with no live dispatch cannot build a
-                        # backlog against its peers. Renormalize without it.
-                        eligible = {k: v for k, v in group.items() if k not in offered or served[k]}
-                        weight = sum(eligible.values())
-                        for k, share in eligible.items():
-                            if k in self._pending_credit:
-                                due = total * CREDIT_UNIT * share // weight
-                                old = max(-limit, min(limit, self._credit.get(k, 0)))
-                                balance = old + due - served[k] * CREDIT_UNIT
-                                self._credit[k] = max(-limit, min(limit, balance))
+                    self._charge_locked(plan, limits, successes)
                     self._pending_credit.clear()
                     if processed < len(batch):
                         for pending_item in batch[processed:]:

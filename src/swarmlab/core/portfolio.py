@@ -375,6 +375,12 @@ class AllocationPlan:
     capped_by_inference: bool
     # Fixed-point score fractions for charging successful phase-two dispatches.
     credit_groups: tuple[Mapping[str, int], ...] = field(default=(), compare=False, repr=False)
+    # Phase-two winners in order. A member can share grants with zero-based
+    # index < its cutoff. This takes O(hills + grants), not O(hills * grants).
+    credit_grants: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    credit_until: Mapping[str, int] = field(
+        default_factory=lambda: _FrozenMapping[str, int]({}), compare=False, repr=False
+    )
 
 
 def _compare_hills(a: HillSpec, b: HillSpec) -> int:
@@ -547,13 +553,13 @@ def _try_assign_one_slot(
     assignments: dict[str, dict[str, int]],
     worker_to_hills: dict[str, dict[str, int]],
     spread_context: _SpreadContext | None,
-) -> bool:
-    """Grant +1 slot to ``hill_id`` via augmenting-path matching if feasible."""
+) -> str | None:
+    """Grant +1 slot to ``hill_id`` and return the sink, or None if infeasible."""
     path = _find_augmenting_path(
         hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_context
     )
     if path is None:
-        return False
+        return None
 
     for idx, (cur_hill, next_worker) in enumerate(path):
         if idx > 0:
@@ -572,7 +578,7 @@ def _try_assign_one_slot(
 
     sink_worker = path[-1][1]
     worker_remaining[sink_worker] -= 1
-    return True
+    return sink_worker
 
 
 CREDIT_UNIT = 100_000_000_000
@@ -645,11 +651,24 @@ def _credit_groups(
     compute = {h.hill_id: root(h.hill_id) for h in contenders}
 
     def link_if_scarce(members: list[HillSpec], cap: int) -> None:
-        demand: dict[str, int] = {}
+        # Each cut charges selected fixed tiers at their capacity and
+        # bounds the rest by compute. A tier with excess compute must not
+        # turn a slack total into a shared bottleneck.
+        demand: dict[str, dict[str, int]] = {}
         for h in members:
-            r = compute[h.hill_id]
-            demand[r] = demand.get(r, 0) + h.remaining_max_slots - allocated[h.hill_id]
-        if sum(min(room[r], n) for r, n in demand.items()) > cap:
+            by_tier = demand.setdefault(compute[h.hill_id], {})
+            t = h.inference_tier
+            by_tier[t] = by_tier.get(t, 0) + h.remaining_max_slots - allocated[h.hill_id]
+        bound = sum(min(room[r], sum(d.values())) for r, d in demand.items())
+        if len({h.inference_tier for h in members}) > 1:
+            for cut in ({"frontier"}, {"oss"}, {"frontier", "oss"}):
+                fixed = (frontier if "frontier" in cut else 0) + (oss if "oss" in cut else 0)
+                rest = sum(
+                    min(room[r], sum(n for tier, n in d.items() if tier not in cut))
+                    for r, d in demand.items()
+                )
+                bound = min(bound, fixed + rest)
+        if bound > cap:
             for h in members[1:]:
                 parent[root(h.hill_id)] = root(members[0].hill_id)
 
@@ -839,21 +858,60 @@ def allocate_portfolio(
         diff = midpoint(a) * b.score_numerator - midpoint(b) * a.score_numerator
         return diff or _compare_hills(a, b)
 
+    grants: list[str] = []
+    until: dict[str, int] = {}
+    eligible = {k for group in groups for k in group}
+    # Compress identical worker sets once. A hill's outgoing edges alone
+    # determine whether a free sink is reachable, even behind a shift.
+    classes: dict[tuple[str, ...], list[str]] = {}
+    for k in sorted(eligible):
+        classes.setdefault(matching_by_hill[k], []).append(k)
+
     queue = sorted(contenders, key=cmp_to_key(compare), reverse=True)
     while queue and frontier_used + oss_used + any_used < total_cap:
         hill = queue.pop()
         next_usage = inference(hill)
-        if next_usage is None or not _try_assign_one_slot(
+        if next_usage is None:
+            continue
+        sink = _try_assign_one_slot(
             hill.hill_id,
             matching_by_hill,
             worker_remaining,
             assignments,
             worker_to_hills,
             spread_context,
-        ):
+        )
+        if sink is None:
             continue
         frontier_used, oss_used, any_used = next_usage
         allocated[hill.hill_id] += 1
+        grants.append(hill.hill_id)
+        if allocated[hill.hill_id] == hill.remaining_max_slots and hill.hill_id in eligible:
+            until[hill.hill_id] = len(grants)
+            eligible.remove(hill.hill_id)
+        if (hill.inference_tier == "frontier" and frontier_used == frontier_cap) or (
+            hill.inference_tier == "oss" and oss_used == oss_cap
+        ):
+            for k in tuple(eligible):
+                if by_id[k].inference_tier == hill.inference_tier:
+                    until[k] = len(grants)
+                    eligible.remove(k)
+        # While the sink has room, all shifted hills still reach it along
+        # their new assignments. Only saturation can close a former path.
+        if not worker_remaining[sink] and frontier_used + oss_used + any_used < total_cap:
+            for members in classes.values():
+                first = next((k for k in members if k in eligible), None)
+                if (
+                    first is not None
+                    and _find_augmenting_path(
+                        first, matching_by_hill, worker_remaining, worker_to_hills
+                    )
+                    is None
+                ):
+                    for k in members:
+                        if k in eligible:
+                            until[k] = len(grants)
+                            eligible.remove(k)
         if allocated[hill.hill_id] < hill.remaining_max_slots:
             lo, hi = 0, len(queue)
             while lo < hi:
@@ -863,6 +921,9 @@ def allocate_portfolio(
                 else:
                     hi = mid
             queue.insert(lo, hill)
+
+    for k in sorted(eligible):
+        until[k] = len(grants)
 
     capped_by_inference = any(
         allocated[hill.hill_id] < hill.remaining_max_slots
@@ -897,4 +958,6 @@ def allocate_portfolio(
         available_compute_by_hardware=_FrozenMapping(available_compute_by_hardware),
         capped_by_inference=capped_by_inference,
         credit_groups=groups,
+        credit_grants=tuple(grants),
+        credit_until=_FrozenMapping(dict(sorted(until.items()))),
     )
