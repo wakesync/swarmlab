@@ -25,6 +25,8 @@ from tempfile import TemporaryDirectory
 from typing import Any, NoReturn, cast
 
 PACK = Path(__file__).resolve().parents[3] / "problems/oss-ticket-pack-v1"
+# Exact lock bytes, checked by scripts/spec_lock.py: a fixture and the lock cannot drift together.
+LOCK_SHA256 = "438b4ef00a2933e73ff73d29bc8598f56f2017aa7d802a3ac2d3413e5a644b5a"
 TRAIN = ("query", "release", "settings", "backoff", "records", "patcher", "routes", "chunks")
 HELD_OUT = ("ledger", "window", "calendar_run", "pointer")
 _MAX_FILE_BYTES = 1024 * 1024
@@ -390,7 +392,10 @@ def _load(ticket_id: str) -> dict[str, bytes]:
     ):
         raise ValueError("missing or symlinked pack entry")
     pack_root = PACK.resolve()
-    raw_lock: object = _strict_json(_read_regular(lock))
+    lock_bytes = _read_regular(lock)
+    if hashlib.sha256(lock_bytes).hexdigest() != LOCK_SHA256:
+        raise ValueError("lock.json digest mismatch")
+    raw_lock: object = _strict_json(lock_bytes)
     if not isinstance(raw_lock, dict):
         raise ValueError("malformed lock.json")
     raw_hashes = cast(dict[str, object], raw_lock).get("sha256")

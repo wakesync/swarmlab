@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import os
 import subprocess
 import traceback
 from pathlib import Path
@@ -295,14 +295,12 @@ def test_canaries(receipt: PublicWitnessReceipt, monkeypatch: pytest.MonkeyPatch
 def test_noble(receipt: PublicWitnessReceipt) -> None:
     # Parity for honestly generated signatures only: Python's cofactorless and
     # Noble's cofactored verification equations can differ on torsion inputs.
-    if shutil.which("node") is None:
-        pytest.skip("Node.js not installed")
-    module = (
-        Path.home()
-        / ".moltbot/projects/swarmlab-orch/web-mc-v1/node_modules/@noble/curves/ed25519.js"
-    )
-    if not module.is_file():
-        pytest.skip("optional local noble curves not installed")
+    configured = os.environ.get("SWARMLAB_NOBLE_ED25519_JS")
+    modules = Path(__file__).resolve().parents[1] / ".smithers" / "node_modules"
+    if not configured and not os.environ.get("CI") and not modules.exists():
+        pytest.skip("Install Smithers dependencies or set SWARMLAB_NOBLE_ED25519_JS")
+    module = Path(configured) if configured else modules / "@noble/curves/ed25519.js"
+    module = module.resolve(strict=True)
     script = r"""
     import assert from 'node:assert/strict';
     import {readFileSync} from 'node:fs';

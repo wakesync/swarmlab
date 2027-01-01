@@ -1,0 +1,149 @@
+{
+  "adapter_subreaper_lifecycle": [
+    "src/swarmlab/core/adapter_subreaper.py",
+    "src/swarmlab/harness/_subreaper.py",
+    "src/swarmlab/harness/model_adapter.py"
+  ],
+  "cluster_coordinator_lifecycle": [
+    "src/swarmlab/cluster/board.py",
+    "src/swarmlab/cluster/coordinator.py",
+    "src/swarmlab/cluster/fleet_board.py",
+    "src/swarmlab/cluster/fleet_budget.py",
+    "src/swarmlab/core/cluster_coordinator.py"
+  ],
+  "dm_thin_storage": [
+    "src/swarmlab/core/thin_storage.py",
+    "src/swarmlab/sandbox/thin_storage.py"
+  ],
+  "durable_recovery": [
+    "src/swarmlab/cluster/recovery_bundle.py",
+    "src/swarmlab/cluster/resume.py",
+    "src/swarmlab/core/durable_recovery.py"
+  ],
+  "firecracker_hibernation_adapter": [
+    "src/swarmlab/sandbox/firecracker.py",
+    "src/swarmlab/sandbox/hibernation_adapter.py",
+    "tests/test_hibernation_adapter.py"
+  ],
+  "firecracker_thin_handoff": [
+    "src/swarmlab/cluster/worker_daemon.py",
+    "src/swarmlab/core/firecracker_thin_handoff.py",
+    "src/swarmlab/core/thin_storage.py",
+    "src/swarmlab/sandbox/firecracker.py",
+    "src/swarmlab/sandbox/hibernation_adapter.py",
+    "src/swarmlab/sandbox/thin_storage.py"
+  ],
+  "fleet_runner_lifecycle": [
+    "src/swarmlab/cluster/fleet_runner.py",
+    "src/swarmlab/cluster/witness_admission.py",
+    "src/swarmlab/contracts/ledger_db.py",
+    "src/swarmlab/core/fleet_runner.py",
+    "src/swarmlab/harness/live_agent.py"
+  ],
+  "gateway_lease_lifecycle": [
+    "src/swarmlab/cluster/gateway_lease.py",
+    "src/swarmlab/core/gateway_lease.py"
+  ],
+  "harness_grounding_lifecycle": [
+    "src/swarmlab/core/harness_grounding.py",
+    "src/swarmlab/harness/grounding.py",
+    "src/swarmlab/harness/rlvr_pilot.py",
+    "src/swarmlab/harness/scrub.py",
+    "src/swarmlab/harness/trajectories.py"
+  ],
+  "harness_turns": [
+    "src/swarmlab/core/harness_turns.py",
+    "src/swarmlab/harness/arena.py",
+    "src/swarmlab/harness/loop.py"
+  ],
+  "inference_gateway_lifecycle": [
+    "src/swarmlab/cluster/inference_gateway.py",
+    "src/swarmlab/cluster/turn_router.py",
+    "src/swarmlab/core/inference_gateway.py"
+  ],
+  "jobticket_lifecycle": [
+    "src/swarmlab/cluster/redemption.py",
+    "src/swarmlab/cluster/ticket_issuer.py",
+    "src/swarmlab/cluster/worker_ticket.py",
+    "src/swarmlab/core/jobticket.py",
+    "tests/test_itf_jobticket.py"
+  ],
+  "live_gate_lifecycle": [
+    "src/swarmlab/cluster/fleet_runner.py",
+    "src/swarmlab/cluster/live_gate.py",
+    "src/swarmlab/core/live_gate.py"
+  ],
+  "map_elites_archive": [
+    "src/swarmlab/core/map_elites.py",
+    "tests/test_itf_map_elites.py"
+  ],
+  "multi_host_witness_quorum": [
+    "src/swarmlab/cluster/witness_admission.py",
+    "src/swarmlab/cluster/witness_quorum_audit.py",
+    "src/swarmlab/core/multi_host_witness_quorum.py",
+    "src/swarmlab/mcp/witness.py"
+  ],
+  "relay_lineage": [
+    "src/swarmlab/core/relay.py",
+    "tests/test_relay_itf.py"
+  ],
+  "rlvr_env_protocol": [
+    "src/swarmlab/core/rlvr_env.py",
+    "src/swarmlab/rlvr/env_server.py"
+  ],
+  "rlvr_session_lifecycle": [
+    "src/swarmlab/core/rlvr_session.py",
+    "src/swarmlab/rlvr/env_server.py"
+  ],
+  "sandbox_execution": [
+    "src/swarmlab/core/sandbox_witness.py",
+    "src/swarmlab/sandbox/docker.py",
+    "src/swarmlab/sandbox/local.py",
+    "src/swarmlab/sandbox/protocol.py"
+  ],
+  "srps_harness_rsi_lifecycle": [
+    "src/swarmlab/contracts/publication.py",
+    "src/swarmlab/contracts/research_ticket.py",
+    "src/swarmlab/core/srps_harness_rsi.py",
+    "src/swarmlab/rsi/harness_rsi.py",
+    "src/swarmlab/rsi/promotion_gate.py",
+    "src/swarmlab/rsi/promotion_ledger.py",
+    "src/swarmlab/rsi/rollback_guard.py",
+    "src/swarmlab/telemetry/research_pub_verifier.py"
+  ],
+  "task_ownership": [
+    "src/swarmlab/core/task_ownership.py",
+    "src/swarmlab/harness/board.py"
+  ],
+  "ticket_issuer_outbox_lifecycle": [
+    "src/swarmlab/cluster/evidence_outbox.py",
+    "src/swarmlab/cluster/redemption.py",
+    "src/swarmlab/cluster/supervisor.py",
+    "src/swarmlab/cluster/ticket_issuer.py",
+    "src/swarmlab/cluster/ticket_issuer_http.py",
+    "src/swarmlab/cluster/ticket_verify.py",
+    "src/swarmlab/cluster/worker_ticket.py",
+    "src/swarmlab/core/ticket_issuer_outbox.py",
+    "tests/test_itf_ticket_issuer_outbox.py",
+    "tests/test_ticket_recovery_regressions.py"
+  ],
+  "v2_network_grants": [
+    "src/swarmlab/core/network_grants.py",
+    "src/swarmlab/sandbox/network_pep.py"
+  ],
+  "vm_hibernation_lifecycle": [
+    "src/swarmlab/cluster/hibernation.py",
+    "src/swarmlab/cluster/worker_daemon.py",
+    "src/swarmlab/core/hibernation.py",
+    "tests/test_hibernation_runtime.py"
+  ],
+  "witness_attempt": [
+    "src/swarmlab/core/sandbox_witness.py",
+    "src/swarmlab/sandbox/witness.py"
+  ],
+  "worker_witness_pool": [
+    "src/swarmlab/cluster/fleet_runner.py",
+    "src/swarmlab/cluster/worker_daemon.py",
+    "src/swarmlab/core/witness_pool.py"
+  ]
+}

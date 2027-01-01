@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/relay.py, tests/test_relay_itf.py
-// last_checked_digest: 15067978982f63f7bea5d5ba6898949f08299caab49d62408309332c7c6741cf
+// last_checked_digest: a2069a1a1f802fb4ab09372c4a2c5a5cec41bebf837e1692a8fa9b6df4df82ce
 // Maximize, base 7, problem 1, floor 2, noise delta 1. Digest abstracted by pair.
 module relay_lineage {
  type Candidate = {id:int,pass:bool,secure:bool,evidence:int,problem:int,base:int}

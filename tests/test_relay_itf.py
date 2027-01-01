@@ -8,8 +8,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from swarmlab.cluster.worker_daemon import _Create
 from swarmlab.contracts import (
     EvidenceLevel,
@@ -34,7 +32,12 @@ from swarmlab.harness.live_agent import (
 )
 
 SPEC = Path("specs/quint/relay_lineage.qnt")
-pytestmark = pytest.mark.skipif(not shutil.which("quint"), reason="requires quint")
+
+
+def quint() -> str:
+    program = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    assert program, "Quint is required for relay conformance"
+    return program
 
 
 def patch_text(number: int) -> str:
@@ -184,7 +187,7 @@ def decode(obj: dict[str, Any]) -> Any:
 def test_quint_to_python(tmp_path: Path) -> None:
     subprocess.run(
         [
-            "quint",
+            quint(),
             "run",
             str(SPEC),
             "--invariant=safety",
@@ -260,4 +263,4 @@ def test_python_to_quint(tmp_path: Path) -> None:
         run += f".then(advance({fault},{gain},{mode})).expect({checks} and s.score == {score} and s.stalls == {state.stalls} and s.ledger == {ledger} and safety)"
     spec = tmp_path / SPEC.name
     spec.write_text(SPEC.read_text().rstrip()[:-1] + run + "\n}\n")
-    subprocess.run(["quint", "test", str(spec)], check=True, timeout=60)
+    subprocess.run([quint(), "test", str(spec)], check=True, timeout=60)

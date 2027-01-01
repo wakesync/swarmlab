@@ -2,7 +2,9 @@
 
 The time to verify a FlashProve proof fell from **2.102728 s to 0.939757 s**, a factor of 2.2375. The next candidate, wave 6b, was noise.
 
-The start of that range is a baseline of Dec 29 on an older worker build. It was not rerun next to the final patch. The seven paired steps alone multiply to 2.0167x, starting from patch `60f7f2e0`.
+The start of that range is a baseline of Dec 29 on an older worker build. It was not rerun next to the final patch. The seven paired steps alone multiply to 2.0168x, starting from patch `60f7f2e0`.
+
+**Evidence tier: `LIMITED`.** This applies to all 17 envelopes, wave 6b included. See [Evidence tier](#evidence-tier).
 
 ## Method
 
@@ -45,6 +47,16 @@ An earlier candidate, `cacefe89`, changed only memory allocation and was also ne
 Every run verified 3 honest proofs, matched the original verifier on 3 cases and rejected 372 to 374 altered proofs. The contract requires at least 300. The count varies because one probe depends on fresh random keys.
 
 These checks do not prove that the patches are correct for every input.
+
+## Evidence tier
+
+These runs are `LIMITED` (level 2 on a scale of 0 to 4), not `VERIFIED_ORACLE`:
+
+- **No Surface C evidence.** The Witness did not replay hostile controls next to these runs, so no envelope carries a signed hostile attestation. The altered proofs above are a check inside the benchmark and do not replace that.
+- **No key pinned in advance.** The public keys below were not independently pinned or published before the runs.
+- **No signature that a reader can check.** The envelopes are signed, but these copies lack names that the signatures cover.
+
+A higher tier needs new runs with Surface C replays. Editing these receipts cannot raise it.
 
 ## Envelopes
 
