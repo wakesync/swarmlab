@@ -36,7 +36,6 @@ from swarmlab.cluster.registry import (
     parse_worker_build_sha,
 )
 from swarmlab.core.portfolio import (
-    CREDIT_LIMIT,
     CREDIT_UNIT,
     AllocationPlan,
     HillSpec,
@@ -1124,10 +1123,7 @@ class PortfolioSupervisor:
             {worker: daemon},
             {worker: epoch},
         ]
-        used = (
-            len(json.dumps(self._state_locked(diagnostics=False, reserve_credit=True)))
-            + self._extra_bytes
-        )
+        used = len(json.dumps(self._state_locked(diagnostics=False))) + self._extra_bytes
         free = MAX_STATE_BYTES - STATE_SPARE_BYTES - used
         slots = MAX_TRACKED_SLOTS - sum(self._slots.values())
         return max(0, min(slots, free // len(json.dumps(rows))))
@@ -1357,18 +1353,12 @@ class PortfolioSupervisor:
                 dispatched_slots=tuple(sent_slots),
             )
 
-    def _state_locked(
-        self, *, diagnostics: bool, reserve_credit: bool = False
-    ) -> dict[str, object]:
+    def _state_locked(self, *, diagnostics: bool) -> dict[str, object]:
         hills = self._hills.values()
         if not diagnostics:
             hills = [_replace(h, recent_stderr_tails=(), backpressure_reason="") for h in hills]
         return {
             "version": 1,
-            # Charge the longest possible balance before releasing the lock for dispatch.
-            "fair_credit": {
-                k: -CREDIT_LIMIT if reserve_credit else self._credit.get(k, 0) for k in self._hills
-            },
             "hills": [dict(asdict(h), required_tags=sorted(h.required_tags)) for h in hills],
             "slots": [
                 [h, w, n, ep]
@@ -1408,17 +1398,8 @@ class PortfolioSupervisor:
         size = len(json.dumps(dict(extra), allow_nan=False))
         before = len(json.dumps(dict(previous), allow_nan=False))
         with self._lock:
-            # A save drops the error texts when they do not fit, so they do not count.
-            total = (
-                len(
-                    json.dumps(
-                        self._state_locked(
-                            diagnostics=False, reserve_credit=bool(self._pending_credit)
-                        )
-                    )
-                )
-                + size
-            )
+            # Neither diagnostics nor optional credit can block a reservation or change.
+            total = len(json.dumps(self._state_locked(diagnostics=False))) + size
             limit = max_bytes if size > before else MAX_STATE_BYTES
             if size >= before and total > limit:
                 return False
@@ -1446,12 +1427,18 @@ class PortfolioSupervisor:
             # Even if this save fails, so that the next tick leaves room for it.
             self._extra_bytes = extra_bytes
             state = self._state_locked(diagnostics=True)
+            state["fair_credit"] = {k: v for k, v in self._credit.items() if v}
         raw = json.dumps({**state, **extra_map}, allow_nan=False).encode("utf-8")
         if len(raw) > MAX_STATE_BYTES:
             # Recovery needs the reservations. Error texts are only for operators.
             logging.getLogger(__name__).warning("state is too large, saving it without error texts")
             with self._lock:
                 state = self._state_locked(diagnostics=False)
+                state["fair_credit"] = {k: v for k, v in self._credit.items() if v}
+            raw = json.dumps({**state, **extra_map}, allow_nan=False).encode("utf-8")
+        if len(raw) > MAX_STATE_BYTES:
+            # Credit is only a hint. Keep the in-memory ledger for later saves.
+            del state["fair_credit"]
             raw = json.dumps({**state, **extra_map}, allow_nan=False).encode("utf-8")
         if len(raw) <= MAX_STATE_BYTES:
             # ``extra`` is free-form. Never replace a good file with one that load would refuse.

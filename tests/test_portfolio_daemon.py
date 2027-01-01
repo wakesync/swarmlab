@@ -1239,10 +1239,10 @@ def test_no_credit_for_undelivered_dispatch(mode: str, tmp_path: Path) -> None:
     credit = json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"]
     if mode == "skip":
         assert len(result.dispatched) == 1
-        assert credit == {"a": 0, "b": 0}
+        assert credit == {}
     else:
         assert bool(result.dispatch_errors) == (mode == "fail")
-        assert credit == {"a": 0, "b": 0}
+        assert credit == {}
         sup.dispatcher = noop
         assert take_one(sup) == "a"
 
@@ -1257,15 +1257,15 @@ def test_credit_state_is_optional_bounded_and_pruned(tmp_path: Path) -> None:
     for value in [None, list[int](), True, "wrong", 1.5, 1638400000000001, -1638400000000001]:
         path.write_text(json.dumps(state))
         assert sup.load_state(path, replace=True) == 2
-        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 0}
+        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {}
         state["fair_credit"] = {"a": value, "b": 123, "unknown": 456}
         path.write_text(json.dumps(state))
         assert sup.load_state(path, replace=True) == 2
-        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 123}
+        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"b": 123}
         state["fair_credit"] = value
     assert sup.remove_hill("b")
     sup.register_hill(HillSpec("b", "b", "cpu"))
-    assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 0}
+    assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {}
     take_one(sup)
     sup.reconcile_hills([sup.get_hill("a")])
     assert json.loads(sup.save_state(path).read_text())["fair_credit"].keys() == {"a"}
@@ -1298,10 +1298,7 @@ def test_failed_peer_does_not_bank_credit(tmp_path: Path) -> None:
     for _ in range(20):
         assert sup.tick(2, headroom=ROOM).dispatched == (("b", "w", "http://w"),)
         assert sup.release_slot("b")
-    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
-        "a": 0,
-        "b": 0,
-    }
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {}
 
 
 def test_split_room_charges_only_final_competitors(
@@ -1314,10 +1311,7 @@ def test_split_room_charges_only_final_competitors(
     result = sup.tick(2, headroom=ROOM)
     assert result.headroom == PoolHeadroom(1, 0)
     assert not result.plan.credit_groups
-    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
-        "a": 0,
-        "b": 0,
-    }
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {}
 
 
 def dispatch_trace(sup: PortfolioSupervisor, count: int, room: PoolHeadroom) -> list[str]:
@@ -1374,3 +1368,28 @@ def test_bridge_only_shares_slots_it_can_reach() -> None:
     trace = dispatch_trace(sup, 4000, ROOM)
     assert [trace.count(k) for k in ("ad", "bd", "cd")] == [2858, 571, 571]
     assert max(map(len, "".join(t[0] for t in trace).split("b"))) == 7
+
+
+def test_credit_never_blocks_admission_dispatch_or_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    for index in range(24):
+        sup.register_hill(HillSpec(f"{index:02}" + "k" * 80, "p", "cpu"))
+    take_one(sup)
+    path = sup.save_state(tmp_path / "state")
+    state = json.loads(path.read_text())
+    balances = state.pop("fair_credit")
+    assert len(balances) == 24
+    base = len(json.dumps(state))
+    extra = {"note": "x" * 20}
+    assert sup.admit_extra(extra, previous={}, max_bytes=base + len(json.dumps(extra)))
+    with monkeypatch.context() as m:
+        m.setattr(daemon_mod, "MAX_STATE_BYTES", base + daemon_mod.STATE_SPARE_BYTES + 1000)
+        take_one(sup)
+        m.setattr(daemon_mod, "MAX_STATE_BYTES", base + 1000)
+        sup.save_state(path, extra=extra)
+        saved = json.loads(path.read_text())
+        assert "fair_credit" not in saved and saved["note"] == extra["note"]
+        assert PortfolioSupervisor(registry(), noop).load_state(path) == 24
+    assert len(json.loads(sup.save_state(path).read_text())["fair_credit"]) == 24
