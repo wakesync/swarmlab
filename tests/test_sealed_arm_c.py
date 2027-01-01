@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
+from swarmlab.contracts.models import Verdict
+from swarmlab.rlvr import distill, gym_eval, heldout_eval_packs
 from swarmlab.rlvr import sealed_arm_c as s
 from swarmlab.rlvr.distill import Row
-from swarmlab.rlvr.gym_eval import digest
+from swarmlab.rlvr.gym_eval import canonical, digest
 
 TASK = "cpu-perf-regression-v1:ledger"
 
@@ -38,8 +40,8 @@ def draw(i: int, task: str = TASK, model: str = "qwen") -> Row:
     )
 
 
-REPO = [draw(200, "oss-ticket-pack-v1:window")]
-HARNESS = [draw(201, "oss-ticket-pack-v1:chunks")]
+REPO = [draw(200 + i, f"repo:held-{i}") for i in range(4)]
+HARNESS = [draw(210 + i, f"harness:held-{i}") for i in range(4)]
 
 
 def events(rows: list[Row]) -> list[Row]:
@@ -49,7 +51,15 @@ def events(rows: list[Row]) -> list[Row]:
 
 def seal(rows: list[Row]) -> s.SealedArmCManifest:
     return s.partition_and_seal_arm_c(
-        42, [TASK], rows, REPO, HARNESS, events(rows), c_reserve_per_task=5, c_selected_per_task=5
+        42,
+        [TASK],
+        rows,
+        REPO,
+        HARNESS,
+        events(rows),
+        c_reserve_per_task=5,
+        c_selected_per_task=5,
+        min_families=1,
     )
 
 
@@ -59,7 +69,7 @@ def grade(r: Row) -> Row:
         patch_hash=r["patch_hash"],
         receipt_id="receipt-" + r["request_id"],
         status="scored",
-        verdict="PASS",
+        verdict=Verdict.PASS.value,
         witness_verified=True,
         security_acceptance=True,
         evidence_level=2,
@@ -77,14 +87,16 @@ def inputs() -> tuple[s.SealedArmCManifest, list[Row], list[Row]]:
 
 def match(m: s.SealedArmCManifest, b: list[Row], d: list[Row]) -> s.MatchedArms:
     router = events(b + m.records["c_reserve"] + m.records["d_reserve"])
-    return s.match_arms_against_sealed_c(m, m.manifest_digest, b, d, REPO, HARNESS, router)
+    return s.match_arms_against_sealed_c(
+        m, m.manifest_digest, b, d, REPO, HARNESS, router, min_families=1
+    )
 
 
 def test_partition(tmp_path: Path) -> None:
     rows = [draw(i) for i in range(11)]
     m = seal(rows)
     assert m == seal(rows[::-1])
-    order = sorted(range(11), key=lambda i: digest(f"42:{TASK}:{i}"))
+    order = sorted(range(11), key=lambda i: digest(canonical([42, TASK, i])))
     assert [r["attempt_index"] for r in m.arm_c] == order[:5]
     assert [r["attempt_index"] for r in m.records["d_reserve"]] == order[5:]
     path = tmp_path / "seal"
@@ -101,6 +113,10 @@ def test_partition(tmp_path: Path) -> None:
     [
         dict(witness_verified=True),
         dict(witness_receipt_id=None),
+        dict(passed=True),
+        dict(signature_hex="x"),
+        dict(metadata={"seed": ({"receipt_id": "leak"},)}),
+        dict(messages=({"role": "user", "passed": False},)),
         dict(attempt_index=1),
         dict(request_id="req-1"),
         dict(problem_id=REPO[0]["problem_id"]),
@@ -173,9 +189,10 @@ def test_contrast() -> None:
     assert audit(m, result, ledger)["reason"] == "insufficient_contrast"
     assert s._gate(199, 801, 0, Fraction(1, 5))[1] == "insufficient_contrast"
     assert s._gate(1, 143, 0, Fraction(1, 5))[1] == "insufficient_contrast"
-    ledger[0]["verdict"] = "FAIL"
+    ledger[0].update(verdict=Verdict.FAIL.value, evidence_level=0, witness_verified=False)
     report = audit(m, result, ledger)
-    assert report["contrast_gate_passed"] and report["failure_rate"] == Fraction(1, 5)
+    assert report["contrast_gate_passed"] and report["c_failure_rate_str"] == "1/5"
+    canonical(report)
     assert report["per_task"][TASK]["failed"] == 1
     assert report["overlap"]["patch_hash"] == 0
     ledger[1]["verdict"] = "ERROR"
@@ -185,3 +202,183 @@ def test_contrast() -> None:
             audit(m, result, [{**ledger[0], key: "bad"}, *ledger[1:]])
     assert m.arm_c == result.arms[s.C]
     assert all(not r["witness_verified"] for r in m.arm_c)
+
+
+def test_audit_binding() -> None:
+    m, b, d = inputs()
+    result = match(m, b, d)
+    ledger = [grade(r) for r in m.arm_c]
+    audit = s.audit_sealed_arm_c_contrast
+    for bad in (
+        dict(sandbox_kind="bwrap"),
+        dict(session_host="two"),
+        dict(status="error"),
+        dict(receipt_id=""),
+        dict(verdict="FAIL"),
+        dict(verdict=1),
+        dict(verdict="pass", witness_verified=False),
+    ):
+        first = {**ledger[0], "verdict": "fail", **bad}
+        assert audit(m, result, [first, *ledger[1:]])["reason"] == "unresolved_audit_grades"
+    for threshold in (0, -1, 2):
+        with pytest.raises(ValueError):
+            audit(m, result, ledger, Fraction(threshold))
+    with pytest.raises(ValueError):
+        audit(m, result, ledger, expected_arm_c_digest="wrong")
+    for receipt in (d[0]["receipt_id"], ledger[1]["receipt_id"]):
+        with pytest.raises(ValueError):
+            audit(m, result, [dict(ledger[0], receipt_id=receipt), *ledger[1:]])
+    del ledger[0]["request_id"]
+    with pytest.raises(ValueError):
+        audit(m, result, ledger)
+
+
+def test_spare_and_conflicts() -> None:
+    m = seal([draw(i) for i in range(12)])
+    d = [grade(r) for r in m.records["d_reserve"]]
+    b = [draw(i, model="deepseek-r1") for i in range(30, 37)]
+    for row, source in zip(b, [m.arm_c[0], m.records["d_reserve"][0]], strict=False):
+        row.update(diff=source["diff"], patch_hash=source["patch_hash"])
+    d[-1].update(verdict="fail", evidence_level=0, witness_verified=False)
+    result = match(m, b, d)
+    assert result == match(m, b[::-1], d[::-1])
+    assert (result.d_passed_count, result.d_failed_count, result.d_unresolved_count) == (6, 1, 0)
+    router = events(b + m.records["c_reserve"] + m.records["d_reserve"])
+    for limit in (dict(max_token_budget=499), dict(max_task_combinations=1), dict(max_work=1)):
+        with pytest.raises(ValueError, match="work_limit_reached"):
+            s.match_arms_against_sealed_c(
+                m, m.manifest_digest, b, d, REPO, HARNESS, router, min_families=1, **limit
+            )
+    d[-1]["status"] = "error"
+    with pytest.raises(ValueError, match="unresolved_d_grades"):
+        match(m, b, d)
+
+
+def test_prefilter_and_duplicate_receipts() -> None:
+    m, b, d = inputs()
+    expected = match(m, b, d)
+    extras = [draw(i, model="deepseek-r1") for i in range(50, 54)]
+    extras[0]["rights_class"] = "unknown"
+    extras[1]["messages"] = []
+    extras[2]["raw_sha256"] = m.arm_c[0]["raw_sha256"]
+    extras[3]["attempt_id"] = m.arm_c[0]["attempt_id"]
+    router = events(b + m.records["c_reserve"] + m.records["d_reserve"] + extras[:3])
+    assert expected == s.match_arms_against_sealed_c(
+        m, m.manifest_digest, extras + b, d, REPO, HARNESS, router, min_families=1
+    )
+    d[0].update(receipt_id=d[1]["receipt_id"], verdict="fail")
+    with pytest.raises(ValueError, match="duplicate"):
+        match(m, b, d)
+    del d[0]["request_id"]
+    with pytest.raises(ValueError, match="request_id"):
+        match(m, b, d)
+
+
+def test_teacher_alias() -> None:
+    m = seal([draw(i, model="qwen3-coder") for i in range(10)])
+    b = [draw(i, model="qwen3-coder-fp8") for i in range(10, 15)]
+    with pytest.raises(ValueError, match="distinct B"):
+        match(m, b, [grade(r) for r in m.records["d_reserve"]])
+
+
+def test_attrition_and_storage(tmp_path: Path) -> None:
+    rows = [draw(i) for i in range(13)]
+    del rows[0]["diff"]
+    rows[1]["raw_sha256"] = 10**63
+    rows[2]["root_attempt_id"] = rows[3]["root_attempt_id"]
+    m = seal(rows)
+    assert m.records["expected_draw_counts"] == {TASK: 13}
+    assert len(m.records["exclusions"]) == 3
+    assert any(r["reason"] == "no_patch" for r in m.records["exclusions"])
+    path = tmp_path / "seal"
+    m.write(path)
+    with pytest.raises(FileExistsError):
+        m.write(path)
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises((ValueError, OSError)):
+        m.write(link)
+    with pytest.raises((ValueError, OSError)):
+        m.load(link, m.manifest_digest)
+    for raw in (
+        "NaN",
+        "{}",
+        canonical(dict(m.records, extra=True)),
+        canonical(dict(m.records, unverified_matched=m.records["d_reserve"])),
+        canonical(dict(m.records, c_reserve=[{}])),
+    ):
+        path.write_text(raw)
+        with pytest.raises(ValueError):
+            m.load(path, digest(raw))
+        with pytest.raises(ValueError):
+            m.load(path, m.manifest_digest)
+
+
+def test_family_and_registry() -> None:
+    rows = [draw(i) for i in range(20)]
+    for minimum in (0, 16):
+        with pytest.raises(ValueError, match="families"):
+            s.partition_and_seal_arm_c(
+                1, [TASK], rows, REPO, HARNESS, events(rows), min_families=minimum
+            )
+    m, b, d = inputs()
+    with pytest.raises(ValueError, match="families"):
+        s.match_arms_against_sealed_c(m, m.manifest_digest, b, d, REPO, HARNESS, [])
+    tasks = heldout_eval_packs.load_gym_tasks()
+    held = next(t.problem_id for t in tasks if t.held_out)
+    with pytest.raises(ValueError, match="locked"):
+        s.partition_and_seal_arm_c(1, [held], [], REPO, HARNESS, [], held_out_tasks=[])
+    with pytest.raises(ValueError, match="task list"):
+        s.partition_and_seal_arm_c(1, ["bare"], [], REPO, HARNESS, [])
+    names = [t.problem_id for t in tasks if not t.held_out][:3]
+    rows = [draw(i, names[i // 3]) for i in range(9)]
+    for r in rows[:6]:
+        r["problem_family"] = "shared"
+    with pytest.raises(ValueError, match="families"):
+        s.partition_and_seal_arm_c(
+            1,
+            names,
+            rows,
+            REPO,
+            HARNESS,
+            events(rows),
+            min_families=1,
+            c_reserve_per_task=1,
+            c_selected_per_task=1,
+        )
+
+
+def test_end_to_end(tmp_path: Path) -> None:
+    tasks = [t.problem_id for t in heldout_eval_packs.load_gym_tasks() if not t.held_out][:16]
+    rows = [draw(i * 2 + j, t) for i, t in enumerate(tasks) for j in range(2)]
+    b = [draw(100 + i, t, "deepseek-r1") for i, t in enumerate(tasks)]
+    router = events(rows + b)
+    m = s.partition_and_seal_arm_c(
+        42,
+        tasks,
+        rows,
+        REPO,
+        HARNESS,
+        router,
+        c_reserve_per_task=1,
+        c_selected_per_task=1,
+    )
+    d = [grade(r) for r in m.records["d_reserve"]]
+    result = s.match_arms_against_sealed_c(m, m.manifest_digest, b, d, REPO, HARNESS, router)
+    arms = result.arms
+    for group in arms.values():
+        assert [r["problem_id"] for r in group] == tasks
+    for name, group in (
+        ("openfrontier", arms[s.B]),
+        ("unverified", arms[s.C]),
+        ("sft_train", arms[s.D]),
+        ("held_out_repo", REPO),
+        ("held_out_harness", HARNESS),
+        ("router", router),
+    ):
+        (tmp_path / f"{name}.jsonl").write_text("".join(canonical(r) + "\n" for r in group))
+    out = tmp_path / "built"
+    distill.build_ablation(tmp_path, tmp_path / "router.jsonl", out, gym_eval.STUDENT)
+    assert gym_eval.preflight(out / "manifest.json").budget == 1600
+    ledger = [dict(grade(r), verdict="fail", evidence_level=0) for r in m.arm_c]
+    assert s.audit_sealed_arm_c_contrast(m, result, ledger)["contrast_gate_passed"]

@@ -1,11 +1,14 @@
 """Offline Gym selection. Pin manifest_digest externally before releasing D for replay.
 
-Inputs are flat distill rows, trusted router events and independent validated score
-projections (not raw RPCs). Signature checks, raw blob storage, tokenizer and final
-build_ablation/preflight belong to the collector/exporter. No grader runs here.
+Inputs are flat distill rows, trusted router events and independently validated score
+projections. Signature checks, tokenization and final preflight belong to the exporter.
 """
 
+# Reuse the frozen matcher's internal eligibility and equivalence rules verbatim.
+# pyright: reportPrivateUsage=false
+
 import json
+import os
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -14,19 +17,244 @@ from fractions import Fraction
 from itertools import combinations
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
-from swarmlab.rlvr import arm_matcher, distill
-from swarmlab.rlvr._bounded import loads_strict_json, read_bounded_bytes
+from swarmlab.common.bounded_io import open_directory_nofollow
+from swarmlab.contracts.models import Verdict
+from swarmlab.contracts.open_weight import open_identity
+from swarmlab.contracts.secret_guard import refuse_symlinks_in_path
+from swarmlab.rlvr import arm_matcher as am
+from swarmlab.rlvr import distill, gym_eval, heldout_eval_packs
+from swarmlab.rlvr._bounded import (
+    fsync_dir_nofollow,
+    loads_strict_json,
+    read_bounded_bytes,
+    write_new_file_nofollow,
+)
 from swarmlab.rlvr.gym_eval import canonical, digest
 
 Row = dict[str, Any]
+Keys = set[tuple[str, str]]
 B, C, D = "openfrontier", "unverified_matched", "swarmlab_verified"
 _LIMIT = 64 << 20
+_FIELDS = {
+    "problem_id",
+    "problem_family",
+    "repo_id",
+    "harness_id",
+    "attempt_id",
+    "root_attempt_id",
+    "attempt_index",
+    "request_id",
+    "served_model",
+    "provider_model",
+    "provider_model_verified",
+    "rights_class",
+    "token_count",
+    "token_count_method",
+    "diff",
+    "patch",
+    "patch_diff",
+    "patch_hash",
+    "raw_sha256",
+    "witness_verified",
+    "episode_id",
+    "record_id",
+    "task_id",
+    "pack_id",
+    "split",
+    "seed",
+    "temperature",
+    "max_tokens",
+}
+_SCHEMA = {
+    "seed",
+    "tasks",
+    "held_digest",
+    "quota",
+    "reserve_size",
+    "min_d_reserve_per_task",
+    "expected_draw_counts",
+    "c_reserve",
+    "d_reserve",
+    "exclusions",
+    C,
+}
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _sha(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+
+
+def _scalar_map(value: Any, allowed: set[str]) -> bool:
+    return isinstance(value, dict) and all(
+        k in allowed and not isinstance(v, (list, dict)) for k, v in cast(Row, value).items()
+    )
+
+
+def _clean(source: Row) -> Row:
+    parsed = loads_strict_json(canonical(source))
+    if not isinstance(parsed, dict):
+        raise ValueError("invalid draw")
+    row = cast(Row, parsed)
+    flat = {k: v for k, v in row.items() if k not in ("messages", "metadata")}
+    messages = row.get("messages", [])
+    if (
+        not _scalar_map(flat, _FIELDS)
+        or row.get("witness_verified", False) is not False
+        or not _scalar_map(row.get("metadata", {}), {"seed", "temperature", "max_tokens"})
+        or not isinstance(messages, list)
+        or not all(
+            _scalar_map(m, {"role", "content", "reasoning_content", "reasoning"})
+            for m in cast(list[Any], messages)
+        )
+    ):
+        raise ValueError("unexpected pre-replay draw field")
+    row["witness_verified"] = False
+    return row
+
+
+def _tasks(tasks: Sequence[Any]) -> None:
+    if (
+        not tasks
+        or len(tasks) > 256
+        or any(not isinstance(t, str) or not re.fullmatch(r"[^:\s]+:[^:\s]+", t) for t in tasks)
+        or len(set(tasks)) != len(tasks)
+    ):
+        raise ValueError("invalid task list")
+    locked = {t.problem_id.casefold() for t in heldout_eval_packs.load_gym_tasks() if t.held_out}
+    if locked.intersection(t.casefold() for t in tasks):
+        raise ValueError("locked held-out task")
+
+
+def _families(rows: list[Row], minimum: int) -> None:
+    counts = Counter(r["problem_family"].strip().casefold() for r in rows)
+    mapping = {(r["problem_id"], r["problem_family"]) for r in rows}
+    if (
+        len(mapping) != len({r["problem_id"] for r in rows})
+        or type(minimum) is not int
+        or minimum < 1
+        or len(counts) < minimum
+        or len(set(counts.values())) != 1
+        or max(counts.values()) > am.MAX_ROWS_PER_FAMILY
+    ):
+        raise ValueError("insufficient or uneven families")
+
+
+def _keys(row: Row) -> Keys:
+    decoded = am._decoded(row)
+    if not decoded.complete:
+        raise ValueError("decoding limit")
+    patch = row.get("diff", row.get("patch", row.get("patch_diff")))
+    if not isinstance(patch, str) or not patch.strip():
+        raise ValueError("missing patch")
+    answers = am._speech(row).answers | am._unwrapped_answers(row, exact=True)
+    return {
+        *am._id_links(row),
+        ("patch", " ".join(patch.casefold().split())),
+        ("hash", row["patch_hash"]),
+        ("raw", row["raw_sha256"]),
+        *(("answer", a) for a in answers),
+        *(("edit", e) for e in decoded.edits),
+    }
+
+
+def _reason(row: Row, arm: str, enriched: Row) -> str | None:
+    if not any(row.get(k) for k in ("diff", "patch", "patch_diff")):
+        return "no_patch"
+    if not _sha(row.get("raw_sha256")) or not _text(row.get("attempt_id")):
+        return "invalid_identity"
+    if reason := am._rejection(row, arm):  # Includes secret detection and chat validation.
+        return reason
+    if distill.classify_data_rights(enriched) != "green":
+        return "router_provenance"
+    if distill.training_marker(row) or distill.canonical_problem_id(row) != row["problem_id"]:
+        return "invalid_problem"
+    if not isinstance(row.get("problem_family"), str) or len(am._families(row)) != 1:
+        return "invalid_family"
+    if row.get("patch_hash") != distill.witness_binding(row)[2]:
+        return "invalid_patch"
+    return None
+
+
+def _rank(seed: int, task: str, row: Row) -> tuple[str, int]:
+    index = row["attempt_index"]
+    return digest(canonical([seed, task, index])), index
+
+
+def _schema(raw: str) -> Row:
+    parsed = loads_strict_json(raw)
+    data = cast(Row, parsed)
+    if not isinstance(parsed, dict) or set(data) != _SCHEMA or canonical(data) != raw:
+        raise ValueError("invalid manifest schema")
+    try:
+        tasks: list[str] = data["tasks"]
+        n, k, minimum = data["reserve_size"], data["quota"], data["min_d_reserve_per_task"]
+        expected: Row = data["expected_draw_counts"]
+        if (
+            not isinstance(data["tasks"], list)
+            or not isinstance(data["expected_draw_counts"], dict)
+            or not _sha(data["held_digest"])
+            or type(data["seed"]) is not int
+            or any(type(x) is not int or x < 1 for x in (n, k, minimum, *expected.values()))
+            or k > n
+            or k > am.MAX_ROWS_PER_FAMILY
+            or any(
+                not isinstance(data[key], list)
+                for key in (C, "c_reserve", "d_reserve", "exclusions")
+            )
+        ):
+            raise ValueError("invalid manifest fields")
+        _tasks(tasks)
+        rows = data["c_reserve"] + data["d_reserve"]
+        all_rows = rows + data["exclusions"]
+        if Counter(r["problem_id"] for r in all_rows) != expected or set(expected) != set(tasks):
+            raise ValueError("invalid counts")
+        if len({(r["problem_id"], r["attempt_index"]) for r in all_rows}) != len(all_rows):
+            raise ValueError("duplicate attempt")
+        if any(type(r["attempt_index"]) is not int or r["attempt_index"] < 0 for r in all_rows):
+            raise ValueError("invalid attempt")
+        for r in data["exclusions"]:
+            if set(r) != {"problem_id", "attempt_index", "reason"} or not _text(r["reason"]):
+                raise ValueError("invalid exclusion")
+        seen: Keys = set()
+        for r in rows:
+            if _clean(r) != r or _reason(r, C, r) or not _text(r["request_id"]):
+                raise ValueError("invalid reserve")
+            keys = _keys(r)
+            if seen & keys:
+                raise ValueError("reserve conflict")
+            seen.update(keys)
+        if len({r["served_model"] for r in rows}) != 1:
+            raise ValueError("invalid teacher")
+        for task in tasks:
+            ranked = sorted(
+                (r for r in rows if r["problem_id"] == task),
+                key=lambda r: _rank(data["seed"], task, r),
+            )
+            if len(ranked) < n + minimum:
+                raise ValueError("reserve shortfall")
+            for key, group in (
+                (C, ranked[:k]),
+                ("c_reserve", ranked[:n]),
+                ("d_reserve", ranked[n:]),
+            ):
+                if canonical([r for r in data[key] if r["problem_id"] == task]) != canonical(group):
+                    raise ValueError("invalid reserve membership")
+        if [r["problem_id"] for r in data[C]] != [t for t in tasks for _ in range(k)]:
+            raise ValueError("invalid selection")
+        _families(data[C], 1)
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError("invalid manifest") from exc
+    return data
 
 
 @dataclass(frozen=True, slots=True)
 class SealedArmCManifest:
-    # Store only immutable bytes/text; every view is a detached copy.
     payload: str
     arm_c_digest: str
     manifest_digest: str
@@ -42,70 +270,27 @@ class SealedArmCManifest:
     def verify(self, expected_digest: str) -> None:
         if digest(self.payload) != self.manifest_digest or expected_digest != self.manifest_digest:
             raise ValueError("manifest digest mismatch")
-        if digest(canonical(self.arm_c)) != self.arm_c_digest:
+        if digest(canonical(_schema(self.payload)[C])) != self.arm_c_digest:
             raise ValueError("sealed C digest mismatch")
 
     def write(self, path: Path) -> None:
         self.verify(self.manifest_digest)
-        with path.open("xb") as stream:
-            stream.write(self.payload.encode())
+        refuse_symlinks_in_path(path)
+        temp = f".seal-{uuid4().hex}"
+        write_new_file_nofollow(path.parent, temp, self.payload.encode(), mode=0o600)
+        with open_directory_nofollow(path.parent, readable=True) as fd:
+            try:
+                os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            finally:
+                os.unlink(temp, dir_fd=fd)
+        fsync_dir_nofollow(path.parent)
 
     @classmethod
     def load(cls, path: Path, expected_digest: str) -> "SealedArmCManifest":
         raw = read_bounded_bytes(path, max_bytes=_LIMIT, refuse_ancestor_symlinks=True).decode()
-        if digest(raw) != expected_digest or canonical(loads_strict_json(raw)) != raw:
-            raise ValueError("invalid manifest")
-        return cls(raw, digest(canonical(json.loads(raw)[C])), expected_digest)
-
-
-def _clean(value: Any) -> None:
-    if type(value) is dict:
-        fields = cast(Row, value)
-        for key, child in fields.items():
-            name = key.casefold()
-            if name == "witness_verified" and child is False:
-                continue
-            if re.search(
-                "receipt|witness|verdict|reward|evidence_level|security_acceptance|sandbox_kind",
-                name,
-            ):
-                raise ValueError("pre-existing Witness data")
-            _clean(child)
-    elif type(value) is list:
-        items = cast(list[Any], value)
-        for item in items:
-            _clean(item)
-
-
-def _validate(rows: list[Row], tasks: Sequence[str], held: Row, events: list[Row]) -> None:
-    if not held["repo"] or not held["harness"]:
-        raise ValueError("both held-out splits required")
-    distill.validate_splits(rows, held["repo"], held["harness"])
-    for row in rows:
-        _clean(row)
-        task = row.get("problem_id")
-        if (
-            "metadata" in row
-            or task not in tasks
-            or distill.canonical_problem_id(row) != task
-            or distill.training_marker(row)
-            or not isinstance(row.get("request_id"), str)
-            or not row["request_id"].strip()
-            or type(row.get("attempt_index")) is not int
-            or row["attempt_index"] < 0
-            or type(row.get("token_count")) is not int
-            or not 0 < row["token_count"] <= arm_matcher.MAX_ROW_TOKENS
-            or row.get("token_count_method", "student_tokenizer") != "student_tokenizer"
-            or not re.fullmatch("[0-9a-f]{64}", str(row.get("raw_sha256")))
-            or row.get("patch_hash") != distill.witness_binding(row)[2]
-            or distill.classify_data_rights(row) != "green"
-        ):
-            raise ValueError("invalid draw or held-out task")
-    if len({r["request_id"] for r in rows}) != len(rows):
-        raise ValueError("duplicate request_id")
-    enriched = distill.enrich_provenance_from_router_events(rows, events)
-    if any(distill.classify_data_rights(r) != "green" for r in enriched):
-        raise ValueError("router provenance missing or conflicting")
+        if digest(raw) != expected_digest:
+            raise ValueError("invalid manifest digest")
+        return cls(raw, digest(canonical(_schema(raw)[C])), expected_digest)
 
 
 def partition_and_seal_arm_c(
@@ -118,45 +303,77 @@ def partition_and_seal_arm_c(
     *,
     c_reserve_per_task: int = 16,
     c_selected_per_task: int = 2,
+    min_d_reserve_per_task: int | None = None,
+    min_families: int = gym_eval.MIN_FAMILIES,
+    held_out_tasks: Sequence[str] = (),
 ) -> SealedArmCManifest:
-    """Rank by SHA256(seed:canonical_problem_id:attempt_index), in frozen task order."""
+    _tasks(tasks)
+    if {t.casefold() for t in tasks}.intersection(t.casefold() for t in held_out_tasks):
+        raise ValueError("caller held-out task")
     n, k = c_reserve_per_task, c_selected_per_task
+    minimum = k if min_d_reserve_per_task is None else min_d_reserve_per_task
     if (
-        not tasks
-        or len(set(tasks)) != len(tasks)
-        or any(type(i) is not int for i in (draw_seed, n, k))
+        any(type(i) is not int for i in (draw_seed, n, k, minimum))
         or not 0 < k <= n
+        or k > am.MAX_ROWS_PER_FAMILY
+        or minimum < 1
+        or not held_out_repo
+        or not held_out_harness
     ):
-        raise ValueError("invalid task list or quota")
+        raise ValueError("invalid quota or held-out splits")
     held = dict(repo=held_out_repo, harness=held_out_harness)
-    rows: list[Row] = [dict(r) for r in draws]
-    _validate(rows, tasks, held, router_events)
+    rows = [_clean(r) for r in draws]
+    for r in rows:
+        if (
+            r.get("problem_id") not in tasks
+            or not _text(r.get("request_id"))
+            or type(r.get("attempt_index")) is not int
+            or r["attempt_index"] < 0
+        ):
+            raise ValueError("invalid draw identity")
+    if len({r["request_id"] for r in rows}) != len(rows):
+        raise ValueError("duplicate request_id")
     if len({(r["problem_id"], r["attempt_index"]) for r in rows}) != len(rows):
         raise ValueError("duplicate attempt index")
-    if len({r["served_model"] for r in rows}) != 1:
-        raise ValueError("expected one C/D teacher")
+    enriched = distill.enrich_provenance_from_router_events(rows, router_events)
+    attested = {r["request_id"]: r for r in enriched}
     reserves: list[Row] = []
     remaining: list[Row] = []
     selected: list[Row] = []
     exclusions: list[Row] = []
-    seen: set[str] = set()
+    seen: Keys = set()
+    firewall = am._external([*held_out_repo, *held_out_harness])
     for task in tasks:
         eligible: list[Row] = []
         for row in sorted(
             (r for r in rows if r["problem_id"] == task),
-            key=lambda r: digest(f"{draw_seed}:{task}:{r['attempt_index']}"),
+            key=lambda r: _rank(draw_seed, task, r),
         ):
-            row["witness_verified"] = False
-            if row["patch_hash"] in seen:
-                exclusions.append(dict(row, exclusion_reason="duplicate_patch"))
+            keys: Keys = set()
+            try:
+                reason = _reason(row, C, attested[row["request_id"]])
+                if not reason:
+                    keys = _keys(row)
+                    if seen & keys or firewall.overlap(row):
+                        reason = "conflict"
+            except (ValueError, TypeError, KeyError):
+                reason = "invalid_draw"
+            if reason:
+                exclusions.append(
+                    dict(problem_id=task, attempt_index=row["attempt_index"], reason=reason)
+                )
             else:
                 eligible.append(row)
-                seen.add(row["patch_hash"])
-        if len(eligible) < n + k:
+                seen.update(keys)
+        if len(eligible) < n + minimum:
             raise ValueError(f"reserve shortfall: {task}")
         reserves.extend(eligible[:n])
         remaining.extend(eligible[n:])
         selected.extend(eligible[:k])
+    if len({r["served_model"] for r in reserves + remaining}) != 1:
+        raise ValueError("expected one C/D teacher")
+    distill.validate_splits(reserves + remaining, held_out_repo, held_out_harness)
+    _families(selected, min_families)
     payload = canonical(
         dict(
             seed=draw_seed,
@@ -164,6 +381,8 @@ def partition_and_seal_arm_c(
             held_digest=digest(canonical(held)),
             quota=k,
             reserve_size=n,
+            min_d_reserve_per_task=minimum,
+            expected_draw_counts=Counter(r["problem_id"] for r in rows),
             c_reserve=reserves,
             d_reserve=remaining,
             exclusions=exclusions,
@@ -175,63 +394,49 @@ def partition_and_seal_arm_c(
     return SealedArmCManifest(payload, digest(canonical(selected)), digest(payload))
 
 
-def _select(pool: list[Row], tasks: list[str], quota: int, target: int) -> list[Row]:
-    """Exact multiple-choice subset sum. Bit i means i tokens are reachable."""
-    options: list[dict[int, tuple[Row, ...]]] = []
-    reachable = [1]
-    mask = (1 << (target + 1)) - 1
-    for task in tasks:
-        choices: dict[int, tuple[Row, ...]] = {}
-        bits = 0
-        for group in combinations((r for r in pool if r["problem_id"] == task), quota):
-            cost = sum(r["token_count"] for r in group)
-            if cost <= target and cost not in choices:
-                choices[cost] = group
-                bits |= reachable[-1] << cost
-        options.append(choices)
-        reachable.append(bits & mask)
-    if not reachable[-1] >> target:
-        raise ValueError("infeasible exact budget or quota")
-    result: list[Row] = []
-    for i in reversed(range(len(tasks))):
-        for cost, group in options[i].items():
-            if cost <= target and (reachable[i] >> (target - cost)) & 1:
-                target -= cost
-                result.extend(group)
-                break
-    return result
-
-
-def _bound(rows: list[Row], ledger: Sequence[Row]) -> list[Row]:
+def _bound(rows: list[Row], ledger: Sequence[Row], used: Sequence[str] = ()) -> list[Row]:
+    if any(not _text(r.get("request_id")) for r in (*rows, *ledger)):
+        raise ValueError("missing request_id")
     index = {r["request_id"]: r for r in ledger}
-    if len(index) != len(ledger) or set(index) != {r["request_id"] for r in rows}:
+    if len(index) != len(ledger) or set(index) != {r.get("request_id") for r in rows}:
         raise ValueError("missing, duplicate or foreign request_id")
     grades = [index[r["request_id"]] for r in rows]
+    receipts = set(used)
     for row, grade in zip(rows, grades, strict=True):
         if grade.get("patch_hash") != row["patch_hash"]:
             raise ValueError("patch_hash mismatch")
+        receipt = grade.get("receipt_id")
+        if isinstance(receipt, str) and receipt.strip():
+            if receipt.strip() in receipts:
+                raise ValueError("duplicate or reused receipt_id")
+            receipts.add(receipt.strip())
     return grades
 
 
-def _positive(g: Row) -> bool:
+def _outcome(g: Row) -> str:
     hosts = [g.get(k) for k in ("session_host", "witness_host")]
-    if not all(isinstance(h, str) and h.strip() for h in hosts):
-        return False
-    hosts = [str(h).strip().casefold() for h in hosts]
+    verdict = g.get("verdict")
+    if (
+        not all(map(_text, hosts))
+        or len({str(h).strip().casefold() for h in hosts}) != 2
+        or not _text(g.get("receipt_id"))
+        or g.get("status") != "scored"
+        or g.get("security_acceptance") is not True
+        or g.get("sandbox_kind") != "openswarm_firecracker"
+        or not isinstance(verdict, str)
+    ):
+        return "unresolved"
+    if verdict == Verdict.FAIL.value:
+        return "failed"
     level = g.get("evidence_level")
-    return (
-        g.get("status") == "scored"
-        and g.get("verdict") == "PASS"
+    if (
+        verdict == Verdict.PASS.value
         and g.get("witness_verified") is True
-        and g.get("security_acceptance") is True
-        and g.get("sandbox_kind") == "openswarm_firecracker"
         and type(level) is int
-        and 2 <= level <= 4
-        and all(hosts)
-        and hosts[0] != hosts[1]
-        and isinstance(g.get("receipt_id"), str)
-        and bool(g["receipt_id"].strip())
-    )
+        and level in (2, 3, 4)
+    ):
+        return "passed"
+    return "unresolved"
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,10 +444,98 @@ class MatchedArms:
     manifest_digest: str
     export: str
     export_digest: str
+    d_passed_count: int
+    d_failed_count: int
+    d_unresolved_count: int
+    d_receipt_ids: tuple[str, ...]
 
     @property
     def arms(self) -> dict[str, list[Row]]:
         return json.loads(self.export)
+
+
+def _select(
+    pools: dict[str, list[Row]],
+    tasks: list[str],
+    quota: int,
+    target: int,
+    max_token_budget: int,
+    max_task_combinations: int,
+    max_work: int,
+) -> dict[str, list[Row]]:
+    """Suffix reachability prunes joint B/D DFS without discarding equal-cost alternatives."""
+    if (
+        any(
+            type(x) is not int or x < 1 for x in (max_token_budget, max_task_combinations, max_work)
+        )
+        or target > max_token_budget
+        or target > 8_000_000
+        or len(tasks) > 256
+    ):
+        raise ValueError("work_limit_reached")
+    mask = (1 << (target + 1)) - 1
+    options: dict[tuple[str, int], list[tuple[int, tuple[Row, ...]]]] = {}
+    links = {id(r): _keys(r) for pool in pools.values() for r in pool}
+    suffix: dict[tuple[str, int], int] = {}
+    work = 0
+    for arm, pool in pools.items():
+        pool.sort(key=lambda r: digest(canonical(r)))
+        suffix[arm, len(tasks)] = 1
+        for i in reversed(range(len(tasks))):
+            candidates = [r for r in pool if r["problem_id"] == tasks[i]]
+            choices = options[arm, i] = []
+            bits = 0
+            costs: set[int] = set()
+            for number, group in enumerate(combinations(candidates, quota), 1):
+                work += 1
+                if number > max_task_combinations or work > max_work:
+                    raise ValueError("work_limit_reached")
+                cost = sum(r["token_count"] for r in group)
+                if cost > target:
+                    continue
+                keys = Keys().union(*(links[id(r)] for r in group))
+                if len(keys) != sum(len(links[id(r)]) for r in group):
+                    continue
+                choices.append((cost, group))
+                if cost not in costs:
+                    bits |= (suffix[arm, i + 1] << cost) & mask
+                    costs.add(cost)
+            suffix[arm, i] = bits
+        if not suffix[arm, 0] >> target:
+            raise ValueError("infeasible exact budget or quota")
+    result: dict[str, list[Row]] = {B: [], D: []}
+    remaining = {B: target, D: target}
+    used: Keys = set()
+
+    def search(depth: int) -> bool:
+        nonlocal work
+        i, side = divmod(depth, 2)
+        if i == len(tasks):
+            return True
+        arm = (B, D)[side]
+        for cost, group in options[arm, i]:
+            work += 1
+            if work > max_work:
+                raise ValueError("work_limit_reached")
+            left = remaining[arm] - cost
+            if left < 0 or not (suffix[arm, i + 1] >> left) & 1:
+                continue
+            keys = Keys().union(*(links[id(r)] for r in group))
+            if keys & used:
+                continue
+            remaining[arm] = left
+            used.update(keys)
+            result[arm].extend(group)
+            if search(depth + 1):
+                return True
+            del result[arm][-quota:]
+            used.difference_update(keys)
+            remaining[arm] += cost
+        return False
+
+    if not search(0):
+        raise ValueError("infeasible conflicts")
+    return result
 
 
 def match_arms_against_sealed_c(
@@ -253,22 +546,25 @@ def match_arms_against_sealed_c(
     held_out_repo: list[Row],
     held_out_harness: list[Row],
     router_events: list[Row],
+    *,
+    min_families: int = gym_eval.MIN_FAMILIES,
+    max_token_budget: int = 2_000_000,
+    max_task_combinations: int = 10_000,
+    max_work: int = 200_000,
 ) -> MatchedArms:
-    """Fail closed on conflicts, even if another equal-cost subset might work."""
     seal.verify(expected_digest)
     data = seal.records
     held = dict(repo=held_out_repo, harness=held_out_harness)
     if digest(canonical(held)) != data["held_digest"]:
         raise ValueError("held-out splits changed")
-    raw = data["c_reserve"] + data["d_reserve"] + data["exclusions"]
-    _validate(raw + b_rows, data["tasks"], held, router_events)
     c = seal.arm_c
-    teachers = [r["served_model"] for r in [*b_rows, c[0]]]
-    names = [re.sub(r"[:@][a-z0-9._-]+$", "", t.strip().lower().split("/")[-1]) for t in teachers]
-    if len(set(teachers[:-1])) != 1 or names[-1] in names[:-1]:
-        raise ValueError("expected distinct B teacher")
+    _families(c, min_families)
     reserve = data["d_reserve"]
     grades = _bound(reserve, d_ledger)
+    outcomes = list(map(_outcome, grades))
+    counts = Counter(outcomes)
+    if counts["unresolved"]:
+        raise ValueError(f"unresolved_d_grades: {counts['unresolved']}")
     passed = [
         dict(
             row,
@@ -276,37 +572,65 @@ def match_arms_against_sealed_c(
             witness_receipt_id=g["receipt_id"],
             witness_patch_sha256=row["patch_hash"],
         )
-        for row, g in zip(reserve, grades, strict=True)
-        if _positive(g)
+        for row, g, outcome in zip(reserve, grades, outcomes, strict=True)
+        if outcome == "passed"
     ]
-    if len({r["witness_receipt_id"] for r in passed}) != len(passed):
-        raise ValueError("duplicate receipt")
-    budget = sum(r["token_count"] for r in c)
-    arms = {C: c}
+    fixed = Keys().union(*map(_keys, c))
+    families = {r["problem_id"]: r["problem_family"] for r in c}
+    pools: dict[str, list[Row]] = {B: [], D: []}
+    firewall = am._external([*held_out_repo, *held_out_harness])
     for arm, pool in ((B, b_rows), (D, passed)):
-        arms[arm] = _select(pool, data["tasks"], data["quota"], budget)
-    flat = [r for group in arms.values() for r in group]
-    for key in ("patch_hash", "raw_sha256"):
-        if len({r[key] for r in flat}) != len(flat):
-            raise ValueError(f"duplicate {key}")
-    patches: set[str] = set()
-    for row in flat:
-        diff = row.get("diff", row.get("patch", row.get("patch_diff")))
-        normalized = " ".join(str(diff).casefold().split())
-        if normalized in patches:
-            raise ValueError("duplicate normalized patch")
-        patches.add(normalized)
-    checked = arm_matcher.match_arms(
+        enriched = distill.enrich_provenance_from_router_events(pool, router_events)
+        for row, attested in zip(pool, enriched, strict=True):
+            try:
+                if (
+                    row.get("problem_id") in families
+                    and row.get("problem_family") == families[row["problem_id"]]
+                    and not _reason(row, arm, attested)
+                    and not firewall.overlap(row)
+                    and not fixed.intersection(_keys(row))
+                ):
+                    pools[arm].append(row)
+            except (KeyError, ValueError, TypeError):
+                continue
+    teachers = {r["served_model"] for r in pools[B]}
+    teacher = c[0]["served_model"]
+    if teachers:
+        other = next(iter(teachers))
+        names = {
+            re.sub(r"[:@][a-z0-9._-]+$", "", t.strip().lower().split("/")[-1])
+            for t in (teacher, other)
+        }
+        if len(teachers) != 1 or len(names) != 2 or open_identity(other) == open_identity(teacher):
+            raise ValueError("expected distinct B teacher")
+    arms = _select(
+        pools,
+        data["tasks"],
+        data["quota"],
+        sum(r["token_count"] for r in c),
+        max_token_budget,
+        max_task_combinations,
+        max_work,
+    )
+    arms[C] = c
+    checked = am.match_arms(
         arms, held_out_repo, held_out_harness, router_events, tolerance=Fraction(0)
     )
     for arm, group in arms.items():
+        _families(group, min_families)
         if sorted(map(canonical, group)) != sorted(map(canonical, checked.arms[arm])):
             raise ValueError("matcher changed fixed rows")
     export = canonical(arms)
-    seal.verify(expected_digest)
-    if digest(canonical(c)) != seal.arm_c_digest:
-        raise ValueError("C changed")
-    return MatchedArms(expected_digest, export, digest(expected_digest + export))
+    receipts = tuple(sorted(g["receipt_id"].strip() for g in grades))
+    return MatchedArms(
+        expected_digest,
+        export,
+        digest(expected_digest + export + canonical(receipts)),
+        counts["passed"],
+        counts["failed"],
+        counts["unresolved"],
+        receipts,
+    )
 
 
 def _gate(
@@ -323,23 +647,27 @@ def audit_sealed_arm_c_contrast(
     matched: MatchedArms,
     audit_ledger: Sequence[Row],
     min_c_failure_rate: Fraction = Fraction(1, 5),
+    *,
+    expected_arm_c_digest: str | None = None,
+    d_receipt_ids: Sequence[str] = (),
 ) -> Row:
-    """Grades are independent, already adjudicated ledger outcomes, never training labels."""
     seal.verify(matched.manifest_digest)
     arms = matched.arms
+    binding = matched.manifest_digest + matched.export + canonical(matched.d_receipt_ids)
     if (
-        digest(matched.manifest_digest + matched.export) != matched.export_digest
+        digest(binding) != matched.export_digest
         or canonical(arms[C]) != canonical(seal.arm_c)
+        or (expected_arm_c_digest is not None and expected_arm_c_digest != seal.arm_c_digest)
         or type(min_c_failure_rate) is not Fraction
-        or not 0 <= min_c_failure_rate <= 1
+        or not 0 < min_c_failure_rate <= 1
     ):
         raise ValueError("invalid match or threshold")
-    grades = _bound(arms[C], audit_ledger)
+    grades = _bound(arms[C], audit_ledger, [*matched.d_receipt_ids, *d_receipt_ids])
     totals = dict(passed=0, failed=0, unresolved=0)
     packs: dict[str, Counter[str]] = {}
     tasks: dict[str, Counter[str]] = {}
     for row, grade in zip(arms[C], grades, strict=True):
-        key = {"PASS": "passed", "FAIL": "failed"}.get(str(grade.get("verdict")), "unresolved")
+        key = _outcome(grade)
         task = row["problem_id"]
         totals[key] += 1
         tasks.setdefault(task, Counter())[key] += 1
@@ -354,7 +682,9 @@ def audit_sealed_arm_c_contrast(
         per_task=tasks,
         per_pack=packs,
         overlap=overlap,
-        failure_rate=rate,
+        c_failure_rate_num=rate.numerator,
+        c_failure_rate_den=rate.denominator,
+        c_failure_rate_str=str(rate),
         contrast_gate_passed=reason is None,
         reason=reason,
     )
