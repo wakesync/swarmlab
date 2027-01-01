@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/cluster/redemption.py, src/swarmlab/cluster/worker_ticket.py, src/swarmlab/cluster/ticket_issuer.py, src/swarmlab/core/jobticket.py, tests/test_itf_jobticket.py
-// last_checked_digest: 3013c93b819d41baa8a76ad8f27c2a373e3a8d7bd00e84ebb3d51ff8158c9caf
+// last_checked_digest: d5df88a52462d8372d43df0de8d504eae028a753ff4a6cb69a683ae86b089936
 // JobTicket v2: one durable writer, two different nonces, one execution slot.
 // Sampled safety only. Trust durable storage and witness continuity (no rollback).
 // Defer multi-party issuer accounting, unused-grant expiry reconciliation and
@@ -153,8 +153,8 @@ module jobticket_lifecycle {
   }
 
   // Keep long-lived executions in the sample without dropping any edge.
-  // Prefer commit, dispatch and completion, then advance the VM clock. A
-  // crash just before expiry exercises the offline supervisor as well.
+  // Split by hold time so that waiting is preferred across consecutive ticks,
+  // not just on the first draw. Exercise both admission and runtime expiry.
   def progress(n: State): bool =
     if (s.vms != Set())
       n.now > s.now or s.vms.exists(k => {
@@ -162,6 +162,15 @@ module jobticket_lifecycle {
         (t.phase == "committed" and n.tickets.get(k).phase == "running") or
         (s.online and not(n.online) and s.now + 1 == t.deadline)
       })
+    else if (ticketKeys.exists(k => {
+      val t = s.tickets.get(k)
+      t.phase == "held" and (not(s.online) or t.heldAt >= 3)
+    }))
+      if (s.online and s.now + 1 == exp) not(n.online) else n.now > s.now and s.now < exp
+    else if (s.slots.exists(k => {
+      val t = s.tickets.get(k)
+      t.phase == "committed" and t.heldAt % 2 == 0
+    })) n.now > s.now
     else n.vms != Set() or n.pending.size() > s.pending.size() or
       s.slots.exists(k => s.tickets.get(k).phase == "held" and n.tickets.get(k).phase == "committed")
 

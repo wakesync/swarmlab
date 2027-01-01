@@ -323,6 +323,21 @@ def test_quint_successors(tmp_path: Path) -> None:
                 t.phase in ("committed", "running") and t.deadline == due for t in state.tickets
             ):
                 positions["ticket_due"] += 1
+            if (
+                state.online
+                and not state.vms
+                and any(
+                    t.phase == "committed" and t.launches == 0 and t.deadline == due
+                    for t in state.tickets
+                )
+            ):
+                positions["unlaunched_due"] += 1
+            if (
+                ("restart", 0) in actions
+                and state.now >= 6
+                and any(t.phase == "held" for t in state.tickets)
+            ):
+                positions["restart_expired_hold"] += 1
             for k in state.vms:
                 ticket = state.get(k)
                 if ticket.deadline == due:
@@ -337,6 +352,8 @@ def test_quint_successors(tmp_path: Path) -> None:
     print(f"Sampled source positions: {positions}")
     assert set(positions) == {
         "ticket_due",
+        "unlaunched_due",
+        "restart_expired_hold",
         "online_due",
         "offline_due",
         "restart_running",
