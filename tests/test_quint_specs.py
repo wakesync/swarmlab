@@ -28,6 +28,7 @@ SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "referee_two_gate",
     "map_elites_archive",
     "task_ownership",
     "harness_turns",
@@ -98,6 +99,12 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample referee_two_gate inv_two_gate step=uncertain seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_disabled step=forceDisabled seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_single step=dropStop seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_minimums step=early seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_advisory step=trustBench seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_streak step=resetIgnored seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",

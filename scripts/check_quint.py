@@ -43,6 +43,25 @@ OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
 REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    "referee_two_gate": (
+        (
+            "inv_two_gate",
+            "inv_disabled",
+            "inv_single",
+            "inv_minimums",
+            "inv_advisory",
+            "inv_streak",
+        ),
+        (
+            "atThreshold",
+            "doubtful",
+            "fallback",
+            "singleRegression",
+            "advisoryPass",
+            "improved",
+            "ignoredMiddle",
+        ),
+    ),
     MAP_ELITES: (
         (
             "inv_bin",
@@ -628,6 +647,12 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("referee_two_gate", "uncertain", 35, "inv_two_gate"),
+    ("referee_two_gate", "forceDisabled", 35, "inv_disabled"),
+    ("referee_two_gate", "dropStop", 35, "inv_single"),
+    ("referee_two_gate", "early", 35, "inv_minimums"),
+    ("referee_two_gate", "trustBench", 35, "inv_advisory"),
+    ("referee_two_gate", "resetIgnored", 35, "inv_streak"),
     (MAP_ELITES, "binStep", 35, "inv_bin"),
     (MAP_ELITES, "overflowStep", 35, "inv_capacity"),
     (MAP_ELITES, "forgetStep", 35, "inv_history"),
