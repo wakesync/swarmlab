@@ -37,6 +37,7 @@ HISTORIES: tuple[tuple[tuple[int, int], ...], ...] = (
     ((1, 6), (4, 7), (5, 8)),
     ((1, 8),),
     ((1, 6),),
+    ((3, 10), (4, 10)),
 )
 
 
@@ -53,8 +54,11 @@ class Case:
     confidence: int
 
 
-COUNTERS = [(c, t, 0) for c, t in product(range(2, 5), range(4, 7))] + [
-    (3, 5, h) for h in range(1, len(HISTORIES))
+COUNTERS = [
+    (c, t, h)
+    for h in range(len(HISTORIES))
+    for c, t in product(range(2, 5), range(4, 7))
+    if h in (0, 14) or (c, t) == (3, 5)
 ]
 VERDICTS = [("missing", 0), ("invalid", 81)] + [
     (a.value, c) for a, c in product(RefereeAction, range(79, 82))
@@ -123,6 +127,7 @@ def call(x: Case) -> Result:
     # Best 8 represents the initial baseline, not an observed improvement.
     if x.advisory:
         relative = signal.best_relative
+        assert (relative is None) == (signal.best_metric is None)
         best = 8 if relative is None else 8 * relative
         assert signal.best_metric == (None if best == 8 else 2 * best)
     else:
@@ -145,7 +150,7 @@ def call(x: Case) -> Result:
 # Pin the entire final observation, including the input and the exact changes
 # from the real call. A different failure of the same invariant is not enough.
 CONTROLS: dict[str, tuple[str, int, Result]] = {
-    "uncertain": ("inv_two_gate", 2745, dict(gate="gate2_stop", choice="stop_plateau")),
+    "uncertain": ("inv_two_gate", 3825, dict(gate="gate2_stop", choice="stop_plateau")),
     "forceDisabled": ("inv_disabled", 104, dict(choice="stop_plateau")),
     "dropStop": ("inv_single", 107, dict(choice="continue")),
     "early": (
@@ -250,7 +255,7 @@ def replay(path: Path, steps: int, control: str | None = None) -> list[Result]:
 
 
 def test_complete_relation(tmp_path: Path) -> None:
-    assert len(set(CASES)) == len(CASES) == 5808
+    assert len(set(CASES)) == len(CASES) == 8184
     path = tmp_path / "sweep.json"
     # Include wraparound: every case must occur as a successor, not just init.
     run(path, "step", len(CASES))
@@ -294,3 +299,104 @@ def test_isolated_control(tmp_path: Path, step: str) -> None:
     path = tmp_path / "fault.json"
     run(path, step, 1)
     replay(path, 1, step)
+
+
+# Direct expectations outside the Quint product. With a second configuration,
+# the indexer clock starts on the second usable reading, never the first.
+ALT = RefereeConfig(
+    min_turns=7,
+    min_tool_calls=4,
+    stall_window=4,
+    max_consecutive_regressions=3,
+    confidence_threshold=65,
+    noise_floor_ratio=0.125,
+    minimize=False,
+)
+
+
+def test_second_sample_clock() -> None:
+    for first in (8, 10):  # unchanged or improved before the clock starts
+        samples = [BenchSample(1, first), BenchSample(4, first), BenchSample(6, first)]
+        for count in (1, 2, 3):
+            for turn, age in ((7, 3), (8, 4), (9, 5)):
+                signal = evaluate_gate1(
+                    ALT,
+                    turn=turn,
+                    tool_calls=4,
+                    turns_without_edit=1,
+                    bench_samples=samples[:count],
+                    baseline_metric=8,
+                    stall_min_samples=2,
+                )
+                assert signal.turns_since_improvement == (1 if count == 1 else age)
+                assert signal.should_escalate is (count >= 2 and turn >= 8)
+
+
+def test_maximize_noise_band() -> None:
+    # Exact band [7,9] around 8. 9.125 beats 8, but not by 1/8 of 9.125.
+    for metric, best, streak in (
+        (6, 8, 1),
+        (7, 8, 0),
+        (8, 8, 0),
+        (9, 8, 0),
+        (9.125, 9.125, 0),
+        (10, 10, 0),
+    ):
+        signal = evaluate_gate1(
+            ALT,
+            turn=7,
+            tool_calls=4,
+            turns_without_edit=0,
+            bench_samples=[BenchSample(7, metric)],
+            baseline_metric=8,
+        )
+        assert (signal.best_metric, signal.consecutive_regressions) == (best, streak)
+        assert not signal.should_escalate
+
+
+def test_alternate_limits() -> None:
+    samples = [BenchSample(t, 6) for t in (5, 6, 7)]
+    for turn, calls, count, expected in (
+        (6, 4, 3, False),
+        (7, 3, 3, False),
+        (7, 4, 2, False),
+        (7, 4, 3, True),
+    ):
+        signal = evaluate_gate1(
+            ALT,
+            turn=turn,
+            tool_calls=calls,
+            turns_without_edit=0,
+            bench_samples=samples[:count],
+            baseline_metric=8,
+        )
+        assert signal.should_escalate is expected
+        for confidence in (64, 65, 66):
+            verdict = Gate2Verdict(RefereeAction.STOP_REGRESSED, confidence, "judge")
+            assert combine_gates(ALT, signal, verdict).should_stop is (
+                expected and confidence >= 65
+            )
+
+
+def test_order_and_baselines() -> None:
+    # Chronological order seeds from 8, then two regressions. Non-finite
+    # readings in between cannot reset the streak or become the best.
+    signal = evaluate_gate1(
+        ALT,
+        turn=7,
+        tool_calls=4,
+        turns_without_edit=0,
+        bench_samples=[BenchSample(7, 6), BenchSample(6, float("inf")), BenchSample(5, 6, 8)],
+    )
+    assert (signal.best_metric, signal.consecutive_regressions) == (8, 2)
+    for paired in (None, 0, -1):
+        advisory = evaluate_gate1(
+            ALT,
+            turn=7,
+            tool_calls=4,
+            turns_without_edit=0,
+            bench_samples=[BenchSample(7, 6, paired)],
+            bench_advisory=True,
+        )
+        assert advisory.best_relative is None and advisory.best_metric is None
+        assert advisory.consecutive_regressions == 0

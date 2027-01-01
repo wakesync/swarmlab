@@ -1,30 +1,39 @@
 // covered_files: src/swarmlab/core/referee.py, tests/test_itf_referee.py
-// last_checked_digest: 7351dc190ee5b3f6a0d9a655769b333cb0d1ef1ffa0b10046a3008fb9805d082
+// last_checked_digest: fef7fbc9c2fa5ffb30191992b3d9bb3c71945549ebee4493466e6a10c35765bd
 // One independent pure call per step. Cross all on/only/advisory flags and
-// 11 verdicts with 66 scenarios: edits 2..4 x (empty bench at turns 4..6
+// 11 verdicts with 93 scenarios: edits 2..4 x (empty bench or completed
+// two-regression streak at every combination of turns 4..6
 // and calls 2..4, or 13 histories at turn 5 and calls 3). Minimums 5/3,
 // stall window 3, regression limit 2, stall_min_samples 1, confidence 80.
 // Minimize, baseline 8, noise 1/8: compare integers by cross multiplication.
 // Advisory pairs use raw 2*m and baseline 16 (relative m/8); unpaired
 // baseline ignored. Sorted (turn, m) pairs; negative turn encodes invalid.
-// Excludes parsing, scheduling, arbitrary floats and free-form reason text.
+// Python-only probes: maximize, other thresholds, stall_min_samples=2,
+// unsorted and non-finite samples, absent run baseline, missing/nonpositive
+// advisory pairs. No general coverage of other configurations, longer or
+// arbitrary histories, stall_min_samples>1, float rounding, parsing, judge
+// scheduling, malformed inputs or free-form reason text.
 module referee_two_gate {
   pure val histories = [
     [], [(5,10)], [(4,10),(5,10)], [(3,10),(4,10),(5,10)],
     [(3,10),(-4,6),(5,10)], [(3,10),(-4,10)], [(4,10),(6,6)], [(4,10),(6,10)],
-    [(1,10),(5,9)], [(1,10),(5,7)], [(1,10),(5,6)], [(1,6),(4,7),(5,8)], [(1,8)], [(1,6)]
+    [(1,10),(5,9)], [(1,10),(5,7)], [(1,10),(5,6)], [(1,6),(4,7),(5,8)], [(1,8)], [(1,6)],
+    [(3,10),(4,10)]
   ]
   pure val verdicts = ["missing","invalid","continue","stop_plateau","stop_regressed"]
-  pure val caseCount = 8 * 66 * 11
+  pure val scenarios = 93
+  pure val caseCount = 8 * scenarios * 11
   type Input = {on:bool, only:bool, advisory:bool, turn:int, calls:int, edits:int,
                 history:int, verdict:str, confidence:int}
   pure def scenario(i: int): Input = {
     val flags = i % 8
-    val j = (i / 8) % 66
-    val v = i / (8 * 66)
+    val j = (i / 8) % scenarios
+    val v = i / (8 * scenarios)
+    // Empty and completed-streak histories bracket the fixed-counter cases.
+    val grid = if (j<27) j else j-66
     {on:flags%2==1, only:(flags/2)%2==1, advisory:flags>=4,
-     turn:if (j<27) 4+(j/3)%3 else 5, calls:if (j<27) 2+j/9 else 3,
-     edits:2+j%3, history:if (j<27) 0 else 1+(j-27)/3,
+     turn:if (grid>=0) 4+(grid/3)%3 else 5, calls:if (grid>=0) 2+grid/9 else 3,
+     edits:2+j%3, history:if (j<27) 0 else if (j>=66) 14 else 1+(j-27)/3,
      verdict:verdicts.nth(if (v<2) v else 2+(v-2)/3),
      confidence:if (v<2) v*81 else 79+(v-2)%3}
   }
@@ -86,12 +95,12 @@ module referee_two_gate {
   // whole product cyclically so even a single run can check every step.
   action init = {
     nondet flags = 0.to(7).oneOf()
-    nondet j = 0.to(65).oneOf()
+    nondet j = 0.to(scenarios-1).oneOf()
     nondet v = 0.to(10).oneOf()
-    evaluate(flags+8*(j+66*v),"")
+    evaluate(flags+8*(j+scenarios*v),"")
   }
   action step = evaluate((index+1)%caseCount,"")
-  action uncertain = evaluate(5*528+8*13+1,"uncertain")
+  action uncertain = evaluate(5*8*scenarios+8*13+1,"uncertain")
   action forceDisabled = evaluate(8*13,"forceDisabled")
   action dropStop = evaluate(8*13+3,"dropStop")
   action early = evaluate(8*1+3,"early")
@@ -114,7 +123,7 @@ module referee_two_gate {
     r.choice!="stop_regressed", r.proposal!="stop_regressed"
   }
   // Independent suffix counts after removing invalid and future readings.
-  val inv_streak = r.streak==[0,1,2,3,2,1,1,1,0,0,0,2,0,0].nth(x.history)
+  val inv_streak = r.streak==[0,1,2,3,2,1,1,1,0,0,0,2,0,0,2].nth(x.history)
   val atThreshold = r.gate=="gate2_stop" and r.score==80
   val doubtful = r.gate=="gate2_continue" and requested
   val fallback = r.gate=="gate2_fallback" and x.verdict=="invalid"
