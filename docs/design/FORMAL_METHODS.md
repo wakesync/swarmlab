@@ -94,9 +94,13 @@ re-approval and relaunch are outside this model. Thus phase alone excludes
 old attempts. `complete` requires `committed`, so phase also blocks same-epoch
 late completions in `closing` or `finalized`. The epoch and execution ID
 comparisons record the intended contract, not independently verified fences.
-The negative control bypasses phase too. To sample delayed completions more
-often, crashes are eligible on four of eight draws with pending attempts,
-otherwise on one in eight.
+The negative control bypasses phase too. Three of four draws prefer a subset of
+the successors. Some holds wait for admission expiry and crash just before it;
+offline holds favor ticks toward expiry. Some committed tickets wait for their
+runtime deadline without a VM. Other draws in this subset favor commit, launch
+and VM creation, then ticks, acknowledgement of running and a crash just before
+the VM deadline. The fourth draw and any draw with an empty subset use the full
+set. The replay probe always compares the full set.
 `rejectStaleLaunch` consumes delayed invalid attempts. `unfencedStep` admits
 one after another key takes the slot, violating `inv_launch_authority`.
 Receipt messages carry `(key, execId)` independently of the delivery epoch.
