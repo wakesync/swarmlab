@@ -37,7 +37,22 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    REMOTE: (
+        (
+            "inv_deadline",
+            "inv_reservation",
+            "inv_nonce",
+            "inv_parent",
+            "inv_mirror",
+            "inv_signature",
+            "inv_hostile",
+            "inv_cap",
+            "inv_receipt",
+        ),
+        ("recovered", "fenced", "capped", "hostileDrift", "refusedReplay"),
+    ),
     "task_ownership": (
         ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
         ("contention", "released", "direct", "waiting", "terminal"),
@@ -579,6 +594,24 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    *(
+        (REMOTE, fault, 35, invariant)
+        for fault, invariant in zip(
+            (
+                "lateRetry",
+                "changedHost",
+                "reuseNonce",
+                "swapParent",
+                "skipMirror",
+                "skipSignature",
+                "countAccepted",
+                "promote",
+                "trustDraft",
+            ),
+            FIXED[REMOTE][0],
+            strict=True,
+        )
+    ),
     ("task_ownership", "overwrite", 35, "inv_create"),
     ("task_ownership", "steal", 35, "inv_claim"),
     ("task_ownership", "foreign", 35, "inv_complete"),
