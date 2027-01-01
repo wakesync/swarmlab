@@ -105,6 +105,7 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
 
     (repo / "specs/quint").mkdir(parents=True)
     digest = hashlib.sha256(b"uv.lock\0" + (repo / "uv.lock").read_bytes() + b"\0").hexdigest()
+    (repo / "specs/quint/coverage.json").write_text(json.dumps({"minimal": ["uv.lock"]}))
     (repo / "specs/quint/minimal.qnt").write_text(
         f"// covered_files: uv.lock\n// last_checked_digest: {digest}\nmodule minimal {{}}\n"
     )

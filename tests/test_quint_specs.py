@@ -339,3 +339,24 @@ def test_drift_rejects_changed_source(tmp_path: Path) -> None:
     (tmp_path / "src/swarmlab/core/rlvr_session.py").write_text("# changed")
     with pytest.raises(ValueError, match="covered files changed"):
         verify(tmp_path, spec)
+
+
+@pytest.mark.parametrize("spec", sorted(SPECS.glob("*.qnt")), ids=lambda path: path.stem)
+def test_drift_rejects_rehashed_subset(spec: Path, tmp_path: Path) -> None:
+    import hashlib
+    import runpy
+    import shutil
+
+    directory = shutil.copytree(SPECS, tmp_path / "quint")
+    source = "src/swarmlab/core/relay.py"
+    digest = hashlib.sha256(source.encode() + b"\0" + (ROOT / source).read_bytes() + b"\0")
+    changed = directory / spec.name
+    changed.write_text(
+        f"// covered_files: {source}\n// last_checked_digest: {digest.hexdigest()}\n"
+    )
+    verify = runpy.run_path(str(ROOT / "scripts/check_spec_drift.py"))["verify"]
+    with pytest.raises(ValueError, match="drift inputs differ"):
+        verify(ROOT, changed)
+    changed.unlink()
+    with pytest.raises(ValueError, match="Quint coverage mismatch"):
+        verify(ROOT, next(directory.glob("*.qnt")))
