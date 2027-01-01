@@ -1,6 +1,11 @@
 """Offline locked Gym registry. Build in a trusted single-writer mirror root.
 
 Reset keys remain qualified IDs. The command targets a future Witness-only image.
+Its swarmlab.rlvr.gym_verify must exit nonzero on rejection or insufficient
+improvement: neither a 1.01x no-op nor a passed: 0 ticket may earn PASS.
+Emit JSON stdout with numeric speedup or numeric passed (0/1), not booleans,
+which parse_stdout_metrics drops. Run algo/CPU adapters on a clean export
+of the patched working tree without .git.
 """
 
 import hashlib
@@ -63,6 +68,15 @@ class GymTaskBinding:
 class GymBindingManifest:
     split: Split
     bindings: tuple[GymTaskBinding, ...]
+
+    def resolve_qualified_id(self, problem_id: str) -> str:
+        """Resolve a harvestable training ID from a preflighted manifest."""
+        for binding in self.bindings:
+            if binding.problem_id == problem_id:
+                if self.split != "train" or binding.split != "train":
+                    raise ValueError("held-out rows must never train")
+                return binding.qualified_id
+        raise KeyError(problem_id)
 
     @property
     def sha256(self) -> str:
@@ -233,11 +247,19 @@ class _ExactFileGate(PatchGuardGate):
 
     def inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
         decision = super().inspect(problem, patch_diff)
-        if decision.ok and decision.touched_paths != problem.allowed_paths:
+        # The generic guard permits creation/deletion. Match paired headers
+        # so an added source line containing '++ /dev/null' remains legal.
+        if decision.ok and (
+            decision.touched_paths != problem.allowed_paths
+            or re.search(
+                r"(?m)^--- /dev/null$|^--- a/[^\n]+\n\+\+\+ /dev/null$|^(?:deleted|new) file mode ",
+                patch_diff,
+            )
+        ):
             return GateDecision(
                 ok=False,
                 verdict=Verdict.REJECTED_HOSTILE,
-                reason="expected exact Gym filename",
+                reason="expected edit to existing Gym file",
                 touched_paths=decision.touched_paths,
             )
         return decision
@@ -253,6 +275,7 @@ def _fleet(t: GymTask, b: GymTaskBinding) -> FleetTask:
     problem = ProblemSpec(
         problem_id=b.problem_id,
         title=t.problem_id,
+        tags=(f"pack:{b.pack}", f"split:{b.split}") + (("never_train",) if t.held_out else ()),
         description="\n".join((t.goal, *t.rules, t.test_cmd)),
         repo_url=str(b.mirror),
         base_sha=b.base_sha,
@@ -264,18 +287,30 @@ def _fleet(t: GymTask, b: GymTaskBinding) -> FleetTask:
     return FleetTask(problem, RepoSource(repo_path=str(b.mirror)), _ExactFileGate(mirror=b.mirror))
 
 
-def _root(path: Path) -> Path:
+def _root(path: Path, *, create: bool = False) -> Path:
     if ".." in path.parts or path.absolute() != path.resolve():
         raise ValueError("unsafe mirror root")
-    return path.absolute()
+    root = path.absolute()
+    try:
+        if create:
+            # parents=True ignores mode on intermediate components.
+            for component in (*reversed(root.parents), root):
+                if not component.exists():
+                    component.mkdir(mode=0o755)
+                    component.chmod(0o755)
+        mode = root.lstat().st_mode
+    except OSError as exc:
+        raise ValueError("unavailable mirror root") from exc
+    if not stat.S_ISDIR(mode) or mode & 0o022:
+        raise ValueError("unsafe mirror root")
+    return root
 
 
 def build_tasks(
     split: Split, mirror_root: Path, *, allow_held_out: bool = False
 ) -> tuple[dict[str, FleetTask], GymBindingManifest]:
     rows = _select(split, allow_held_out)
-    root = _root(mirror_root)
-    root.mkdir(parents=True, exist_ok=True)
+    root = _root(mirror_root, create=True)
     tasks: dict[str, FleetTask] = {}
     bindings: list[GymTaskBinding] = []
     for t in rows:
