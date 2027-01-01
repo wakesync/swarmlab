@@ -58,7 +58,7 @@ SwarmLab is designed around modular problem adapters and arenas backed by mechan
 ### Active v2 Buildout (In Progress & Planned)
 
 - **Tick-by-Tick Replayable Swarm Telemetry & Public DVR *(In progress, Slice 1)*:** Event-sourced `SwarmEvent` v1 firehose in SQLite WAL, fail-closed secret scrubbing with `full` and `summary_only` export projections, deterministic stdlib `gzip` chunk + keyframe snapshots published via zero-dependency SigV4 to object storage (Cloudflare R2), O(1)-seek browser DVR playback, and an importer for native `dmarzzz/OpenSwarm` public replay exports.
-- **Multi-Node MicroVM Scale-Out & Signed Agent Board *(Planned, Slice 2)*:** Resident guests are [measured up to 360 on six hosts](docs/receipts/2026-12-31/6node-360vm-scale.md). Hibernation is [measured on one host](docs/receipts/2026-12-31/t104-live-hibernation-density.md) with 128 logical sessions on 24 resident slots. Still planned: hibernation on the other hosts, and larger clusters. Also add a server-authenticated Ed25519-signed agent message board over `vsock`, and align `swarmlab.sandbox.openswarm` to upstream `dmarzzz/OpenSwarm` CLI/TOML contracts so each host can run independently verified OpenSwarm worlds.
+- **Multi-Node MicroVM Scale-Out & Signed Agent Board *(Partly built, Slice 2)*:** Resident guests are [measured up to 360 on six hosts](docs/receipts/2026-12-31/6node-360vm-scale.md). Hibernation is [measured on one host](docs/receipts/2026-12-31/t104-live-hibernation-density.md) with 128 logical sessions on 24 resident slots. Still planned: hibernation on the other hosts, and larger clusters. The Ed25519-signed agent board already ships in `swarmlab.cluster.fleet_runner` (`--board-db`); only its `vsock` transport is planned. Also planned: align `swarmlab.sandbox.openswarm` to upstream `dmarzzz/OpenSwarm` CLI/TOML contracts so each host can run independently verified OpenSwarm worlds.
 - **Parallel Custom-Model Evals Arena *(Planned, Slice 3)*:** Point SwarmLab at any OpenAI-compatible model endpoint and run hundreds of isolated sandbox tasks in parallel on paired A/B seeds (candidate vs. base/stock) with automated pass rate, refusal rate, anti-vacuity, latency, and USD-per-win scorecards plus permanent DVR replay links.
 - **Controlled Cohort & Isolated Cyber Range Arena *(Planned, Slice 4)*:** Run structured cohort studies (such as abliterated open-weight models vs. stock models, or Red Team vs. Blue Team under an availability SLA) strictly against locally hosted, owned target microVMs on default-DROP `nftables` virtual range networks with zero internet egress and HMAC flag oracles.
 - **Yukon-Style BYOK Sponsor-a-Run Queue *(Planned, Slice 5)*:** Zero-billing community run queue where donors submit a fresh spend-capped API key sealed client-side with X25519 `crypto_box_seal`, decrypted strictly in RAM inside the host inference gateway for pre-audited arena templates, never exposed to guests, and wiped immediately after completion.
@@ -101,17 +101,19 @@ There is no fixed 300-agent limit in SwarmLab.
 | Cluster coordinator & host-side inference gateway (`cluster`) | **Shipped on `main`** | Authenticated heartbeats, SSE telemetry, per-slot token reservations and accounting, deadlines, header allowlist |
 | Read-only dashboard & atomic static frontier explorer (`dashboard`) | **Shipped on `main`** | Zero-CDN export, SHA-256 manifest, fail-closed verify mode, atomic directory swap |
 | Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented. Live FlashProve results of 2026-12-31: a [paired Witness climb on one node](docs/receipts/2026-12-31/fp2-witness-6wave-climb.md) (evidence tier `LIMITED`) and [three solo against swarm runs](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) with 0, 4 and 2 verified passes for solo agents and 1, 0 and 0 for the swarm |
-| Repo self-governance (`scripts/gate.py`, `spec_lock.py`, `interrogate.py`, `.smithers/`) | **Shipped on `main`** | 6 deterministic gates (lint, types, test, arch, docs, locks) + standalone PR interrogation tool |
+| Repo self-governance (`scripts/gate.py`, `spec_lock.py`, `interrogate.py`, `.smithers/`) | **Shipped on `main`** | 7 deterministic gates (lint, types, quint, test, arch, docs, locks) + standalone PR interrogation tool |
 | Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
+| Jailed Witness verification (worker `--jailed-verify`) | **Shipped on `main`, used live** | `/v1/verify` runs in a fresh jailed Firecracker microVM. Two solo passes in the [V3-E-01 v2 run](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md#v2-24-turns) reached `VERIFIED_ORACLE` (level 4); the FP2 climb stayed `LIMITED` because it had no Surface C replays |
 | Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
 | Six-node Firecracker density run (`Slice 2`) | **Measured, resident guests only** | [300 guests held for 300 s, 360 for 60 s](docs/receipts/2026-12-31/6node-360vm-scale.md), light turns |
-| Firecracker hibernation (`Slice 2`) | **Measured on one node** | [128 logical sessions on 24 resident slots](docs/receipts/2026-12-31/t104-live-hibernation-density.md), 128 thaws, 0 terminal errors (with temporary capacity refusals retried), median wake 15.5 s under load. Host side on `main`; the guest helper is not in this repository, and checkpoint hibernation is not switched on across the cluster |
+| Firecracker hibernation (`Slice 2`) | **Measured on one node** | [128 logical sessions on 24 resident slots](docs/receipts/2026-12-31/t104-live-hibernation-density.md), 128 thaws, 0 terminal errors (with temporary capacity refusals retried), median wake 15.5 s under load. The host side, guest port-5001 helper and manifest tooling are on `main`. The helper on `main` has a different digest from the one pinned in that run, and checkpoint hibernation is not switched on across the cluster |
 | 600 to 1,000 logical sessions (`Slice 2`) | **Not achieved** | Five of the six nodes use thin pools, which do not support checkpoints yet |
 | GPU serving on SM120 (Blackwell) | **Partial pass** | [41 of 41 requests served](docs/receipts/2026-12-31/gate1-vast-sm120.md) after two overrides; the pinned profile failed to start |
 | LoRA and RL training on a GPU | **Pilot run** | [24 SFT steps and 6 RL updates on one L4](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Held-out loss fell 14.9% on 4 prompts, but the 95% interval includes zero. The RL reward was a filename check, not a verified patch |
 | Full Loop 2 RLVR experiment (several arms, verified against unverified trajectories) | **First small run, null result** | [Held-out passes stayed at 3 of 8](docs/receipts/2026-12-31/v1e06-loop2-rlvr.md) with verified data and after RL. The grader rejected correct `**` answers, so the RL rewards are not a learning curve. A rerun with several seeds is needed |
 | Solo against swarm, V3-E-01 v3 | **In progress** | [Three earlier runs](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) showed no reliable benefit from the swarm |
-| Ed25519-signed vsock agent board (`Slice 2`) | **Planned** | Sequenced after the density run |
+| Ed25519-signed agent board (`cluster/fleet_runner.py`, `cluster/fleet_board.py`) | **Shipped on `main`** | Opt-in with `--board-db`; posts are signed and verified on the coordinator |
+| `vsock` transport for the signed board (`Slice 2`) | **Planned** | The board itself does not depend on it |
 | Parallel Custom-Model Evals, Isolated Cyber Range, BYOK Sponsor Queue, OSINT (`Slices 3-6`) | **Planned** | Sequenced behind Slices 1 and 2 |
 
 ### Bare-metal receipts
@@ -142,7 +144,7 @@ Layer 0: Contracts & Ledger (swarmlab.contracts)
   (zero subprocess, zero network)
         ^
 Layer 1: Sandbox, Witness & Research Harness (swarmlab.sandbox, swarmlab.harness)
-  patch_guard -> Surface B/C anti-vacuity -> Docker / LocalProcess / OpenSwarm (planned) -> Witness receipt
+  patch_guard -> Surface B/C anti-vacuity -> Docker / LocalProcess / OpenSwarm (prototype) -> Witness receipt
   ModelAdapter (HTTP / CLI / mock) -> bounded ResearchLoop -> multi-model arena & grafting -> scrubbed trajectories & RLVR pilot
         ^
 Layer 2: Adapters, Cluster & Dashboard (swarmlab.adapters, swarmlab.cluster, swarmlab.dashboard)
@@ -150,7 +152,7 @@ Layer 2: Adapters, Cluster & Dashboard (swarmlab.adapters, swarmlab.cluster, swa
   Read-only telemetry server & deterministic static frontier explorer
         ^
 Layer 3: Thin CLI & Deterministic Gates (swarmlab.cli, scripts/, .smithers/)
-  swarmlab CLI verbs, Smithers JSON stdio step protocol, 6-target gate runner with tree hashing
+  swarmlab CLI verbs, Smithers JSON stdio step protocol, 7-target gate runner with tree hashing
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed layer specification.
@@ -162,6 +164,7 @@ Every `VerificationReceipt` records `sandbox_kind` and `security_acceptance`. Th
 | `sandbox_kind` | Backend | `security_acceptance` | Current status & role |
 | --- | --- | --- | --- |
 | `openswarm_firecracker` | Jailed Firecracker microVM via `dmarzzz/OpenSwarm` | `True` permitted | Implemented prototype in `sandbox/openswarm.py`; upstream CLI/TOML alignment planned in Slice 2 |
+| `openswarm_firecracker` | Worker `/v1/verify` with `--jailed-verify`: fresh jailed Firecracker microVM | `True` only when the VM ran under the jailer and teardown was verified clean | Working on `main`; produced the live `VERIFIED_ORACLE` passes of 2026-12-31. See the [security model](docs/SECURITY_MODEL.md#layer-3-sandbox-trust-tiers) |
 | `docker` | `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs/CPU/RAM/PIDs | Always `False` | Working on `main`; dev and CI defense in depth, shared host kernel |
 | `local_process` | Hermetic temp checkout, clean environment, timeout | Always `False` | Working on `main`; trusted local dev only, fails closed without `--allow-unsandboxed-reason` |
 
@@ -197,7 +200,7 @@ uv run swarmlab doctor
 
 Additional repository scripts under `scripts/`:
 
-- `python3 -B scripts/gate.py all`: run all 6 deterministic verification gates (`lint`, `types`, `test`, `arch`, `docs`, `locks`) and emit a JSON receipt under `.runs/gates/`.
+- `python3 -B scripts/gate.py all`: run all 7 deterministic verification gates (`lint`, `types`, `quint`, `test`, `arch`, `docs`, `locks`) and emit a JSON receipt under `.runs/gates/`.
 - `python3 -B scripts/spec_lock.py` (CI gate): verify frozen problem spec and verifier hashes.
 - `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): run cross-family PR claim interrogation checks.
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
@@ -260,9 +263,10 @@ Mode-routed operational playbooks via [AGENTS.md](AGENTS.md):
 
 ```bash
 uv sync
-python3 -B scripts/gate.py all      # lint (ruff), types (pyright --strict), test (pytest), arch, docs, locks
+python3 -B scripts/gate.py all      # lint (ruff), types (pyright --strict), quint, test (pytest), arch, docs, locks
 python3 -B scripts/gate.py lint     # ruff check + format check
 python3 -B scripts/gate.py types    # pyright --strict
+python3 -B scripts/gate.py quint    # formal spec drift check + Quint lifecycle simulations
 python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
 python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
 ```
