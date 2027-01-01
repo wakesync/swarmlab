@@ -1603,3 +1603,53 @@ def test_held_slots_and_fixed_credit_move_the_midpoint() -> None:
         "a": 1,
         "b": 0,
     }
+
+
+def test_fixed_tier_contest_without_shared_workers() -> None:
+    hills = [HillSpec(k, k, k, inference_tier="oss") for k in "ab"]
+    workers = [WorkerCapability(k, k, frozenset(), 1, 0) for k in "ab"]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(10, 1), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+
+
+def test_occupied_minimum_bridges_compute_and_flexible_minimum_links_tiers() -> None:
+    workers = [WorkerCapability(k, "x", frozenset(k), 1, 0) for k in "uv"]
+    hills = [
+        HillSpec("a", "a", "x", frozenset("u")),
+        HillSpec("b", "b", "x", frozenset("v")),
+        HillSpec("m", "m", "x", min_slots=1, max_slots=1),
+    ]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(10, 10), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+    workers.append(WorkerCapability("w", "y", frozenset(), 1, 0))
+    tiers = [
+        replace(hills[0], inference_tier="frontier"),
+        replace(hills[1], inference_tier="oss"),
+        replace(hills[2], required_hardware="y"),
+    ]
+    plan = allocate_portfolio(tiers, workers, PoolHeadroom(1, 1), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+
+
+def test_incoming_credit_clips_to_current_held_load() -> None:
+    workers = [WorkerCapability("u", "x", frozenset(), 1, 0)]
+    hills = [HillSpec("a", "a", "x"), HillSpec("b", "b", "x")]
+    credit = {"a": CREDIT_UNIT, "b": 5 * CREDIT_UNIT}
+    assert allocate_portfolio(hills, workers, PoolHeadroom(1, 0), credit=credit).credit_grants == (
+        "a",
+    )
+    hills[1] = replace(hills[1], active_slots=2)
+    assert allocate_portfolio(
+        hills, workers, PoolHeadroom(1, 0), credit={"b": 5 * CREDIT_UNIT}
+    ).credit_grants == ("b",)
+
+
+def test_positive_score_below_credit_resolution() -> None:
+    hills = [HillSpec("a", "a", "x", recent_improvements=CREDIT_UNIT * 10), HillSpec("b", "b", "x")]
+    plan = allocate_portfolio(
+        hills, [WorkerCapability("u", "x", frozenset(), 1, 0)], PoolHeadroom(1, 0)
+    )
+    assert plan.credit_groups == ({"a": CREDIT_UNIT - 1, "b": 1},)

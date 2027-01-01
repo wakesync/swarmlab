@@ -1409,3 +1409,90 @@ def test_last_reservation_rotates_across_disjoint_tiers(monkeypatch: pytest.Monk
     monkeypatch.setattr(daemon_mod, "MAX_TRACKED_SLOTS", 1)
     trace = dispatch_trace(sup, 400, ROOM)
     assert [trace.count(k) for k in "ab"] == [204, 196]
+
+
+def test_registration_during_dispatch_does_not_inherit_credit(tmp_path: Path) -> None:
+    sup = competing()
+
+    def dispatch(h: str, w: str, url: str) -> None:
+        assert sup.remove_hill("b")
+        sup.register_hill(HillSpec("b", "new", "cpu"))
+
+    sup.dispatcher = dispatch
+    take_one(sup)
+    assert sup.get_hill("b").problem_id == "new"
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "a": -49_000_000_000
+    }
+
+
+def test_interrupt_charges_successful_prefix(tmp_path: Path) -> None:
+    def dispatch(h: str, w: str, url: str) -> None:
+        if h == "b":
+            raise KeyboardInterrupt
+
+    sup = PortfolioSupervisor(registry(2), dispatch)
+    for k in "abc":
+        sup.register_hill(HillSpec(k, k, "cpu"))
+    with pytest.raises(KeyboardInterrupt):
+        sup.tick(2, headroom=ROOM)
+    assert [s.hill_id for s in sup.list_reservations()] == ["a"]
+    credit = json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"]
+    assert -51_000_000_000 < credit["a"] < -49_000_000_000
+    assert 49_000_000_000 < credit["c"] < 51_000_000_000
+    assert "b" not in credit
+
+
+def test_balance_clips_after_service(tmp_path: Path) -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    for k in "ab":
+        sup.register_hill(HillSpec(k, k, "cpu"))
+    path = sup.save_state(tmp_path / "state")
+    state = json.loads(path.read_text())
+    state["fair_credit"] = dict.fromkeys("ab", 100_000_000_000)
+    path.write_text(json.dumps(state))
+    sup.load_state(path, replace=True)
+    assert take_one(sup) == "a"
+    assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {
+        "a": 50_000_000_000,
+        "b": 100_000_000_000,
+    }
+
+
+def test_partial_success_counts_minimum_before_discretionary_grants(tmp_path: Path) -> None:
+    calls = 0
+
+    def dispatch(h: str, w: str, url: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("first attempt failed")
+
+    sup = PortfolioSupervisor(registry(2), dispatch)
+    sup.register_hill(HillSpec("a", "a", "cpu", min_slots=1, priority=5))
+    sup.register_hill(HillSpec("b", "b", "cpu"))
+    result = sup.tick(2, headroom=ROOM)
+    assert result.plan.credit_grants == ("a",)
+    assert len(result.dispatched) == 1
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {}
+
+
+def test_partial_success_uses_earliest_grant_independent_of_worker_order(tmp_path: Path) -> None:
+    calls = 0
+
+    def dispatch(h: str, w: str, url: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("first attempt failed")
+
+    sup = PortfolioSupervisor(registry(3), dispatch)
+    for k, p in [("a", 3), ("b", 2), ("c", 1)]:
+        sup.register_hill(HillSpec(k, k, "cpu", priority=p, max_slots=1 if k == "b" else 3))
+    result = sup.tick(2, headroom=ROOM)
+    assert result.plan.credit_grants == ("a", "b", "a")
+    assert result.plan.credit_until == {"a": 3, "b": 2, "c": 3}
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "b": -33_333_333_334,
+        "c": 33_333_333_334,
+    }
