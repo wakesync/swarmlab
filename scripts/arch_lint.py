@@ -223,6 +223,7 @@ HYGIENE_PATTERNS = (
     ),
     ("PEM private key header", re.compile(r"-----BEGIN " + r"(?:[A-Z0-9]+ )*PRIVATE KEY-----")),
     ("absolute home path", re.compile(r"(?<![\w.:/])/" + r"(?:home|Users)/[A-Za-z0-9._-]+/")),
+    ("private workspace path", re.compile(r"\.molt" + r"bot\b", re.IGNORECASE)),
 )
 
 

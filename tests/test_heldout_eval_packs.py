@@ -137,6 +137,7 @@ def test_splits_match_the_adapters(files: Files) -> None:
     assert manifest["train_exclusion"]["overlap"] == 0
     assert manifest["train_exclusion"]["train_ids_sha256"] == g.digest(g.canonical(sorted(train)))
     assert h.PACKS[ALGO].lock_sha256 == algo.LOCK_SHA256
+    assert h.PACKS[OSS].lock_sha256 == oss.LOCK_SHA256
 
 
 def test_ledger_is_held_out_only_in_the_ticket_pack(files: Files) -> None:

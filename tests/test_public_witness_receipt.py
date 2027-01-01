@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import os
 import subprocess
 import traceback
 from pathlib import Path
@@ -295,14 +295,12 @@ def test_canaries(receipt: PublicWitnessReceipt, monkeypatch: pytest.MonkeyPatch
 def test_noble(receipt: PublicWitnessReceipt) -> None:
     # Parity for honestly generated signatures only: Python's cofactorless and
     # Noble's cofactored verification equations can differ on torsion inputs.
-    if shutil.which("node") is None:
-        pytest.skip("Node.js not installed")
-    module = (
-        Path.home()
-        / ".moltbot/projects/swarmlab-orch/web-mc-v1/node_modules/@noble/curves/ed25519.js"
-    )
-    if not module.is_file():
-        pytest.skip("optional local noble curves not installed")
+    configured = os.environ.get("SWARMLAB_NOBLE_ED25519_JS")
+    modules = Path(__file__).resolve().parents[1] / ".smithers" / "node_modules"
+    if not configured and not os.environ.get("CI") and not modules.exists():
+        pytest.skip("Install Smithers dependencies or set SWARMLAB_NOBLE_ED25519_JS")
+    module = Path(configured) if configured else modules / "@noble/curves/ed25519.js"
+    module = module.resolve(strict=True)
     script = r"""
     import assert from 'node:assert/strict';
     import {readFileSync} from 'node:fs';
@@ -330,3 +328,30 @@ def test_noble(receipt: PublicWitnessReceipt) -> None:
         check=True,
         timeout=15,
     )
+
+
+def test_alias_binding_and_rotation(receipt: PublicWitnessReceipt) -> None:
+    bound = PIN.model_copy(update={"node_alias": receipt.node_alias})
+    other = PinnedPublicKey(
+        key_id="other",
+        public_key_hex=ed25519.public_key_from_seed(bytes(32)).hex(),
+        status="active",
+        node_alias=receipt.node_alias,
+    )
+    with pytest.raises(ValueError, match="duplicate active signer alias"):
+        PinnedKeyring(keys=(bound, other))
+    with pytest.raises(ValueError, match=r"^signer alias mismatch$"):
+        verify_public_witness_receipt(receipt, PinnedKeyring(keys=(PIN, other)))
+    ring = PinnedKeyring(keys=(bound, other.model_copy(update={"status": "revoked"})))
+    assert verify_public_witness_receipt(receipt, ring).key_pinned
+    wrong = bound.model_copy(update={"node_alias": "node-02"})
+    with pytest.raises(ValueError, match=r"^signer alias mismatch$") as caught:
+        verify_public_witness_receipt(receipt, PinnedKeyring(keys=(wrong,)))
+    assert type(caught.value) is ValueError
+
+
+def test_expected_nonce_privacy(receipt: PublicWitnessReceipt) -> None:
+    canary = "refused-binding-canary"
+    with pytest.raises(ValueError, match=r"^unexpected request nonce$") as caught:
+        verify_public_witness_receipt(receipt, RING, expected_request_nonce=canary)
+    assert canary not in repr(caught.value)

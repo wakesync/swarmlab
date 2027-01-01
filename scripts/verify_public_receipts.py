@@ -1,15 +1,34 @@
 #!/usr/bin/env python3
-"""Check the public receipts in docs/receipts/2026-12-31.
+"""Check a signed V1 exhibit or historical receipt content.
 
-Without options, this checks what a reader can check: the privacy scan of every file, and that
-each redacted envelope agrees with itself, with its pinned patch and with the paired results.
+v1 --root BUNDLE --manifest EXPECTATIONS --pins KEYRING
+Supply both JSON files independently of BUNDLE. KEYRING is a public PinnedKeyring
+with node_alias on every active key. EXPECTATIONS contains fact_id, base_sha,
+verify_cmd_sha256, patch_sha256, attempt_public_id, dvr_manifest_sha256 (nullable),
+min_distinct_signers and requests (an exact object mapping scheduled nonce to key_id).
+Only sealed passes count. This does not authenticate performance metrics.
+
+Example: uv run python scripts/verify_public_receipts.py v1 --root bundle --manifest policy.json --pins pins.json
+Sample policy.json (replace example values with independently trusted expectations):
+{
+  "fact_id": "fact-01", "attempt_public_id": "60f7f2e0b526",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verify_cmd_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "patch_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "dvr_manifest_sha256": null, "min_distinct_signers": 1,
+  "requests": {"rerun-01": "witness-01"}
+}
+
+Without --identity-file, legacy checks docs/receipts/2026-12-31 for privacy and verifies that
+each redacted envelope agrees with itself, with its pinned patch and with the paired results. It
+also recomputes the speedups that the FP2 report states, and checks its LIMITED evidence tier.
 
 It does not check signatures then. The Witness signed the host name, worker instance and run
 name, and the privacy scan refuses those, so the public copies lack them. The publisher can
 pass them with --identity-file. That checks both Ed25519 signatures of every envelope against
 the pinned keys, and that four kinds of altered copies are refused.
 
-Exit codes: 0 all requested checks passed, 1 a check failed.
+Exit codes: 0 all requested checks passed, 1 a check failed, 2 invalid CLI arguments.
 """
 
 from __future__ import annotations
@@ -17,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
@@ -25,12 +45,22 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
 
+from pydantic import BaseModel, ConfigDict, Field
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.contracts.mission_control import scan_public_payload
+from swarmlab.contracts.public_receipt import PinnedKeyring, PublicWitnessReceipt
 from swarmlab.contracts.witness_output import observe_verifier_output
-from swarmlab.dashboard.public_exhibit import WitnessEvidence, check_witness_evidence
+from swarmlab.dashboard.loss_curve import loads_strict
+from swarmlab.dashboard.public_exhibit import (
+    RECEIPT_DIR,
+    WitnessEvidence,
+    check_witness_evidence,
+    load_public_exhibit,
+)
 from swarmlab.dashboard.static_export import StaticExportError
 from swarmlab.harness._secret_guard import detect_credential
+from swarmlab.telemetry import flusher
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 RECEIPTS: Final = ROOT / "docs" / "receipts" / "2026-12-31"
@@ -46,8 +76,14 @@ REPORTS: Final = (
     "gate1-vast-sm120.md",
     "t104-live-hibernation-density.md",
     "v1e06-live-gpu-lora-rlvr-pilot.md",
+    "v1e06-loop2-rlvr.md",
     "v3e01-24t-v2-autonomous-fleet.md",
 )
+FP2_REPORT: Final = "fp2-witness-6wave-climb.md"
+# No envelope has a signed hostile replay, so none can count above LIMITED.
+EVIDENCE_TIER: Final = "LIMITED"
+PAIRED_SPEEDUP: Final = "2.0168"
+UNPAIRED_SPEEDUP: Final = "2.2375"
 METRIC: Final = "verify_wall_s"
 PROBLEM: Final = "fp2-verifier-indexer-cpu"
 BASE_SHA: Final = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
@@ -247,6 +283,10 @@ def check_content(name: str, document: Json, candidate: str, key_id: str) -> Jso
         and run["firecracker_rc"] == 0,
         f"{name}: not a sealed run",
     )
+    _need(
+        not any("hostile" in key.lower() for key in (*document, *envelope, *run)),
+        f"{name}: hostile replay fields do not fit the {EVIDENCE_TIER} tier",
+    )
     observed = observe_verifier_output(
         run["stdout"],
         exit_code=run["exit_code"],
@@ -280,6 +320,42 @@ def check_pairs(benches: Mapping[str, Json]) -> None:
         candidate = benches[f"{pair.wave}-candidate-{pair.candidate}.json"]
         separated = candidate["verify_wall_max_s"] < control["verify_wall_min_s"]
         _need(separated is pair.confirmed, f"wave {pair.wave}: the stated verdict is wrong")
+
+
+def check_speedups(benches: Mapping[str, Json]) -> None:
+    """Recompute the product of the confirmed pairs and the unpaired total."""
+    paired = math.prod(
+        benches[f"{pair.wave}-control-{pair.control}.json"][METRIC]
+        / benches[f"{pair.wave}-candidate-{pair.candidate}.json"][METRIC]
+        for pair in PAIRS
+        if pair.confirmed
+    )
+    record = [pair for pair in PAIRS if pair.confirmed][-1]
+    last = benches[f"{record.wave}-candidate-{record.candidate}.json"]
+    unpaired = benches["00-baseline.json"][METRIC] / last[METRIC]
+    _need(f"{paired:.4f}" == PAIRED_SPEEDUP, "the paired speedup is wrong")
+    _need(f"{unpaired:.4f}" == UNPAIRED_SPEEDUP, "the unpaired speedup is wrong")
+
+
+# The signed host, worker and run names are withheld, so the report must say what that costs.
+WITHHELD_SIGNATURE_CAVEATS = (
+    "**No signature that a reader can check.** The envelopes are signed, "
+    "but these copies lack names that the signatures cover.",
+    "The host name, worker instance and run name were removed. "
+    "Those names are part of the signed bytes, "
+    "so **a reader cannot verify the signatures from these copies**.",
+)
+
+
+def check_fp2_report(text: str) -> None:
+    """The report must state the speedups, the evidence tier and the signature limits."""
+    for phrase in (
+        f"multiply to {PAIRED_SPEEDUP}x",
+        f"a factor of {UNPAIRED_SPEEDUP}",
+        f"**Evidence tier: `{EVIDENCE_TIER}`.**",
+        *WITHHELD_SIGNATURE_CAVEATS,
+    ):
+        _need(phrase in text, f"{FP2_REPORT}: missing statement: {phrase}")
 
 
 def _flip(signature: str) -> str:
@@ -367,6 +443,9 @@ def verify(root: Path, identity_file: Path | None = None) -> Report:
     nonces = {document["envelope"]["request_nonce"] for document in documents.values()}
     _need(len(nonces) == len(documents), "two envelopes share one request nonce")
     check_pairs(benches)
+    check_speedups(benches)
+    report, _ = _read_regular_text(root / FP2_REPORT, FP2_REPORT, max_bytes=MAX_FILE_BYTES)
+    check_fp2_report(report)
     signatures = refused = 0
     if identity_file is not None:
         identities = _load(identity_file)
@@ -379,13 +458,87 @@ def verify(root: Path, identity_file: Path | None = None) -> Report:
     return Report(files, len(documents), signatures, refused)
 
 
+class Expectations(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    fact_id: str
+    base_sha: str
+    verify_cmd_sha256: str
+    patch_sha256: str
+    attempt_public_id: str
+    dvr_manifest_sha256: str | None
+    min_distinct_signers: int = Field(ge=1)
+    requests: dict[str, str] = Field(min_length=1)
+
+
+def _policy_file(path: Path, root: Path) -> bytes:
+    _need(not path.resolve().is_relative_to(root.resolve()), "policy inside exhibit")
+    text, _ = _read_regular_text(path, "policy", max_bytes=MAX_FILE_BYTES)
+    return text.encode("utf-8")
+
+
+def verify_v1(root: Path, manifest: Path, pins: Path) -> int:
+    policy = Expectations.model_validate(loads_strict(_policy_file(manifest, root)))
+    wire = _policy_file(pins, root)
+    data = loads_strict(wire)
+    if not isinstance(data, dict):
+        raise ReceiptError("invalid public pins")
+    pins_data = cast(Json, data)
+    raw_keys: object = pins_data.get("keys")
+    if not isinstance(raw_keys, list):
+        raise ReceiptError("invalid public pins")
+    ring = PinnedKeyring.model_validate({**pins_data, "keys": tuple(cast(list[object], raw_keys))})
+    _need(all(k.node_alias for k in ring.keys if k.status == "active"), "missing alias")
+    bundle = load_public_exhibit(
+        root,
+        flusher,
+        keyring=ring,
+        require_signed=True,
+        expected_fact_id=policy.fact_id,
+        expected_base_sha=policy.base_sha,
+        expected_verify_cmd_sha256=policy.verify_cmd_sha256,
+        expected_request_nonces=tuple(policy.requests),
+        min_distinct_signers=policy.min_distinct_signers,
+    )
+    exhibit = bundle.exhibit
+    _need(
+        (exhibit.patch_sha256, exhibit.attempt_public_id, exhibit.dvr_manifest_sha256)
+        == (policy.patch_sha256, policy.attempt_public_id, policy.dvr_manifest_sha256),
+        "unexpected exhibit",
+    )
+    # Use only the canonical, signature-checked snapshot, never reopen downloaded files.
+    scheduled = dict(policy.requests)
+    for name, raw in bundle.files.items():
+        if name.startswith(f"{RECEIPT_DIR}/"):
+            receipt = PublicWitnessReceipt.model_validate_json(raw)
+            _need(scheduled.pop(receipt.request_nonce, None) == receipt.key_id, "wrong signer")
+    _need(
+        not scheduled and sum(s.kind == "rerun" for s in exhibit.stages) == len(policy.requests),
+        "rerun count mismatch",
+    )
+    return len(policy.requests)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
-    parser.add_argument("--root", type=Path, default=RECEIPTS)
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    public = modes.add_parser("v1")
+    for flag in ("--root", "--manifest", "--pins"):
+        public.add_argument(flag, type=Path, required=True)
+    legacy = modes.add_parser("legacy")
+    legacy.add_argument("--root", type=Path, default=RECEIPTS)
+    legacy.add_argument(
         "--identity-file", type=Path, help="Publisher only: the withheld names, for signatures"
     )
     args = parser.parse_args(argv)
+    if args.mode == "v1":
+        try:
+            count = verify_v1(args.root, args.manifest, args.pins)
+        except (ReceiptError, StaticExportError, OSError, ValueError, TypeError, RecursionError):
+            print("FAILED: V1 receipt or policy rejected", file=sys.stderr)
+            return 1
+        print(f"Verified {count} sealed V1 pass receipts against supplied policy")
+        return 0
     try:
         report = verify(args.root, args.identity_file)
     except ReceiptError as exc:
@@ -396,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"Privacy scan: {report.files_scanned} files, 0 findings")
     print(f"Envelope content: {report.envelopes} consistent, {len(PAIRS)} paired verdicts match")
+    print(f"FP2 speedup: {PAIRED_SPEEDUP}x paired, {UNPAIRED_SPEEDUP}x unpaired")
+    print(f"FP2 evidence tier: {EVIDENCE_TIER}, no Surface C hostile replay attestations")
     if args.identity_file is None:
         print("Signatures: NOT CHECKED. The public copies lack names that the Witness signed.")
     else:

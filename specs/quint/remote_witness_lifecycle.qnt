@@ -1,0 +1,85 @@
+// covered_files: src/swarmlab/core/remote_witness.py
+// last_checked_digest: d008c39ddb362f11a425ed6e7622383113ae894269714244e5ccccf6a0c91643
+// Reference only, not wired into live_agent or worker_daemon. One gated FP2
+// request, one spare reservation, zero or two reviewed Surface C commands.
+// Ed25519 verification, jailed staging and command observations are inputs.
+module remote_witness_lifecycle {
+  type Replay = { phase: str, event: str, spare: bool, required: int, held: int,
+    nonce: int, parent: int, signed: bool, independent: bool, secure: bool, level: int, eligible: bool }
+  var s: Replay
+  pure val empty = { phase: "health", event: "", spare: false, required: 2, held: 0,
+    nonce: 0, parent: 0, signed: true, independent: true, secure: true, level: 0, eligible: false }
+  action init = s' = empty
+  pure def choices(x: Replay): Set[str] =
+    if (x.phase == "health") Set("ready", "changed", "busy", "cancel")
+      .union(if (x.spare) Set("expired") else Set("debug", "bare"))
+    else if (x.phase == "receipt") Set("trusted", "tampered")
+    else if (x.phase == "done") Set("stop")
+    else Set("ok", "mirror", "signature", "identity", "replay", "weak", "transport")
+      .union(if (x.phase == "primary") Set("busy", "lateBusy", "unsigned", "failed")
+        else Set("wrongParent", "accepted", "inconclusive"))
+
+  // nonce is a fresh serial; zero denotes no accepted primary yet.
+  // replay abstracts a seen nonce, including one from before this attempt.
+  pure def advance(x: Replay, e: str, bug: str): Replay = {
+    val y = { ...x, event: e }
+    val rejected = { ...y, phase: "done" }
+    val primary = x.phase == "primary"
+    val held = if (primary) 0 else x.held + 1
+    val secure = x.secure and e != "weak"
+    val signed = x.signed and e != "unsigned"
+    val complete = held == x.required
+    if (e == "stop") x
+    else if (x.phase == "receipt")
+      { ...rejected, eligible: x.level == 2 and (e == "trusted" or bug == "receipt") }
+    else if (e == "busy" and not(x.spare)) { ...y, spare: true, phase: "health" }
+    else if (x.phase == "health")
+      if (Set("ready", "debug", "bare").contains(e) or (e == "expired" and bug == "deadline")
+          or (e == "changed" and bug == "reservation"))
+        { ...y, phase: "primary", independent: x.independent and e != "debug",
+          required: if (e == "bare") 0 else x.required }
+      else rejected
+    else if (e == "ok" or (e == "weak" and (primary or not(x.secure))) or e == "unsigned"
+      or (e == "mirror" and not(primary) and bug == "mirror") or (e == "signature" and bug == "signature")
+      or (e == "wrongParent" and bug == "parent") or (e == "replay" and x.nonce > 0 and bug == "nonce")
+      or (e == "accepted" and bug == "hostile"))
+      { ...y, phase: if (complete) "receipt" else "hostile", held: held,
+        parent: if (primary) x.nonce + 1 else x.parent, nonce: if (e == "replay") x.nonce else x.nonce + 1,
+        signed: signed, secure: secure,
+        level: if (not(complete)) 0 else if ((signed and secure and x.independent and held > 0) or bug == "cap") 2 else 1 }
+    else rejected
+  }
+  action protocol(bug: str): bool = {
+    nondet candidate = choices(s).oneOf()
+    nondet normal = Set(true, false).oneOf()
+    val e = if (normal and choices(s).contains("ok")) "ok" else candidate
+    s' = advance(s, e, bug)
+  }
+  action step = protocol("")
+  action lateRetry = protocol("deadline")
+  action changedHost = protocol("reservation")
+  action reuseNonce = protocol("nonce")
+  action swapParent = protocol("parent")
+  action skipMirror = protocol("mirror")
+  action skipSignature = protocol("signature")
+  action countAccepted = protocol("hostile")
+  action promote = protocol("cap")
+  action trustDraft = protocol("receipt")
+
+  val blocked = s.phase == "done" and s.level == 0
+  val inv_deadline = not(Set("expired", "lateBusy", "cancel").contains(s.event)) or blocked
+  val inv_reservation = not(Set("changed", "identity").contains(s.event)) or blocked
+  val inv_nonce = (s.event != "replay" or blocked) and s.nonce == s.parent + s.held
+  val inv_parent = (s.event != "wrongParent" or blocked) and (s.held == 0 or s.parent == 1)
+  val inv_mirror = s.event != "mirror" or blocked
+  val inv_signature = s.event != "signature" or blocked
+  val inv_hostile = (not(Set("accepted", "inconclusive").contains(s.event)) or blocked)
+    and (s.level == 0 or (s.held == s.required and s.parent == 1))
+  val inv_cap = s.level < 2 or (s.signed and s.secure and s.independent and s.required > 0)
+  val inv_receipt = not(s.eligible) or (s.event == "trusted" and s.level == 2)
+  val recovered = s.spare and s.eligible
+  val fenced = s.event == "expired" and blocked
+  val capped = s.level == 1
+  val hostileDrift = s.event == "mirror" and s.parent > 0 and blocked
+  val refusedReplay = s.event == "replay" and s.parent > 0 and blocked
+}
