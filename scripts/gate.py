@@ -197,6 +197,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_itf_replay.py": 1.4,
     "tests/test_itf_rlvr_env.py": 74.3,
     "tests/test_itf_sandbox_witness.py": 85.0,
+    "tests/test_itf_snapshot_tiers.py": 57.9,
     "tests/test_itf_srps_harness_rsi.py": 9.7,
     "tests/test_itf_task_ownership.py": 5.4,
     "tests/test_itf_thin_storage.py": 1.3,
