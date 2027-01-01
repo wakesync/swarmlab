@@ -53,6 +53,7 @@ GUEST_HELPER_RELPATH = "usr/local/sbin/swarm-hibernation-helper"
 GUEST_AGENT_RELPATH = "usr/local/bin/swarm-vsock-agent"
 GUEST_INIT_RELPATH = "sbin/swarm-guest-init"
 GUEST_INIT_USRMERGE_RELPATH = "usr/sbin/swarm-guest-init"
+GUEST_PYTHON3_RELPATH = "usr/bin/python3"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _DEBUGFS_TYPE_MODE_RE = re.compile(r"\bType:\s*(\S+)\s+Mode:\s*0?([0-7]+)\b")
@@ -62,6 +63,7 @@ _MAX_VERSION_BYTES = 4096
 _MAX_STAT_BYTES = 16384
 _MAX_HELPER_BYTES = 1 << 20
 _MAX_STDERR_BYTES = 16384
+_MAX_SYMLINK_HOPS = 40
 _EXT4_MAGIC_OFFSET = 1080
 _EXT4_MAGIC = b"\x53\xef"
 _USRMERGE_TARGETS = frozenset({"usr/sbin", "/usr/sbin", "./usr/sbin"})
@@ -561,6 +563,42 @@ def _resolve_init_relpath(root: Path) -> str:
     return GUEST_INIT_RELPATH
 
 
+def _preflight_guest_python3(root: Path) -> None:
+    """Walk guest symlinks without resolving absolute targets against the host."""
+    pending = GUEST_PYTHON3_RELPATH.split("/")
+    current = root
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if current == root:
+                raise ValueError("/usr/bin/python3 escapes target rootfs")
+            current = current.parent
+            continue
+        candidate = current / part
+        try:
+            mode = candidate.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    raise ValueError("/usr/bin/python3 symlink loop")
+                target = os.readlink(candidate)
+                if target.startswith("/"):
+                    current = root
+                pending = target.split("/") + pending
+                continue
+        except OSError as exc:
+            raise ValueError("missing or unreadable guest /usr/bin/python3") from exc
+        if pending and not stat.S_ISDIR(mode):
+            raise ValueError("invalid directory in guest /usr/bin/python3 path")
+        current = candidate
+    mode = current.lstat().st_mode
+    if not stat.S_ISREG(mode) or not mode & 0o111:
+        raise ValueError("guest /usr/bin/python3 must be an executable regular file")
+
+
 def _preflight_dest_path(base: Path, relpath: Path) -> Path:
     """Validate destination path components without mutating the filesystem."""
     cur = base
@@ -604,6 +642,10 @@ def install_guest_files(
     if not root.is_dir():
         raise ValueError("rootfs tree must be an existing directory")
 
+    # Phase 1: Preflight guest /usr/bin/python3, init layout, ALL sources,
+    # syntax, digests, and destination paths BEFORE creating any directories
+    # or modifying any file on disk.
+    _preflight_guest_python3(root)
     init_relpath = _resolve_init_relpath(root)
     specs = (
         (GUEST_HELPER_RELPATH, helper_src, 0o700, "python"),
@@ -611,8 +653,6 @@ def install_guest_files(
         (init_relpath, init_src, 0o755, "bash"),
     )
 
-    # Phase 1: Preflight ALL sources, syntax, digests, and destination paths
-    # BEFORE creating any directories or modifying any file on disk.
     prepared: list[tuple[str, Path, bytes, str, int, str]] = []
     for rel_str, src_path, mode, kind in specs:
         canonical_src, data, expected_sha = _read_trusted_file_bytes(

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -500,7 +501,8 @@ def _ctl_roundtrip(sock_path: Path, payload: bytes) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(2.0)
         sock.connect(str(sock_path))
-        sock.sendall(payload)
+        if payload:
+            sock.sendall(payload)
         raw = sock.makefile("rb").readline(4097)
     return cast(dict[str, Any], json.loads(raw))
 
@@ -509,8 +511,17 @@ def _tcp_roundtrip(port: int, payload: bytes) -> dict[str, Any]:
     with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
         sock.settimeout(2.0)
         sock.sendall(payload)
-        raw = sock.makefile("rb").readline(65537)
+        # The agent clears in_flight after sending the reply but before close.
+        # Wait for EOF so a subsequent barrier cannot race handler cleanup.
+        with sock.makefile("rb") as stream:
+            raw = stream.readline(65537)
+            assert stream.read(1) == b""
     return cast(dict[str, Any], json.loads(raw))
+
+
+def _seed_guest_python3(tree: Path) -> Path:
+    """Seed an executable /usr/bin/python3 inside a mock rootfs tree."""
+    return _write_trusted(tree / "usr" / "bin" / "python3", b"#!/bin/sh\nexit 0\n", 0o755)
 
 
 def test_agent_ctl_socket_so_peercred_and_pause_reopen_sequence(
@@ -577,8 +588,8 @@ def test_agent_ctl_socket_so_peercred_and_pause_reopen_sequence(
             "guest_uid": 1000,
         }
 
-        # Non-matching SO_PEERCRED peer is rejected
-        unauth = _ctl_roundtrip(ctl_sock, _frame({"ctl": "idle_barrier"}))
+        # SO_PEERCRED rejection precedes request reads. Do not race the peer close.
+        unauth = _ctl_roundtrip(ctl_sock, b"")
         assert unauth == {"ok": False, "error": "unauthorized"}
 
         # Now authorize current test euid on control socket
@@ -1199,6 +1210,7 @@ def test_install_guest_files_and_symlink_rejection(tmp_path: Path) -> None:
     mod = _load_module("_test_hib_install", MANIFEST_SCRIPT)
     tree = tmp_path / "rootfs-tree"
     tree.mkdir()
+    _seed_guest_python3(tree)
 
     digests = mod.install_guest_files(tree)
     assert set(digests) == {
@@ -1218,6 +1230,7 @@ def test_install_guest_files_and_symlink_rejection(tmp_path: Path) -> None:
 
     # Symlinked destination directory inside tree is rejected
     bad_tree = tmp_path / "bad-tree"
+    _seed_guest_python3(bad_tree)
     (bad_tree / "usr" / "local").mkdir(parents=True)
     escape = tmp_path / "escape"
     escape.mkdir()
@@ -2000,6 +2013,7 @@ def test_opus_p2_5_p2_6_and_astra_p2_1_p2_2_manifest_hardening(tmp_path: Path) -
     usrmerge_tree = tmp_path / "usrmerge"
     (usrmerge_tree / "usr" / "sbin").mkdir(parents=True)
     (usrmerge_tree / "sbin").symlink_to("usr/sbin")
+    _seed_guest_python3(usrmerge_tree)
     digests = mod.install_guest_files(usrmerge_tree)
     assert set(digests) == {
         mod.GUEST_HELPER_RELPATH,
@@ -2011,27 +2025,30 @@ def test_opus_p2_5_p2_6_and_astra_p2_1_p2_2_manifest_hardening(tmp_path: Path) -
 
     # Unsafe sbin symlink target is rejected BEFORE touching any file on disk
     bad_usrmerge = tmp_path / "bad-usrmerge"
-    bad_usrmerge.mkdir()
+    _seed_guest_python3(bad_usrmerge)
     (bad_usrmerge / "sbin").symlink_to("/tmp/evil-sbin")
     with pytest.raises(ValueError, match="symlink"):
         mod.install_guest_files(bad_usrmerge)
-    assert not (bad_usrmerge / "usr").exists()
+    assert not (bad_usrmerge / "usr" / "local").exists()
+    assert not (bad_usrmerge / "usr" / "sbin").exists()
 
     # Preflight atomicity: if the 3rd file (init) has bad syntax or symlink dest,
     # ZERO files (helper, agent, init) are created on disk
     atomic_tree = tmp_path / "atomic-preflight"
-    atomic_tree.mkdir()
+    _seed_guest_python3(atomic_tree)
     bad_init = _write_trusted(tmp_path / "bad-init.sh", b"if then fi\n", 0o755)
     with pytest.raises(ValueError, match="bash syntax"):
         mod.install_guest_files(atomic_tree, init_src=bad_init)
-    assert list(atomic_tree.iterdir()) == []
+    assert not (atomic_tree / "usr" / "local").exists()
+    assert not (atomic_tree / "sbin").exists()
 
     atomic_sym_tree = tmp_path / "atomic-sym-dest"
+    _seed_guest_python3(atomic_sym_tree)
     (atomic_sym_tree / "sbin").mkdir(parents=True)
     (atomic_sym_tree / "sbin" / "swarm-guest-init").symlink_to("/etc/shadow")
     with pytest.raises(ValueError, match="symlink"):
         mod.install_guest_files(atomic_sym_tree)
-    assert not (atomic_sym_tree / "usr").exists()
+    assert not (atomic_sym_tree / "usr" / "local").exists()
 
 
 def test_control_timeout_cannot_report_stale_closure() -> None:
@@ -2071,3 +2088,118 @@ def test_control_timeout_cannot_report_stale_closure() -> None:
         stop.set()
         thread.join(3)
         state.close()
+
+
+def test_uid_probe_after_vanished_pid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_module("_uid_probe", HELPER_PATH)
+    _write_trusted(tmp_path / "1/status", b"Uid:\t0 0 0 0\n")
+    (tmp_path / "42").mkdir()  # Parent disappeared; successor not in listing.
+    monkeypatch.setattr(mod, "PROC_DIR", tmp_path)
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    probe = Mock(side_effect=[False, True, OSError(errno.EAGAIN, "fork")])
+    monkeypatch.setattr(mod, "_atomic_probe_uid_processes", probe)
+    assert not mod._has_uid_processes(proc_dir=tmp_path)
+    probe.assert_not_called()
+    assert mod._has_uid_processes() is False
+    assert mod._has_uid_processes() is True
+    assert mod._has_uid_processes() is True
+    probe.assert_called_with(1000)
+
+
+def test_uid_probe_drop_and_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_module("_uid_limit", HELPER_PATH)
+    system = Mock()
+    system.geteuid.return_value = 0
+    system.getresuid.return_value = (1000,) * 3
+    system.fork.return_value = 123
+    system.waitpid.return_value = (123, 0)
+    monkeypatch.setattr(mod, "os", system)
+    monkeypatch.setattr(mod, "resource", Mock())
+    monkeypatch.setattr(mod, "_PRCTL", Mock(return_value=0))
+    monkeypatch.setattr(Path, "read_bytes", Mock(return_value=b"CapEff:\t0000000000000000\n"))
+    assert mod._rlimit_nproc_probe_child(1000) == 0
+    mod.resource.setrlimit.assert_called_once_with(mod.resource.RLIMIT_NPROC, (2, 2))
+    system.setgroups.assert_called_once_with([])
+    system.setresgid.assert_called_once_with(1000, 1000, 1000)
+    system.setresuid.assert_called_once_with(1000, 1000, 1000)
+    system.fork.side_effect = BlockingIOError(errno.EAGAIN, "limit")
+    assert mod._rlimit_nproc_probe_child(1000) == 1
+    system.fork.side_effect = None
+    system.waitpid.return_value = (123, signal.SIGKILL)
+    assert mod._atomic_probe_uid_processes(1000) is True
+    assert mod._atomic_probe_uid_processes(1000, timeout=0) is True
+    system.kill.assert_called_once_with(123, signal.SIGKILL)
+    system.waitpid.assert_called_with(123, 0)
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root is exempt from RLIMIT_NPROC")
+def test_live_uid_probe_counts_unprivileged_parent() -> None:
+    # Change only the disposable subprocess limit. Its parent already occupies
+    # the other slot, so distinguish a real kernel refusal from a probe error.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-IS",
+            "-c",
+            "import os, runpy, sys; probe = runpy.run_path(sys.argv[1])['_rlimit_nproc_probe_child']; sys.exit(probe(os.getuid()))",
+            str(HELPER_PATH),
+        ],
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize("target", ["python3.12", "/usr/bin/python3.12", "../local/bin/python3"])
+def test_install_requires_guest_python(tmp_path: Path, target: str) -> None:
+    mod = _load_module("_guest_python", MANIFEST_SCRIPT)
+    (tmp_path / "usr/sbin").mkdir(parents=True)
+    (tmp_path / "sbin").symlink_to("usr/sbin")
+    _write_trusted(tmp_path / "usr/local/bin/python3", b"python", 0o755)
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(ValueError, match="/usr/bin/python3"):
+        mod.install_guest_files(tmp_path)
+    assert set(tmp_path.rglob("*")) == before
+    _write_trusted(tmp_path / "usr/bin/python3.12", b"python", 0o755)
+    (tmp_path / "usr/bin/python3").symlink_to(target)
+    assert len(mod.install_guest_files(tmp_path)) == 3
+
+
+@pytest.mark.parametrize(
+    "target", ["../../../outside", "/bin/sh", "python3", "nonexec", ".", "nonexec/../other"]
+)
+def test_install_rejects_invalid_python(tmp_path: Path, target: str) -> None:
+    mod = _load_module("_invalid_python", MANIFEST_SCRIPT)
+    root = tmp_path / "tree"
+    _write_trusted(tmp_path / "outside", b"python", 0o755)
+    _write_trusted(root / "usr/bin/nonexec", b"python")
+    _write_trusted(root / "usr/bin/other", b"python", 0o755)
+    (root / "usr/bin/python3").symlink_to(target)
+    with pytest.raises(ValueError, match="/usr/bin/python3"):
+        mod.install_guest_files(root)
+    assert not (root / "usr/local").exists()
+
+
+@pytest.mark.parametrize("elapsed", [4, 6])
+def test_shared_request_deadline(monkeypatch: pytest.MonkeyPatch, elapsed: int) -> None:
+    mod = _load_module("_request_deadline", HELPER_PATH)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 1, elapsed])))
+    read = Mock(return_value=b"{}\n")
+    write = Mock()
+    monkeypatch.setattr(mod, "_read_line_with_deadline", read)
+    monkeypatch.setattr(mod, "_write_all_with_deadline", write)
+    server, client = socket.socketpair()
+    with client:
+        ok = mod._serve_connection(
+            server,
+            None,
+            mod.HibernationHelper(),
+            peer_validator=Mock(return_value=True),
+            request_timeout=5,
+        )
+    assert read.call_args.kwargs["timeout"] == 4
+    assert ok is (elapsed < 5)
+    if ok:
+        assert write.call_args.kwargs["timeout"] == 1
+    else:
+        write.assert_not_called()

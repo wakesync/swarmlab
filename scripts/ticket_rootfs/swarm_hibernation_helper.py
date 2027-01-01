@@ -21,6 +21,8 @@ import fcntl
 import json
 import os
 import re
+import resource
+import signal
 import socket
 import stat
 import struct
@@ -33,8 +35,7 @@ from typing import Literal, cast
 PORT = 5001
 MAX_REQUEST = 65536
 HOST_VSOCK_CID = getattr(socket, "VMADDR_CID_HOST", 2)
-REQUEST_READ_TIMEOUT = 5.0
-REPLY_WRITE_TIMEOUT = 5.0
+REQUEST_TIMEOUT = 5.0
 CTL_EXCHANGE_TIMEOUT = 3.0
 CTL_DIR = Path("/run/swarm-hibernation")
 CTL_SOCK = CTL_DIR / "agent-ctl.sock"
@@ -48,6 +49,8 @@ SEED_HEX_RE = re.compile(r"^[0-9a-f]{128}\Z")
 _RNDADDENTROPY = 0x40085203
 _RNDRESEEDCRNG = 0x5207
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+_PR_SET_DUMPABLE = 4
+_ATOMIC_PROBE_TIMEOUT = 2.0
 _MIN_UNIX_MS = 1_000_000_000_000
 _MAX_UNIX_MS = 4_102_444_800_000
 
@@ -67,6 +70,16 @@ _SYNCFS = getattr(_LIBC, "syncfs", None) if _LIBC is not None else None
 if _SYNCFS is not None:
     _SYNCFS.argtypes = [ctypes.c_int]
     _SYNCFS.restype = ctypes.c_int
+_PRCTL = getattr(_LIBC, "prctl", None) if _LIBC is not None else None
+if _PRCTL is not None:
+    _PRCTL.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    _PRCTL.restype = ctypes.c_int
 
 
 def _reject_constant(token: str) -> object:
@@ -150,9 +163,8 @@ def _is_trusted_peer(conn: socket.socket, peer: object) -> bool:
     return type(peer_cid) is int and peer_cid == HOST_VSOCK_CID
 
 
-def _has_uid_processes(target_uid: int = 1000, *, proc_dir: Path | None = None) -> bool:
-    """Return True if any live process in /proc carries target_uid (fail-closed)."""
-    root = PROC_DIR if proc_dir is None else proc_dir
+def _scan_proc_uid_processes(target_uid: int, root: Path) -> bool:
+    """Scan /proc/<pid>/status bytes for any UID field matching target_uid (fail-closed)."""
     try:
         entries = os.listdir(root)
     except OSError:
@@ -189,6 +201,71 @@ def _has_uid_processes(target_uid: int = 1000, *, proc_dir: Path | None = None) 
             except ValueError:
                 return True
     return not seen_pid
+
+
+def _rlimit_nproc_probe_child(target_uid: int) -> int:
+    """Check the Linux real-UID task counter, not a snapshot of PID names.
+
+    kill(-1, 0) can return success even if every candidate denied permission
+    (kernel/signal.c: kill_something_info counts EPERM candidates too).
+    Instead allow exactly this probe and one child. Linux charges a new task
+    before it can run and releases it on teardown, so a fork-and-exit chain
+    always occupies at least one additional slot. Any fork failure means busy.
+    """
+    resource.setrlimit(resource.RLIMIT_NPROC, (2, 2))
+    if os.geteuid() == 0:
+        os.setgroups([])
+        os.setresgid(target_uid, target_uid, target_uid)
+        os.setresuid(target_uid, target_uid, target_uid)
+    if target_uid <= 0 or os.getresuid() != (target_uid,) * 3:
+        return 2
+    if _PRCTL is None or _PRCTL(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        return 2
+    # CAP_SYS_ADMIN and CAP_SYS_RESOURCE would bypass RLIMIT_NPROC.
+    if b"CapEff:\t0000000000000000" not in Path("/proc/self/status").read_bytes().split(b"\n"):
+        return 2
+    try:
+        pid = os.fork()
+    except BlockingIOError:
+        return 1
+    if pid == 0:
+        os._exit(0)
+    return 0 if os.waitpid(pid, 0) == (pid, 0) else 2
+
+
+def _atomic_probe_uid_processes(target_uid: int, *, timeout: float = _ATOMIC_PROBE_TIMEOUT) -> bool:
+    """Only a clean exit from the isolated, privilege-dropped probe means idle."""
+    deadline = time.monotonic() + timeout
+    pid = os.fork()
+    if pid == 0:
+        code = 2
+        try:
+            code = _rlimit_nproc_probe_child(target_uid)
+        finally:
+            os._exit(code)
+    while time.monotonic() < deadline:
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited:
+            return waited != pid or status != 0
+        time.sleep(0.002)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    return True
+
+
+def _has_uid_processes(target_uid: int = 1000, *, proc_dir: Path | None = None) -> bool:
+    """Check all four UID fields, then confirm a negative live scan in the kernel."""
+    if _scan_proc_uid_processes(target_uid, PROC_DIR if proc_dir is None else proc_dir):
+        return True
+    if proc_dir is not None:
+        return False
+    if os.geteuid() != 0:
+        return True
+    try:
+        return _atomic_probe_uid_processes(target_uid) is not False
+    except OSError:
+        return True
 
 
 def _sync_filesystems() -> None:
@@ -451,17 +528,22 @@ def _serve_connection(
     helper: HibernationHelper,
     *,
     peer_validator: PeerValidator = _is_trusted_peer,
-    read_timeout: float = REQUEST_READ_TIMEOUT,
-    write_timeout: float = REPLY_WRITE_TIMEOUT,
+    request_timeout: float = REQUEST_TIMEOUT,
 ) -> bool:
-    """Handle one port-5001 connection; return False if the peer was rejected."""
+    """Handle one port-5001 connection under a single monotonic end-to-end deadline."""
     with conn, contextlib.suppress(OSError, TimeoutError):
         if not peer_validator(conn, peer):
             return False
-        raw = _read_line_with_deadline(conn, max_bytes=MAX_REQUEST, timeout=read_timeout)
+        deadline = time.monotonic() + request_timeout
+        raw = _read_line_with_deadline(
+            conn, max_bytes=MAX_REQUEST, timeout=max(0.0, deadline - time.monotonic())
+        )
         reply = helper.respond(raw)
         payload = json.dumps(reply).encode("utf-8") + b"\n"
-        _write_all_with_deadline(conn, payload, timeout=write_timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded before reply write")
+        _write_all_with_deadline(conn, payload, timeout=remaining)
         return True
     return False
 
@@ -471,8 +553,7 @@ def _serve_loop(
     helper: HibernationHelper,
     *,
     peer_validator: PeerValidator = _is_trusted_peer,
-    read_timeout: float = REQUEST_READ_TIMEOUT,
-    write_timeout: float = REPLY_WRITE_TIMEOUT,
+    request_timeout: float = REQUEST_TIMEOUT,
     stop: threading.Event | None = None,
 ) -> None:
     if stop is not None:
@@ -487,8 +568,7 @@ def _serve_loop(
             peer,
             helper,
             peer_validator=peer_validator,
-            read_timeout=read_timeout,
-            write_timeout=write_timeout,
+            request_timeout=request_timeout,
         )
 
 
