@@ -180,7 +180,7 @@ The exports are framework-neutral JSONL. Typical uses:
 - **Local GPU clusters.** LoRA SFT or DPO on a single node, or GRPO with a local vLLM or SGLang rollout server, with the Witness as the verifiable reward.
 - **Cloud runs.** The same files feed hosted fine-tuning or multi-node RL jobs. No SwarmLab component depends on a specific provider.
 
-The target architecture is a closed loop: a trained policy plugs back into the harness through the provider-agnostic `ModelAdapter`, produces new attempts, and the loop repeats. The design goal is for each cycle to start from a stronger frontier and a larger verified dataset. This is not an established result: no trained policy has yet been shown to advance the frontier, and the [first small Loop 2 run](receipts/2026-12-31/v1e06-loop2-rlvr.md) was a null result.
+The target architecture is a closed loop: a trained policy plugs back into the harness through the provider-agnostic `ModelAdapter`, produces new attempts, and the loop repeats. The design goal is for each cycle to start from a stronger frontier and a larger verified dataset. This is not an established result: no trained policy has yet been shown to advance the frontier, and the [first small Loop 2 run](receipts/2026-12-31/v1e06-loop2-rlvr.md) cannot tell whether verified data helps. In its "unverified" arm, 143 of 144 trajectories had passed replay, so it needs a rerun with a real unverified control.
 
 ## Contributing to the Flywheel
 
