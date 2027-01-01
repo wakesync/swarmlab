@@ -78,6 +78,16 @@ ExecStart=/usr/local/bin/swarm-vsock-agent
 UNIT
     exec /usr/lib/systemd/systemd --system --unit=swarm-vsock-agent.service
   fi
+  if [ -x /usr/local/sbin/swarm-hibernation-helper ]; then
+    mkdir -p /run/swarm-hibernation
+    chown 0:0 /run/swarm-hibernation
+    chmod 0700 /run/swarm-hibernation
+    /usr/local/sbin/swarm-hibernation-helper &
+    for ((i = 0; i < 200; i++)); do
+      [ -f /run/swarm-hibernation/helper.ready ] && break
+      sleep 0.01
+    done
+  fi
   swarm-vsock-agent
   finish
 fi

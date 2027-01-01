@@ -56,6 +56,7 @@ RUN cd ~agent \
 COPY guest.env /etc/swarmlab-guest.env
 COPY --chmod=0755 swarm-guest-init /sbin/swarm-guest-init
 COPY --chmod=0755 swarm_vsock_agent.py /usr/local/bin/swarm-vsock-agent
+COPY --chmod=0700 swarm_hibernation_helper.py /usr/local/sbin/swarm-hibernation-helper
 COPY --chmod=0755 ticket_selfcheck.py /usr/local/bin/ticket-selfcheck
 
 # Account tools stamp the build day into the third shadow field. Pin it to the epoch day.
