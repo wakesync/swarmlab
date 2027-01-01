@@ -45,11 +45,14 @@ Capacity and exposure invariants:
   the same evidence under the same publication ID, without another Witness replay.
 - ``trusted_witness_pubkeys`` is the operator's frozen signer allowlist (bare keys, or
   host or daemon ID to key). It implies ``require_signed_witness``, which in turn needs
-  pins. Both are checked before the port is bound. Every primary, failover and hostile
-  reply must then be signed by a pinned key. Keys seen in discovery are never added.
+  pins, and so does an ``evidence_floor`` of ``VERIFIED_ORACLE`` or above. All of this is
+  checked before the port is bound. Every primary, failover and hostile reply must then be
+  signed by a pinned key, and ledger history counts toward frontier credit only under the
+  same pins. Keys seen in discovery are never added.
 - One nonce registry covers all scores of a server. A nonce is claimed atomically and
   never evicted. When the registry is full, /env/score returns 503 before any Witness
-  call, until the server is restarted. A score that fills it midway is an ERROR.
+  call, until the server is restarted. A score that finds it full midway also returns 503.
+  It publishes nothing, and the Witness is not marked as failed.
 - A non-loopback bind without an auth token is refused at construction, and
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
@@ -207,10 +210,12 @@ def _freeze_witness_pins(pins: TrustedPubkeys | None) -> TrustedPubkeys | None:
     """Validate the operator's pins and copy them, so the caller cannot change them later."""
     if pins is None:
         return None
-    if not pins:
-        raise ValueError("trusted_witness_pubkeys must not be empty")
+    # Emptiness is checked on the copy: an exhausted iterator is truthy.
     if not isinstance(pins, Mapping):
-        return tuple(dict.fromkeys(_pin_key(raw) for raw in pins))
+        keys = tuple(dict.fromkeys(_pin_key(raw) for raw in pins))
+        if not keys:
+            raise ValueError("trusted_witness_pubkeys must not be empty")
+        return keys
     frozen: dict[str, str] = {}
     for raw_name, raw_key in cast(Mapping[object, object], pins).items():
         name = normalize_host_name(raw_name) if isinstance(raw_name, str) else ""
@@ -219,7 +224,13 @@ def _freeze_witness_pins(pins: TrustedPubkeys | None) -> TrustedPubkeys | None:
         if name in frozen:
             raise ValueError(f"trusted_witness_pubkeys names witness host {name!r} twice")
         frozen[name] = _pin_key(raw_key)
+    if not frozen:
+        raise ValueError("trusted_witness_pubkeys must not be empty")
     return MappingProxyType(frozen)
+
+
+def _registry_full() -> RLVREnvError:
+    return RLVREnvError("witness nonce registry full; restart the server", 503)
 
 
 class _NonceRegistry(set[str]):
@@ -227,7 +238,11 @@ class _NonceRegistry(set[str]):
 
     The envelope check looks a nonce up, verifies two signatures, then adds it. Two scores
     can both pass the lookup, so the claim itself refuses the second one. This needs no
-    lock around the remote replay. WorkerProtocolError makes that replay an ERROR.
+    lock around the remote replay.
+
+    A replayed nonce is a WorkerProtocolError, which makes that replay an ERROR. A full
+    registry is this server's own limit. RLVREnvError is not a WorkerError, so it leaves
+    ``verify_with_remote_witness`` without a receipt and without blaming the Witness.
     """
 
     def __init__(self, limit: int) -> None:
@@ -237,14 +252,20 @@ class _NonceRegistry(set[str]):
 
     @property
     def full(self) -> bool:
-        return len(self) >= self._limit
+        with self._lock:
+            return len(self) >= self._limit
+
+    def __contains__(self, nonce: object, /) -> bool:
+        with self._lock:
+            return super().__contains__(nonce)
 
     def add(self, nonce: str, /) -> None:
         with self._lock:
-            if nonce in self:
+            # The lock is not reentrant, so ``in self`` and ``self.full`` would deadlock.
+            if super().__contains__(nonce):
                 raise WorkerProtocolError("witness request_nonce replayed")
-            if self.full:
-                raise WorkerProtocolError("witness nonce registry full")
+            if len(self) >= self._limit:
+                raise _registry_full()
             super().add(nonce)
 
 
@@ -389,6 +410,9 @@ class RLVREnvServer:
         if pool.witness_hosts and allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         pins = _freeze_witness_pins(trusted_witness_pubkeys)
+        # Same rule as FleetConfig: oracle evidence is always signed, whatever the caller passed.
+        if evidence_floor >= EvidenceLevel.VERIFIED_ORACLE:
+            require_signed_witness = True
         if require_signed_witness and pins is None:
             raise ValueError("require_signed_witness needs pinned trusted_witness_pubkeys")
         self._trusted_witness_pubkeys = pins
@@ -927,7 +951,7 @@ class RLVREnvServer:
             return (env.witness or env.node).client
 
         if self._seen_nonces.full:
-            raise RLVREnvError("witness nonce registry full; restart the server", 503)
+            raise _registry_full()
         self._advance(env, "diff_ok")
         receipt, trace = verify_with_remote_witness(
             problem,
@@ -995,6 +1019,8 @@ class RLVREnvServer:
                 },
                 evidence_floor=self._evidence_floor,
                 publication_id=pending.publication_id,
+                trusted_witness_pubkeys=self._trusted_witness_pubkeys,
+                require_signed=self._require_signed_witness,
                 timeout=self._publication_timeout_s,
                 check=check,
             )
