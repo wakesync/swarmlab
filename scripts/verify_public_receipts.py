@@ -2,7 +2,8 @@
 """Check the public receipts in docs/receipts/2026-12-31.
 
 Without options, this checks what a reader can check: the privacy scan of every file, and that
-each redacted envelope agrees with itself, with its pinned patch and with the paired results.
+each redacted envelope agrees with itself, with its pinned patch and with the paired results. It
+also recomputes the speedups that the FP2 report states, and checks its LIMITED evidence tier.
 
 It does not check signatures then. The Witness signed the host name, worker instance and run
 name, and the privacy scan refuses those, so the public copies lack them. The publisher can
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
@@ -46,8 +48,14 @@ REPORTS: Final = (
     "gate1-vast-sm120.md",
     "t104-live-hibernation-density.md",
     "v1e06-live-gpu-lora-rlvr-pilot.md",
+    "v1e06-loop2-rlvr.md",
     "v3e01-24t-v2-autonomous-fleet.md",
 )
+FP2_REPORT: Final = "fp2-witness-6wave-climb.md"
+# No envelope has a signed hostile replay, so none can count above LIMITED.
+EVIDENCE_TIER: Final = "LIMITED"
+PAIRED_SPEEDUP: Final = "2.0168"
+UNPAIRED_SPEEDUP: Final = "2.2375"
 METRIC: Final = "verify_wall_s"
 PROBLEM: Final = "fp2-verifier-indexer-cpu"
 BASE_SHA: Final = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
@@ -247,6 +255,10 @@ def check_content(name: str, document: Json, candidate: str, key_id: str) -> Jso
         and run["firecracker_rc"] == 0,
         f"{name}: not a sealed run",
     )
+    _need(
+        not any("hostile" in key.lower() for key in (*document, *envelope, *run)),
+        f"{name}: hostile replay fields do not fit the {EVIDENCE_TIER} tier",
+    )
     observed = observe_verifier_output(
         run["stdout"],
         exit_code=run["exit_code"],
@@ -280,6 +292,42 @@ def check_pairs(benches: Mapping[str, Json]) -> None:
         candidate = benches[f"{pair.wave}-candidate-{pair.candidate}.json"]
         separated = candidate["verify_wall_max_s"] < control["verify_wall_min_s"]
         _need(separated is pair.confirmed, f"wave {pair.wave}: the stated verdict is wrong")
+
+
+def check_speedups(benches: Mapping[str, Json]) -> None:
+    """Recompute the product of the confirmed pairs and the unpaired total."""
+    paired = math.prod(
+        benches[f"{pair.wave}-control-{pair.control}.json"][METRIC]
+        / benches[f"{pair.wave}-candidate-{pair.candidate}.json"][METRIC]
+        for pair in PAIRS
+        if pair.confirmed
+    )
+    record = [pair for pair in PAIRS if pair.confirmed][-1]
+    last = benches[f"{record.wave}-candidate-{record.candidate}.json"]
+    unpaired = benches["00-baseline.json"][METRIC] / last[METRIC]
+    _need(f"{paired:.4f}" == PAIRED_SPEEDUP, "the paired speedup is wrong")
+    _need(f"{unpaired:.4f}" == UNPAIRED_SPEEDUP, "the unpaired speedup is wrong")
+
+
+# The signed host, worker and run names are withheld, so the report must say what that costs.
+WITHHELD_SIGNATURE_CAVEATS = (
+    "**No signature that a reader can check.** The envelopes are signed, "
+    "but these copies lack names that the signatures cover.",
+    "The host name, worker instance and run name were removed. "
+    "Those names are part of the signed bytes, "
+    "so **a reader cannot verify the signatures from these copies**.",
+)
+
+
+def check_fp2_report(text: str) -> None:
+    """The report must state the speedups, the evidence tier and the signature limits."""
+    for phrase in (
+        f"multiply to {PAIRED_SPEEDUP}x",
+        f"a factor of {UNPAIRED_SPEEDUP}",
+        f"**Evidence tier: `{EVIDENCE_TIER}`.**",
+        *WITHHELD_SIGNATURE_CAVEATS,
+    ):
+        _need(phrase in text, f"{FP2_REPORT}: missing statement: {phrase}")
 
 
 def _flip(signature: str) -> str:
@@ -367,6 +415,9 @@ def verify(root: Path, identity_file: Path | None = None) -> Report:
     nonces = {document["envelope"]["request_nonce"] for document in documents.values()}
     _need(len(nonces) == len(documents), "two envelopes share one request nonce")
     check_pairs(benches)
+    check_speedups(benches)
+    report, _ = _read_regular_text(root / FP2_REPORT, FP2_REPORT, max_bytes=MAX_FILE_BYTES)
+    check_fp2_report(report)
     signatures = refused = 0
     if identity_file is not None:
         identities = _load(identity_file)
@@ -396,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"Privacy scan: {report.files_scanned} files, 0 findings")
     print(f"Envelope content: {report.envelopes} consistent, {len(PAIRS)} paired verdicts match")
+    print(f"FP2 speedup: {PAIRED_SPEEDUP}x paired, {UNPAIRED_SPEEDUP}x unpaired")
+    print(f"FP2 evidence tier: {EVIDENCE_TIER}, no Surface C hostile replay attestations")
     if args.identity_file is None:
         print("Signatures: NOT CHECKED. The public copies lack names that the Witness signed.")
     else:

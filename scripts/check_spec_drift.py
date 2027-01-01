@@ -1,8 +1,17 @@
 """Strict digest-only subset of shadow-stack drift for CI."""
 
 import hashlib
+import json
 import re
 from pathlib import Path
+
+
+def coverage(directory: Path) -> dict[str, list[str]]:
+    manifest: dict[str, list[str]] = json.loads((directory / "coverage.json").read_text())
+    specs = {path.stem for path in directory.glob("*.qnt")}
+    if not specs or specs != manifest.keys():
+        raise ValueError(f"Quint coverage mismatch: {sorted(specs ^ manifest.keys())}")
+    return manifest
 
 
 def verify(root: Path, spec: Path) -> None:
@@ -18,32 +27,10 @@ def verify(root: Path, spec: Path) -> None:
         if not matches:
             raise ValueError(f"{spec}: unmatched {pattern}")
         covered.update(matches)
-    required: dict[str, set[str]] = {
-        "relay_lineage": {"src/swarmlab/core/relay.py", "tests/test_relay_itf.py"},
-        "jobticket_lifecycle": {
-            "src/swarmlab/cluster/redemption.py",
-            "src/swarmlab/cluster/worker_ticket.py",
-            "src/swarmlab/cluster/ticket_issuer.py",
-            "src/swarmlab/core/jobticket.py",
-            "tests/test_itf_jobticket.py",
-        },
-        "rlvr_session_lifecycle": {
-            "src/swarmlab/core/rlvr_session.py",
-            "src/swarmlab/rlvr/env_server.py",
-        },
-    }
-    missing = required.get(spec.stem, set()) - covered
-    if missing:
-        raise ValueError(f"{spec}: missing drift inputs {sorted(missing)}")
-    if (
-        spec.name == "gateway_lease_lifecycle.qnt"
-        and not {
-            "src/swarmlab/core/gateway_lease.py",
-            "src/swarmlab/cluster/gateway_lease.py",
-        }
-        <= covered
-    ):
-        raise ValueError(f"{spec}: missing gateway lease drift inputs")
+    if spec.suffix == ".qnt":
+        required = coverage(spec.parent).get(spec.stem)
+        if not required or covered != set(required):
+            raise ValueError(f"{spec}: drift inputs differ from coverage.json")
     h = hashlib.sha256()
     for path in sorted(covered):
         h.update(path.encode() + b"\0" + (root / path).read_bytes() + b"\0")
@@ -53,6 +40,7 @@ def verify(root: Path, spec: Path) -> None:
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
+    coverage(root / "specs/quint")
     specs = [p for p in (root / "specs").rglob("*") if p.suffix in {".qnt", ".dfy"}]
     if not specs:
         raise ValueError("missing formal specs")
