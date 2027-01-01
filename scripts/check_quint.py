@@ -38,6 +38,7 @@ GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
+REMOTE = "remote_witness_lifecycle"
 FIXED = {
     MAP_ELITES: (
         (
@@ -68,6 +69,20 @@ FIXED = {
             "excluded",
             "explored",
         ),
+    ),
+    REMOTE: (
+        (
+            "inv_deadline",
+            "inv_reservation",
+            "inv_nonce",
+            "inv_parent",
+            "inv_mirror",
+            "inv_signature",
+            "inv_hostile",
+            "inv_cap",
+            "inv_receipt",
+        ),
+        ("recovered", "fenced", "capped", "hostileDrift", "refusedReplay"),
     ),
     "task_ownership": (
         ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
@@ -621,6 +636,24 @@ CONTROLS = (
     (MAP_ELITES, "creditStep", 35, "inv_counters"),
     (MAP_ELITES, "excludeStep", 35, "inv_parents"),
     (MAP_ELITES, "reserveStep", 35, "inv_parents"),
+    *(
+        (REMOTE, fault, 35, invariant)
+        for fault, invariant in zip(
+            (
+                "lateRetry",
+                "changedHost",
+                "reuseNonce",
+                "swapParent",
+                "skipMirror",
+                "skipSignature",
+                "countAccepted",
+                "promote",
+                "trustDraft",
+            ),
+            FIXED[REMOTE][0],
+            strict=True,
+        )
+    ),
     ("task_ownership", "overwrite", 35, "inv_create"),
     ("task_ownership", "steal", 35, "inv_claim"),
     ("task_ownership", "foreign", 35, "inv_complete"),
