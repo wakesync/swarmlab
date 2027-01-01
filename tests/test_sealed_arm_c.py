@@ -285,7 +285,30 @@ def test_circular_bridge() -> None:
     assert match(m, [*b, spare], d) == match(m, b, d)
     spare["metadata"] = {"parent_attempt_id": REPO[0]["attempt_id"]}
     spare["root_attempt_id"] = b[0]["attempt_id"]
-    with pytest.raises(ValueError, match="infeasible"):
+    with pytest.raises(ValueError, match="decode_limit: a row linked to held-out data"):
+        match(m, [*b, spare], d)
+
+
+@pytest.mark.parametrize("field", ["messages", "repo_id", "diff", "split"])
+def test_circular_bridge_blocks_linked_b(field: str) -> None:
+    m, b, d = inputs()
+    b.append(draw(15, model="deepseek-r1"))
+    spare = draw(40, model="deepseek-r1")
+    spare.update(cycle=spare, root_attempt_id=b[0]["attempt_id"])
+    spare[field] = "held_out" if field == "split" else REPO[0][field]
+    assert match(m, [*b, spare], d).arms[s.B] == match(m, b[1:], d).arms[s.B]
+
+
+def test_deep_spare_stays_in_firewall() -> None:
+    m, b, d = inputs()
+    spare = draw(40, model="deepseek-r1")
+    nested: object = None
+    for _ in range(1500):
+        nested = [nested]
+    spare["extra"] = nested
+    assert match(m, [*b, spare], d) == match(m, b, d)
+    spare.update(root_attempt_id=m.arm_c[0]["attempt_id"], parent_attempt_id=REPO[0]["attempt_id"])
+    with pytest.raises(ValueError, match=r"held_out_firewall_link|decode_limit: a row linked"):
         match(m, [*b, spare], d)
 
 

@@ -214,7 +214,12 @@ def _shallow_ids(part: Row) -> Row:
     return ids
 
 
-def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> dict[str, str]:
+def _blocked(
+    rows: list[Row],
+    held: dict[str, list[Row]],
+    events: list[Row],
+    extra_unread: set[int] | None = None,
+) -> dict[str, str]:
     am._check_held_out(held, events)
     external = held["repo"] + held["harness"]
     links = am._firewall_groups(rows + external)
@@ -225,7 +230,10 @@ def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> 
     for i, row in enumerate(rows):
         if am._mark(row) or firewall.overlap(row) or internal.overlap(row):
             sources.add(links.full[i])
-    unread_groups = {links.full[i] for i in links.unread}
+    unread = set(links.unread)
+    if extra_unread:
+        unread.update(extra_unread)
+    unread_groups = {links.full[i] for i in unread}
     if unread_groups & sources:
         raise ValueError("decode_limit: a row linked to held-out data cannot be read in full")
     blocked: dict[str, str] = {}
@@ -236,7 +244,7 @@ def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> 
         if links.full[i] in sources:
             blocked[request] = "held_out_firewall_link"
         elif links.full[i] in unread_groups:
-            blocked[request] = "decode_limit" if i in links.unread else "decode_limit_link"
+            blocked[request] = "decode_limit" if i in unread else "decode_limit_link"
     return blocked
 
 
@@ -669,6 +677,7 @@ def match_arms_against_sealed_c(
         )
 
     bridges: list[Row] = []
+    extra_unread: set[int] = set()
     for candidate in raw:
         try:
             canonical(candidate)
@@ -678,6 +687,8 @@ def match_arms_against_sealed_c(
                 payload = json.dumps(candidate, default=lambda _: None, skipkeys=True)
                 bridges.append(json.loads(payload, parse_constant=lambda _: None))
             except (TypeError, ValueError, RecursionError):
+                # ID-only bridges cannot establish that the original content was clean.
+                extra_unread.add(len(reserves) + len(bridges))
                 bridge = _shallow_ids(candidate)
                 if isinstance(candidate.get("metadata"), dict):
                     bridge["metadata"] = _shallow_ids(candidate["metadata"])
@@ -693,9 +704,9 @@ def match_arms_against_sealed_c(
             if not _reason(candidate, B, candidate):
                 _keys(candidate)
                 flat.append(candidate)
-        except (AttributeError, KeyError, ValueError, TypeError):
+        except (AttributeError, KeyError, ValueError, TypeError, RecursionError):
             continue
-    blocked = _blocked([*reserves, *bridges], held, router_events)
+    blocked = _blocked([*reserves, *bridges], held, router_events, extra_unread)
     for row in c:
         if not unique_requests(row):
             raise ValueError("request_id_reused: sealed C")
@@ -714,7 +725,7 @@ def match_arms_against_sealed_c(
                     and not fixed.intersection(_keys(row))
                 ):
                     pools[arm].append(row)
-            except (KeyError, ValueError, TypeError):
+            except (KeyError, ValueError, TypeError, RecursionError):
                 continue
     teachers = {r["served_model"] for r in pools[B]}
     teacher = c[0]["served_model"]
