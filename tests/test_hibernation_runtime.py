@@ -1162,6 +1162,7 @@ def test_logical_guard_itf(tmp_path: Path) -> None:
 
 
 type Row = dict[str, Any]
+MODEL = Path("specs/quint/vm_hibernation_lifecycle.qnt")
 # Far apart on purpose: neighbouring seeds repeat most of their traces.
 MODEL_SEEDS = (101, 1009, 300007, 4000037)
 INVARIANTS = (
@@ -1204,12 +1205,21 @@ def _differences(want: Row, got: Row, prefix: str = "") -> list[str]:
     return found
 
 
+def _settled(rec: core.AttemptRecord) -> bool:
+    """Ended and owning nothing. Written out here, not taken from the reducer under test."""
+    ended = rec.state.value in ("REAPED", "QUARANTINED")
+    owns = rec.unsafe_debt or rec.active_token_held or rec.sleep_tokens_held or rec.pin_base
+    return ended and not owns and rec.disk_writer_lease is None
+
+
 class ModelReplay:
     """Drive the real reducers along one trace of the model's full step.
 
-    The trace supplies only what the model leaves to the environment: which event happens to
-    which attempt, and when a TTL ends. Every compared value comes from the reducers, and
-    nothing is copied from the trace into the controller. One step takes one millisecond.
+    Four inputs come from the trace: the event of each step, the attempt it changes, the steps
+    where an attempt is pruned and admitted again, and the step whose event marks a TTL as
+    expired. That step is looked up ahead, because the deadline is fixed at admission. The
+    compared fields are read from the reducers, except for history and environment values that
+    have no reducer field and are tracked here. One step takes one millisecond.
     """
 
     def __init__(self, rows: list[Row]) -> None:
@@ -1218,6 +1228,7 @@ class ModelReplay:
         self.disk_full = False
         self.contenders = 0
         self.plain_prunes = 0
+        self.unsafe_siblings = 0
         self.turn: dict[str, int] = {}
         self.admitted_after: dict[str, int] = {}
         self.aborted: dict[str, int] = {}
@@ -1237,17 +1248,16 @@ class ModelReplay:
         return rec
 
     def admit(self, key: str) -> core.TransitionResult:
-        """Admit with the TTL that ends at the step where the trace marks the expiry."""
+        """Admit with the TTL that ends at this incarnation's ``ttl_expired_marked`` event."""
         ttl = len(self.rows)
         if key in ("a1", "a2"):
             self.turn[key], self.aborted[key] = 1, 0
             self.admitted_after[key] = self.contenders
-            incarnation = self.rows[self.now][key]["incarnation"]
-            for at, row in enumerate(self.rows[self.now :]):
-                if row[key]["incarnation"] != incarnation:
+            for later, (before, row) in enumerate(pairwise(self.rows[self.now :]), 1):
+                if row[key] != before[key] and row["event"] == "prune_readmit":
                     break
-                if row[key]["expired"]:
-                    ttl = at
+                if row[key] != before[key] and row["event"] == "ttl_expired_marked":
+                    ttl = later
                     break
         return core.admit_attempt(
             self.state,
@@ -1263,20 +1273,21 @@ class ModelReplay:
         """Prune one settled attempt and admit the same ID again.
 
         The model may pick any settled attempt, the reducer always drops the oldest. Other
-        settled records are therefore held back during the call.
+        settled records are therefore held back during the call. All others stay in place, above
+        all a quarantined sibling with unsafe debt, and the reducer must not touch them.
         """
         old = self.rec(key)
-        others = tuple(
-            item
-            for item in self.state.attempts
-            if item[0] != key and item[1].state in core.TERMINAL_STATES
-        )
-        alone = replace(
-            self.state, attempts=tuple(i for i in self.state.attempts if i not in others)
-        )
+        others = tuple(i for i in self.state.attempts if i[0] != key and _settled(i[1]))
+        present = tuple(i for i in self.state.attempts if i not in others)
+        alone = replace(self.state, attempts=present)
+        violated = core.check_controller_invariants(alone)
+        assert not violated, f"step {self.now} before prune: {violated}"
         pruned, dropped = core.prune_terminal_attempts(alone, include_swept_quarantined=True)
-        assert dropped == (key,)
+        assert dropped == (key,), f"step {self.now}: pruned {dropped}, not {key}"
+        bystanders = tuple(i for i in present if i[0] != key)
+        assert pruned.attempts == bystanders, f"step {self.now}: prune changed another record"
         self.plain_prunes += not others
+        self.unsafe_siblings += any(rec.unsafe_debt for _, rec in bystanders)
         self.prior[key] = (
             old.state_epoch,
             max(old.latest_generation, old.highest_reserved_generation),
@@ -1399,24 +1410,31 @@ class ModelReplay:
 
     def refuse_stale_thaws(self, key: str) -> None:
         """The trace does not say which value was stale, so every stale pair is tried."""
-        rec = self.rec(key)
+        rec, row = self.rec(key), self.rows[self.now][key]
         assert rec.state in core.HIBERNATED_STATES
-        reasons = {"stale_epoch", "stale_generation"}
-        if rec.demoting:
-            reasons = {"demotion_in_progress", "stale_generation"}
-        elif rec.delete_pending or self.now >= rec.expires_at_ms:
-            reasons.add("expired_or_deleting")
         for old_epoch, old_generation in ((1, 0), (1, 1), (0, 1)):
+            generation = rec.latest_generation - old_generation
+            # One reason for each pair: the first that applies, in this order.
+            if generation < 1:
+                reason = "stale_generation"  # Not a generation at all, refused up front.
+            elif row["demoting"]:
+                reason = "demotion_in_progress"
+            elif old_epoch:
+                reason = "stale_epoch"
+            elif row["delete_pending"] or row["expired"]:
+                reason = "expired_or_deleting"
+            else:
+                reason = "stale_generation"
             result = core.begin_thaw(
                 self.state,
                 key,
                 expected_epoch=rec.state_epoch - old_epoch,
-                expected_generation=rec.latest_generation - old_generation,
+                expected_generation=generation,
                 expected_generation_handle=rec.generation_handle,
                 now_ms=self.now,
             )
-            assert not result.accepted and result.state is self.state
-            assert result.reason in reasons
+            assert not result.accepted and not result.events and result.state is self.state
+            assert result.reason == reason, f"step {self.now}: {result.reason}, not {reason}"
 
     def apply(self, event: str, key: str) -> tuple[core.TransitionResult, ...]:
         """Every reducer call that stands for this event. The replay goes on with the first."""
@@ -1646,6 +1664,11 @@ class ModelReplay:
             self.now += 1
             event = row["event"]
             changed = [key for key in ("a1", "a2") if row[key] != before[key]]
+            for key in changed:
+                rose = row[key]["expired"] and not before[key]["expired"]
+                assert not rose or event == "ttl_expired_marked", (
+                    f"step {self.now} {event}: {key} expired without its event"
+                )
             if event == "stale_thaw_rejected":
                 # It changes nothing, and only the interactive attempt ever sleeps.
                 assert not changed
@@ -1674,13 +1697,49 @@ def _read_rows(path: Path) -> list[Row]:
     return [entry["s"] for entry in json.loads(path.read_text(), object_hook=_itf_int)["states"]]
 
 
-def _model_events() -> set[str]:
-    """Every event the fixed step can emit, read from the model so that none can be missed."""
-    text = Path("specs/quint/vm_hibernation_lifecycle.qnt").read_text()
-    steps = text[text.index("pure def quarantineOne") : text.index("action bugInjectionStep")]
-    steps += text[text.index("action hostEnvStep") : text.index("action raceOrHostStep")]
-    faults = set(re.findall(r'bug == "([a-z_]+)"', steps))
-    return {"init", *re.findall(r'"([a-z_]+)"', steps)} - faults
+def _expression(text: str, start: int, *, call: bool) -> str:
+    """The text from ``start`` to the end of a call's arguments or of one record field."""
+    depth = 0
+    for token in re.finditer(r'"[^"]*"|[(){}\[\],]', text[start:]):
+        mark = token[0]
+        if depth == 0 and (mark in ")}]" or (mark == "," and not call)):
+            return text[start : start + token.start()]
+        depth += (mark in "({[") - (mark in ")}]")
+    raise AssertionError("unbalanced expression in the model")
+
+
+def _model_events(text: str) -> set[str]:
+    """Every event label the fixed step can emit, sampled or not, read from the model's text."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
+    steps = text[: text.index("action bugInjectionStep")]
+    steps += text[text.index("action hostEnvStep") : text.index("action step =")]
+    # A label is assigned to the field ``event`` or passed to a helper as its argument ``ev``.
+    helpers = re.findall(r"\bdef (\w+)\([^)]*\bev: str", steps)
+    assert helpers
+    found = [_expression(steps, m.end(), call=False) for m in re.finditer(r"\bevent\s*:", steps)]
+    for m in re.finditer(rf"(?<!def )\b(?:{'|'.join(helpers)})\(", steps):
+        found.append(_expression(steps, m.end(), call=True))
+    labels: set[str] = set()
+    for expression in found:
+        named = re.findall(r'"([^"]*)"', re.sub(r'[=!]=\s*"[^"]*"', "", expression))
+        assert named or expression.strip() in ("str", "ev"), f"event without a label: {expression}"
+        labels.update(named)
+    return labels
+
+
+def test_model_event_inventory() -> None:
+    """An event that no trace reaches is still listed, whatever its name. Comments are not."""
+    text = MODEL.read_text()
+    anchor = "  action hostEnvStep(bug: str): bool = any {\n"
+    assert text.count(anchor) == 1
+    added = """    // event: "comment"
+    all { s.active_free > ACTIVE_CAP, s' = { ...s, event: "retry2" } },
+    all { s.active_free > ACTIVE_CAP, s' = reapOne(s, 1, "Reap-3", bug) },
+"""
+    assert _model_events(text.replace(anchor, anchor + added)) == _model_events(text) | {
+        "retry2",
+        "Reap-3",
+    }
 
 
 def _quint_traces(out: Path, step: str, seed: int, *extra: str) -> subprocess.CompletedProcess[str]:
@@ -1714,15 +1773,24 @@ def test_full_model_itf(tmp_path: Path) -> None:
     assert len(paths) == 100 * len(MODEL_SEEDS)
     assert len({path.read_text().split('"states"')[1] for path in paths}) == len(paths)
     seen: set[str] = set()
-    plain_prunes = 0
+    plain_prunes = unsafe_siblings = 0
     for path in paths:
         replay = ModelReplay(_read_rows(path))
         seen |= replay.run()
         plain_prunes += replay.plain_prunes
+        unsafe_siblings += replay.unsafe_siblings
     for outcome, events in REACHED.items():
         assert events <= seen, f"{outcome}: {sorted(events - seen)} not reached"
-    assert seen == _model_events()
-    assert plain_prunes
+    assert seen == _model_events(MODEL.read_text())
+    assert plain_prunes and unsafe_siblings
+    # A false expiry in a clean delete must not supply the clock that would confirm it.
+    rows = _read_rows(paths[0])
+    at = next(i for i, row in enumerate(rows) if row["event"] == "reap_clean")
+    key = next(key for key in ("a1", "a2") if rows[at][key] != rows[at - 1][key])
+    assert not rows[at][key]["expired"]
+    rows[at][key]["expired"] = True
+    with pytest.raises(AssertionError, match=f"step {at} reap_clean: {key} expired without"):
+        ModelReplay(rows[: at + 1]).run()
 
 
 @pytest.mark.slow
