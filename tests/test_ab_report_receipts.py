@@ -13,9 +13,13 @@ from witness_signing import seal, sign_receipt
 
 
 def study(
-    root: Path, tie: bool = False, scores: tuple[int, ...] = (8, 7, 5)
+    root: Path,
+    tie: bool = False,
+    scores: tuple[int, ...] = (8, 7, 5),
+    *,
+    report: bool = False,
 ) -> tuple[list[Path], dict[tuple[int, str, str, str], str]]:
-    roots = fixture(root, 6, (5, 5, 5) if tie else scores)
+    roots = fixture(root, 6, (5, 5, 5) if tie else scores, report=report)
     pins: dict[tuple[int, str, str, str], str] = {}
     for folder in (block / arm for block in roots for arm in ARMS):
         status = get(folder / "status.json")
@@ -49,6 +53,13 @@ def study(
             ),
         )
         _save(ledger, [first, oracle, last])
+        if report:
+            path = folder.parent / "report.json"
+            body = get(path)
+            claim = body["arms"][ARMS.index(folder.name)]
+            claim["verdict_counts"] = {"rejected": 1, "submitted": 1}
+            claim["curve"][1]["stop_reason"] = "submitted"
+            put(path, body)
     _record_turns(roots)
     return roots, pins
 
@@ -72,6 +83,38 @@ def test_verified(tmp_path: Path, tie: bool) -> None:
         == "REFUSED"
     )
     assert check(roots, receipt_pins=pins)["verdict"] == "REFUSED"
+
+
+def test_report_curve_checked_before_redaction(tmp_path: Path) -> None:
+    roots, pins = study(tmp_path, report=True)
+    options: Row = dict(receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
+    path = roots[0] / "report.json"
+    original = get(path)
+    assert original["arms"][0]["curve"][0]["metric"] == 1
+
+    telemetry = check(roots)
+    assert telemetry["verdict"] == "INCONCLUSIVE"
+    assert telemetry["telemetry_outcome"] == "UNVERIFIED_WIN"
+    assert telemetry["blocks"][0][0]["curve"][0]["metric"] == 1
+    verified = check(roots, **options)
+    assert verified["verdict"] == "VERIFIED_WIN", verified.get("location", verified.get("errors"))
+    assert verified["report_disagreements"] == []
+    for block in verified["blocks"]:
+        for arm, score in zip(block, ("8", "7", "5"), strict=True):
+            assert [point["metric"] for point in arm["curve"]] == [None, score]
+
+    # Both the unsigned and the signed point must still match the report exactly.
+    for index, forged in ((0, 2), (0, None), (1, 6), (1, None)):
+        body = get(path)
+        body["arms"][0]["curve"][index]["metric"] = forged
+        put(path, body)
+        for mode in ({}, options):
+            result = check(roots, **mode)
+            assert result["verdict"] == "REFUSED"
+            assert result["errors"] == [f"1.{ARMS[0]}.report.curve.{index}.metric"]
+            if mode:
+                assert result["blocks"][0][0]["curve"][0]["metric"] is None
+        put(path, original)
 
 
 def test_bad_receipts(tmp_path: Path) -> None:
@@ -449,6 +492,29 @@ def test_baseline_pin(tmp_path: Path) -> None:
             _save(ledger, rows)
     for pin in (None, 4.0, 10):
         assert check(roots, expected_baseline_metric=pin, **options)["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize(
+    "baseline",
+    [True, [], {}, b"10", float("nan"), float("inf"), "abc", "", "1e999999999"],
+    ids=repr,
+)
+def test_invalid_baseline_pin(tmp_path: Path, baseline: object) -> None:
+    roots, pins = study(tmp_path)
+    result = check(
+        roots, receipt_pins=pins, trusted_pubkeys={KEY}, expected_baseline_metric=baseline
+    )
+    assert result["verdict"] == "REFUSED"
+    assert result["location"] == {"file": "expected_baseline_metric"}
+
+
+@pytest.mark.parametrize("baseline", [10, 10.0, "10", "10.0"], ids=repr)
+def test_valid_baseline_pin(tmp_path: Path, baseline: str | float) -> None:
+    roots, pins = study(tmp_path)
+    result = check(
+        roots, receipt_pins=pins, trusted_pubkeys={KEY}, expected_baseline_metric=baseline
+    )
+    assert result["verdict"] == "VERIFIED_WIN", result.get("location", result.get("errors"))
 
 
 @pytest.mark.parametrize("field", ["command_sha256", "environment_digest", "hostile_set_sha256"])
