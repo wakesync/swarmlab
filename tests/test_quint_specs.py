@@ -29,6 +29,7 @@ OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
     "gpu_slot_pool_lifecycle",
+    "referee_two_gate",
     "map_elites_archive",
     "task_ownership",
     "harness_turns",
@@ -105,6 +106,12 @@ def test_lifecycle_simulations() -> None:
         "PASS counterexample gpu_slot_pool_lifecycle inv_teardown step=forgetDirty seed=35 exit=1",
         "PASS counterexample gpu_slot_pool_lifecycle inv_quarantine step=skipActive seed=35 exit=1",
         "PASS counterexample gpu_slot_pool_lifecycle inv_clear step=clearLive seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_two_gate step=uncertain seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_disabled step=forceDisabled seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_single step=dropStop seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_minimums step=early seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_advisory step=trustBench seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_streak step=resetIgnored seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",

@@ -64,6 +64,25 @@ FIXED = {
             "restored",
         ),
     ),
+    "referee_two_gate": (
+        (
+            "inv_two_gate",
+            "inv_disabled",
+            "inv_single",
+            "inv_minimums",
+            "inv_advisory",
+            "inv_streak",
+        ),
+        (
+            "atThreshold",
+            "doubtful",
+            "fallback",
+            "singleRegression",
+            "advisoryPass",
+            "improved",
+            "ignoredMiddle",
+        ),
+    ),
     MAP_ELITES: (
         (
             "inv_bin",
@@ -655,6 +674,12 @@ CONTROLS = (
     ("gpu_slot_pool_lifecycle", "forgetDirty", 35, "inv_teardown"),
     ("gpu_slot_pool_lifecycle", "skipActive", 35, "inv_quarantine"),
     ("gpu_slot_pool_lifecycle", "clearLive", 35, "inv_clear"),
+    ("referee_two_gate", "uncertain", 35, "inv_two_gate"),
+    ("referee_two_gate", "forceDisabled", 35, "inv_disabled"),
+    ("referee_two_gate", "dropStop", 35, "inv_single"),
+    ("referee_two_gate", "early", 35, "inv_minimums"),
+    ("referee_two_gate", "trustBench", 35, "inv_advisory"),
+    ("referee_two_gate", "resetIgnored", 35, "inv_streak"),
     (MAP_ELITES, "binStep", 35, "inv_bin"),
     (MAP_ELITES, "overflowStep", 35, "inv_capacity"),
     (MAP_ELITES, "forgetStep", 35, "inv_history"),

@@ -51,11 +51,15 @@ class Rig:
         self.vm.jail_dir.parent.chmod(0o755)
         (self.vm.run_dir / "work.ext4").write_bytes(bytes(1 << 20))
         self.target = self.make("vm-5678")
+        self.allocate = Mock(side_effect=self.unlaunched)
         self.adapter: GuestAdapter[VM] = h.FirecrackerHibernationAdapter(
-            self.manifest, lambda _: self.policy, lambda _: self.target, GuestReadiness
+            self.manifest, lambda _: self.policy, self.allocate, GuestReadiness
         )
         monkeypatch.setattr(h, "is_memory_backed_fs", Mock(return_value=True))
         monkeypatch.setattr(h, "reclaim_vm", self.reclaim)
+
+    def unlaunched(self, _: VM) -> VM:
+        return self.target
 
     def make(self, name: str) -> VM:
         vm = VM(
@@ -268,6 +272,38 @@ def test_rollback(rig: Rig) -> None:
         rig.adapter.seal(rig.vm, 1)
 
 
+@pytest.mark.parametrize("fault", ["/vm", "rejected", "rebind", "bridge_probe"])
+def test_failed_rollback_refuses_wake(rig: Rig, fault: str) -> None:
+    rig.capture()
+    error: type[Exception] = TimeoutError
+    if fault == "rejected":
+        rig.api.side_effect = error = fc.FirecrackerAPIError
+    rig.fail = fault
+    with pytest.raises(error):
+        rig.adapter.resume(rig.vm)
+    rig.api.assert_called_with("PATCH", "/vm", {"state": "Resumed"})
+    assert rig.adapter.teardown(rig.vm) and rig.vm.teardown_clean
+    with pytest.raises(RuntimeError, match="unsafe hibernation transition"):
+        rig.adapter.new_jail(rig.vm)
+    rig.allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("attr,value", [("thin_work", True), ("vcpus", 2)])
+def test_refused_rollback_keeps_wake(rig: Rig, attr: str, value: object) -> None:
+    image = rig.capture()
+    before = getattr(rig.vm, attr)
+    setattr(rig.vm, attr, value)
+    rig.api.reset_mock()
+    with pytest.raises(RuntimeError, match="unsafe hibernation transition"):
+        rig.adapter.resume(rig.vm)
+    rig.api.assert_not_called()
+    setattr(rig.vm, attr, before)
+    assert rig.adapter.teardown(rig.vm)
+    vm = rig.adapter.new_jail(rig.vm)
+    rig.adapter.load_paused(vm, image)
+    assert rig.adapter.resume_ready(vm) == GuestReadiness(True, True, True)
+
+
 def test_uncertain(rig: Rig) -> None:
     rig.fail = "/snapshot/create"
     with pytest.raises(TimeoutError):
@@ -469,7 +505,6 @@ class Replay(Rig):
         self.spawned = True
         self.traffic = self.drained = self.released = self.committed = False
         self.ready = self.rolled = self.uncertain = False
-        self.sealed_rollback = self.exempt = False
 
     @property
     def phase(self) -> str:
@@ -491,12 +526,7 @@ class Replay(Rig):
         if vm.guest_fenced:
             with pytest.raises(fc.GuestTransportError):
                 self.send()
-        # Known gap: after an uncertain rollback of a sealed VM the model is dead for good, but
-        # new_jail still accepts that VM. Only the controller refuses this wake. A rollback that
-        # succeeded does not count, whatever fails later.
-        if phase == "dead" and self.sealed_rollback:
-            self.exempt = True
-        elif self.wakes or phase == "dead":
+        if self.wakes or phase == "dead":
             self.refuse_wake()
         self.rows.append(
             {
@@ -530,7 +560,6 @@ class Replay(Rig):
 
     def request(self, method: str, path: str, body: dict[str, Any]) -> None:
         if body == {"state": "Resumed"} and self.phase != "loaded":
-            self.sealed_rollback = self.phase == "sealed"
             self.record("rollback")
         super().request(method, path, body)
         if body == {"state": "Paused"}:
@@ -565,7 +594,6 @@ class Replay(Rig):
                 self.record("sealed")
             case "resume":
                 a.resume(vm)
-                self.sealed_rollback = False
                 self.rolled = True
                 self.record("active")
             case "teardown":
@@ -640,22 +668,14 @@ def test_itf_full_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     assert len(traces) == 201
     edges: set[str] = set()
-    exempt = 0
     for i, states in enumerate(traces):
         root = tmp_path / f"base{i}"
         root.mkdir(mode=0o700)
         with monkeypatch.context() as mp:
-            replay = Replay(root, mp)
-            replay.run(states)
+            Replay(root, mp).run(states)
         phases = [state["phase"] for state in states]
-        # Only a rollback from sealed that itself ends in quarantine skips the wake refusal.
-        before = ">".join(phases).partition(">quarantine")[0]
-        uncertain = before.endswith(("sealed>rollback", "sealed>rollback>rollbackBind"))
-        assert replay.exempt == uncertain
-        exempt += replay.exempt
         edges.update(f"{a}>{b}" for a, b in pairwise(phases))
     assert edges == set(EDGES.split())
-    assert exempt == 6
 
 
 def test_definite_rejection(rig: Rig) -> None:
