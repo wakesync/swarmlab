@@ -1002,7 +1002,7 @@ def _compute(
     start: Fraction,
     flags: set[str],
     seen: set[str],
-    signed: dict[str, Fraction] | None,
+    signed: dict[str, Fraction] | None = None,
 ) -> tuple[Row, Row]:
     legs = [e for e in events if e["kind"] == "leg.completed"]
     oracles: dict[str, Row] = {}
@@ -1860,7 +1860,7 @@ def audit(
             context = dict(file="receipt_pins")
             _require(
                 all(
-                    isinstance(k, tuple)
+                    type(k) is tuple
                     and len(k) == 4
                     and type(k[0]) is int
                     and 1 <= k[0] <= len(roots)
