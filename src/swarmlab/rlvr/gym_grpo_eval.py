@@ -11,14 +11,30 @@ authorship.
 Three kinds of result are kept apart:
 
 - A pass needs accepted Firecracker evidence. A pass without it refuses the whole grid.
-- A conclusive failure is a Witness ``fail`` or a deterministic policy failure. The caller
-  records a sensitive patch as ``static_reject``.
-- Anything else, a Witness timeout included, is unresolved: ``passed`` is None. It stays in
-  every denominator as not passed, is counted, and blocks every confirmatory claim.
+- A conclusive failure is a Witness ``fail`` or a deterministic policy failure.
+- Anything else is unresolved: ``passed`` is None. It stays in every denominator as not
+  passed, is counted, and blocks every confirmatory claim.
+
+The caller turns validated scores into sidecars before they get here:
+
+- ``backend`` and ``verdict`` are the lowercase wire values of ``SandboxKind`` and ``Verdict``.
+  An absent evidence level becomes 0 and an absent security acceptance becomes False.
+- A Witness ``pass`` or ``fail`` becomes ``scored``. A ``fail`` has evidence level 0, no
+  hostile replay and no metric.
+- ``no_patch``, ``malformed_action`` and ``sensitive_patch`` end before the ledger, so they
+  have no receipt, attempt or backend. A static gate rejection (``static_patch_guard``),
+  hostile or vacuous, becomes ``static_reject``. It has a receipt and an attempt, but no
+  Witness signature.
+- A Witness timeout becomes ``error``, even when it is signed and the score validator calls it
+  negative, because a slow host can cause it. A Witness or worker error and a Witness-stage
+  ``rejected_vacuous`` also become ``error``.
+- A score whose receipt or signature is missing or invalid becomes ``missing_proof``.
 
 ``held_out_repo`` is the primary endpoint and ``held_out_harness`` the secondary one. They are
 never pooled. Four comparisons are tested on the primary endpoint in a fixed order, and
-confirmatory claims stop at the first failure. All statistics are published either way.
+confirmatory claims stop at the first failure. No claim is allowed when the primary base rate
+is outside 5% to 60%, and no claim about G is allowed without the reward logs. All statistics
+are published either way.
 """
 
 import json
@@ -37,7 +53,7 @@ type Row = dict[str, Any]
 type Arm = Literal["A", "B", "C", "D", "G", "S"]
 type Key = tuple[str, str, str, int, str, int]
 type Cell = tuple[str, int, str]
-type PolicyFailure = Literal["no_patch", "static_reject", "malformed_action"]
+type PolicyFailure = Literal["no_patch", "malformed_action", "sensitive_patch", "static_reject"]
 type Unresolved = Literal["error", "missing_proof"]
 
 SCHEMA_VERSION = "swarmlab.gym_grpo_eval.v1"
@@ -49,21 +65,24 @@ ARM_SEEDS: dict[Arm, tuple[int, ...]] = {
     "G": g.SEEDS,
     "S": g.SEEDS,
 }
-# Treatment, control and the smallest lift, in test order.
-SEQUENCE: tuple[tuple[Arm, Arm, Fraction], ...] = (
-    ("D", "A", Fraction(20, 100)),
-    ("D", "C", Fraction(10, 100)),
-    ("G", "D", Fraction(5, 100)),
-    ("G", "S", Fraction(5, 100)),
+# Treatment, control, the smallest lift, and whether every seed must be positive and no pack
+# negative, in test order. D-C needs only lift and p, as in ``gym_eval``.
+SEQUENCE: tuple[tuple[Arm, Arm, Fraction, bool], ...] = (
+    ("D", "A", Fraction(20, 100), True),
+    ("D", "C", Fraction(10, 100), False),
+    ("G", "D", Fraction(5, 100), True),
+    ("G", "S", Fraction(5, 100), True),
 )
 MAX_P = Fraction(5, 100)
-FIRECRACKER = SandboxKind.OPENSWARM_FIRECRACKER.name
+FIRECRACKER = SandboxKind.OPENSWARM_FIRECRACKER.value
 # The speedup that the two performance packs need before they report an improvement.
 MIN_SPEEDUP = 1.15
 GROUPS = 64
 GROUP_SIZE = 8
 MIN_INFORMATIVE_GROUPS = 16
+SHUFFLE_SCHEDULE_VERSION = "v1"
 
+_BACKENDS = frozenset(kind.value for kind in SandboxKind)
 _SHA256 = r"^[0-9a-f]{64}$"
 _ID = r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$"
 
@@ -153,6 +172,7 @@ class Evidence(_Episode):
 class RewardGroup(_Record):
     """One training group. ``assigned[i]`` must be ``original[permutation[i]]``."""
 
+    group_index: int = Field(ge=0, lt=GROUPS)
     task_id: str
     # Not strict about the container, because a tuple read back from JSON is a list.
     original: tuple[float, ...] = Field(min_length=GROUP_SIZE, max_length=GROUP_SIZE, strict=False)
@@ -166,6 +186,8 @@ class TrainingRun(_Record):
     checkpoint_id: str = Field(pattern=_ID)
     arm: Literal["G", "S"]
     seed: int
+    # Only S has one, and all S seeds share it. Fix it before training.
+    shuffle_seed: int | None = Field(default=None, ge=0)
     informative_groups: int = Field(ge=0, le=GROUPS)
     evaluation_shuffled: bool
     groups: tuple[RewardGroup, ...] = Field(min_length=GROUPS, max_length=GROUPS, strict=False)
@@ -184,6 +206,26 @@ def _rows_digest(rows: Sequence[_Record]) -> str:
 
 def reward_log_digest(groups: Sequence[RewardGroup]) -> str:
     return _rows_digest(groups)
+
+
+def expected_shuffle_permutation(
+    shuffle_seed: int, seed: int, group_index: int, size: int = GROUP_SIZE
+) -> tuple[int, ...]:
+    """Return the one permutation that arm S may use for this group.
+
+    This is a Fisher-Yates shuffle. SHA-256 supplies each draw, so the result does not depend
+    on a library's random generator. Change ``SHUFFLE_SCHEDULE_VERSION`` if this changes.
+    """
+    order = list(range(size))
+    for i in range(size - 1, 0, -1):
+        draw = g.digest(
+            g.canonical(
+                ["gym_grpo_shuffle", SHUFFLE_SCHEDULE_VERSION, shuffle_seed, seed, group_index, i]
+            )
+        )
+        j = int(draw, 16) % (i + 1)
+        order[i], order[j] = order[j], order[i]
+    return tuple(order)
 
 
 # Input checks --------------------------------------------------------------
@@ -265,6 +307,27 @@ def _eligible_metric(task: str, value: float | None) -> bool:
     return value == 1 if task.startswith(h.OSS + ":") else value >= MIN_SPEEDUP
 
 
+def _policy_faults(grade: Grade, proof: Evidence) -> dict[str, bool]:
+    # The static gate is the only policy failure for which the server writes a receipt.
+    static = proof.status == "static_reject"
+    verdicts = (None, Verdict.REJECTED_HOSTILE.value, Verdict.REJECTED_VACUOUS.value)
+    return {
+        "passed": grade.passed is not False,
+        "failure_class": proof.failure_class != proof.status,
+        "verdict": proof.verdict not in (verdicts if static else (None,)),
+        # A static receipt names the configured backend, although nothing ran on it.
+        "backend": proof.backend is not None and not (static and proof.backend in _BACKENDS),
+        "security_acceptance": proof.security_acceptance,
+        "evidence_level": proof.evidence_level != EvidenceLevel.UNTESTED,
+        "receipt_id": (proof.receipt_id is not None) != static,
+        "attempt_id": (proof.attempt_id is not None) != static,
+        "signer_key_id": proof.signer_key_id is not None,
+        "distinct_hosts_verified": proof.distinct_hosts_verified,
+        "hostile_verified": proof.hostile_verified,
+        "metric_value": proof.metric_value is not None,
+    }
+
+
 def _outcome(grade: Grade, proof: Evidence) -> str:
     """Return ``pass``, a failure class or an unresolved status. Refuse any contradiction."""
     where = f"{grade.arm}{grade.seed} {grade.task_id} #{grade.sample_index}"
@@ -276,17 +339,8 @@ def _outcome(grade: Grade, proof: Evidence) -> str:
         raise ValueError(f"{where}: resolved evidence without a grade")
 
     if proof.status != "scored":
-        # The static gate is the only policy failure for which the server writes a receipt.
-        static = proof.status == "static_reject"
-        if (
-            grade.passed
-            or proof.failure_class != proof.status
-            or proof.verdict not in ((None, Verdict.REJECTED_HOSTILE.value) if static else (None,))
-            or (not static and (proof.receipt_id is not None or proof.attempt_id is not None))
-            or proof.signer_key_id is not None
-            or proof.metric_value is not None
-        ):
-            raise ValueError(f"{where}: invalid {proof.status} record")
+        if bad := [name for name, fault in _policy_faults(grade, proof).items() if fault]:
+            raise ValueError(f"{where}: invalid {proof.status} record ({', '.join(bad)})")
         return proof.status
 
     # A weak failure in a control arm inflates a lift just as a weak pass does in the
@@ -300,7 +354,6 @@ def _outcome(grade: Grade, proof: Evidence) -> str:
         "distinct_hosts_verified": not proof.distinct_hosts_verified,
     }
     if grade.passed:
-        # Failures always have evidence level 0, and no mutants are replayed for them.
         faults |= {
             "verdict": proof.verdict != Verdict.PASS.value,
             "failure_class": proof.failure_class is not None,
@@ -309,9 +362,13 @@ def _outcome(grade: Grade, proof: Evidence) -> str:
             "metric_value": not _eligible_metric(grade.task_id, proof.metric_value),
         }
     else:
+        # Failures always have evidence level 0 and no metric, and no mutants are replayed.
         faults |= {
             "verdict": proof.verdict != Verdict.FAIL.value,
             "failure_class": proof.failure_class != "witness_fail",
+            "evidence_level": proof.evidence_level != EvidenceLevel.UNTESTED,
+            "hostile_verified": proof.hostile_verified,
+            "metric_value": proof.metric_value is not None,
         }
     if bad := [name for name, fault in faults.items() if fault]:
         kind = "pass" if grade.passed else "failure"
@@ -326,6 +383,8 @@ def _check_training(
     found = {(run.arm, run.seed): run for run in runs}
     if len(found) != len(runs) or set(found) != {(a, s) for a in ("G", "S") for s in g.SEEDS}:
         raise ValueError("training: expected one run for every G and S seed")
+    if len({run.shuffle_seed for run in runs if run.arm == "S"}) != 1:
+        raise ValueError("training: the S seeds must share one shuffle_seed")
     summary: list[Row] = []
     for (arm, seed), run in sorted(found.items()):
         where = f"training {arm}{seed}"
@@ -335,6 +394,8 @@ def _check_training(
             raise ValueError(f"{where}: evaluation rewards were shuffled")
         if run.reward_log_sha256 != reward_log_digest(run.groups):
             raise ValueError(f"{where}: reward log digest mismatch")
+        if [group.group_index for group in run.groups] != list(range(GROUPS)):
+            raise ValueError(f"{where}: groups are not in training order")
         order = [group.task_id for group in run.groups]
         # Two passes over the 32 train tasks. This also refuses every held-out task.
         half = GROUPS // 2
@@ -349,8 +410,23 @@ def _check_training(
             ):
                 raise ValueError(f"{where}: assigned rewards do not follow the permutation")
         moved = sum(group.permutation != identity for group in run.groups)
-        if (arm == "G" and moved) or (arm == "S" and not moved):
-            raise ValueError(f"{where}: only S shuffles training rewards")
+        if arm == "G":
+            if moved or run.shuffle_seed is not None:
+                raise ValueError(f"{where}: only S shuffles training rewards")
+        elif run.shuffle_seed is None:
+            raise ValueError(f"{where}: S needs a shuffle_seed")
+        elif any(
+            group.permutation
+            != expected_shuffle_permutation(
+                run.shuffle_seed, seed, group.group_index, len(group.original)
+            )
+            for group in run.groups
+        ):
+            raise ValueError(f"{where}: permutations differ from the shuffle schedule")
+        # Permuting equal rewards changes nothing, so only informative groups can change.
+        changed = sum(group.assigned != group.original for group in run.groups)
+        if arm == "S" and not changed:
+            raise ValueError(f"{where}: the shuffle changed no informative group")
         informative = sum(len(set(group.original)) > 1 for group in run.groups)
         if informative != run.informative_groups:
             raise ValueError(f"{where}: informative group count mismatch")
@@ -363,6 +439,9 @@ def _check_training(
                 informative_groups=informative,
                 constant_groups=GROUPS - informative,
                 permuted_groups=moved,
+                changed_groups=changed,
+                shuffle_seed=run.shuffle_seed,
+                shuffle_schedule=SHUFFLE_SCHEDULE_VERSION if arm == "S" else None,
                 reward_log_sha256=run.reward_log_sha256,
             )
         )
@@ -406,6 +485,7 @@ def _compare(
     treatment: Arm,
     control: Arm,
     min_lift: Fraction,
+    consistent: bool,
 ) -> Row:
     """Compare two arms over one split, pairing by task and by seed."""
 
@@ -430,12 +510,12 @@ def _compare(
     runs = len(tasks) * len(g.SEEDS) * g.SAMPLES
     total = sum(by_task.values())
     p = g.sign_flip(list(by_task.values()))
-    criteria = dict(
-        lift=Fraction(total, runs) >= min_lift,
-        p=p <= MAX_P,
-        every_seed_positive=min(by_seed.values()) > 0,
-        no_negative_pack=min(by_pack.values()) >= 0,
-    )
+    criteria = dict(lift=Fraction(total, runs) >= min_lift, p=p <= MAX_P)
+    if consistent:
+        criteria |= dict(
+            every_seed_positive=min(by_seed.values()) > 0,
+            no_negative_pack=min(by_pack.values()) >= 0,
+        )
     return dict(
         comparison=f"{treatment}-{control}",
         min_lift=float(min_lift),
@@ -473,7 +553,7 @@ def _split_report(tasks: list[str], grades: Sequence[Grade], outcomes: dict[Key,
     return dict(
         tasks=tasks,
         arms=arms,
-        # Reported only. The protocol checks base headroom before any training.
+        # On the primary split this also gates every confirmatory claim.
         base_headroom_ok=headroom,
         comparisons=[_compare(passed, unresolved, tasks, *step) for step in SEQUENCE],
     )
@@ -488,8 +568,8 @@ def evaluate(
 ) -> Row:
     """Check every input, then score both splits. Raises ``ValueError`` on any broken rule.
 
-    Without ``training`` the report holds ``"training": null``, so a reader can see that the
-    G and S reward logs were not checked.
+    Without ``training`` the report holds ``"training": null``. D-A and D-C can still be
+    confirmed, but G-D, G-S and the primary result cannot.
     """
     splits, train = _check_gym(gym)
     points = _check_checkpoints(gym, _CHECKPOINTS.validate_python(tuple(checkpoints)))
@@ -530,9 +610,12 @@ def evaluate(
     rows = [graded[key] for key in sorted(graded)]
     unresolved = sum(row.passed is None for row in rows)
     reports = {split: _split_report(found, rows, outcomes) for split, found in splits.items()}
-    allowed = unresolved == 0
+    headroom = reports[h.REPO]["base_headroom_ok"]
+    allowed = unresolved == 0 and headroom
     stopped_at: str | None = None
     for step in cast(list[Row], reports[h.REPO]["comparisons"]):
+        if runs is None and step["comparison"].startswith("G-"):
+            allowed = False
         step["confirmatory_allowed"] = allowed
         allowed = step["confirmatory_passed"] = allowed and step["criteria_met"]
         if not allowed and stopped_at is None:
@@ -555,6 +638,8 @@ def evaluate(
             confirmatory_passed=stopped_at is None,
             stopped_at=stopped_at,
             blocked_by_unresolved=unresolved > 0,
+            blocked_by_base_headroom=not headroom,
+            blocked_by_missing_training=runs is None,
         ),
         # Descriptive only. Its comparisons have no confirmatory fields.
         secondary=dict(split=h.HARNESS, **reports[h.HARNESS]),

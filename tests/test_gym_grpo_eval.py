@@ -43,6 +43,9 @@ DIGESTS = {
 # Passes out of 32. Lifts: D-A 10/32, D-C 6/32, G-D 4/32, G-S 5/32.
 RATES = dict(A=8, B=10, C=12, D=18, G=22, S=17)
 ORDER = ["D-A", "D-C", "G-D", "G-S"]
+# The comparisons that also need every seed positive and no pack negative.
+STRICT = [("D", "A"), ("G", "D"), ("G", "S")]
+SHUFFLE_SEED = 20270101
 
 
 def default_passes(arm: str, seed: int, task: str) -> int:
@@ -105,7 +108,7 @@ def episodes(passes: Passes = default_passes) -> tuple[Rows, Rows]:
                             status="scored",
                             failure_class=None if passed else "witness_fail",
                             verdict="pass" if passed else "fail",
-                            backend="OPENSWARM_FIRECRACKER",
+                            backend="openswarm_firecracker",
                             security_acceptance=True,
                             evidence_level=4 if passed else 0,
                             receipt_id=f"receipt-{name}",
@@ -122,7 +125,7 @@ def episodes(passes: Passes = default_passes) -> tuple[Rows, Rows]:
 
 
 def run(passes: Passes = default_passes) -> e.Row:
-    return e.evaluate(GYM, checkpoints(), *episodes(passes))
+    return e.evaluate(GYM, checkpoints(), *episodes(passes), training())
 
 
 def steps(report: e.Row, endpoint: str = "primary") -> dict[str, e.Row]:
@@ -165,7 +168,65 @@ def test_full_chain_passes() -> None:
     assert arms["G"]["costs"] == dict(
         generated_tokens=115200, verifier_ms=23040, cost_microusd=3456
     )
-    assert report["episodes"] == 12288 and report["training"] is None
+    assert report["episodes"] == 12288 and len(report["training"]) == 6
+    assert not any(primary[name] for name in primary if name.startswith("blocked_by"))
+
+
+def test_missing_training_blocks_only_the_grpo_claims() -> None:
+    report = e.evaluate(GYM, checkpoints(), *episodes())
+    full = run()
+    primary = report["primary"]
+    assert report["training"] is None and primary["blocked_by_missing_training"] is True
+    assert primary["confirmatory_passed"] is False and primary["stopped_at"] == "G-D"
+    found = list(steps(report).values())
+    assert [row["confirmatory_allowed"] for row in found] == [True, True, False, False]
+    assert confirmed(report) == [True, True, False, False]
+    # Every statistic is the same as with the reward logs.
+    assert primary["arms"] == full["primary"]["arms"]
+    assert report["secondary"] == full["secondary"]
+    for row, other in zip(found, steps(full).values(), strict=True):
+        assert row["criteria_met"] is True
+        assert {k: v for k, v in row.items() if not k.startswith("confirmatory")} == {
+            k: v for k, v in other.items() if not k.startswith("confirmatory")
+        }
+
+
+@pytest.mark.parametrize(
+    ("wins", "allowed"),
+    # The closest base counts out of 384 on each side of 5% and 60%.
+    [(0, False), (19, False), (20, True), (230, True), (231, False), (384, False)],
+)
+def test_primary_base_headroom_gates_claims(wins: int, allowed: bool) -> None:
+    def passes(arm: str, seed: int, task: str) -> int:
+        if arm != "A":
+            return {**RATES, "D": 28, "G": 32, "S": 27}[arm]
+        if task in HARNESS:
+            return 8
+        each, extra = divmod(wins, len(REPO))
+        return each + (REPO.index(task) < extra)
+
+    report = run(passes)
+    primary = report["primary"]
+    assert primary["arms"]["A"]["passed"] == wins
+    assert primary["base_headroom_ok"] is allowed
+    assert primary["blocked_by_base_headroom"] is not allowed
+    assert report["secondary"]["base_headroom_ok"] is True
+    found = steps(report)
+    assert found["D-A"]["confirmatory_allowed"] is allowed
+    assert all(len(row["task_delta_counts"]) == 12 for row in found.values())
+    assert len(steps(report, "secondary")) == 4
+    if allowed:
+        assert confirmed(report) == [True] * 4
+        assert primary["stopped_at"] is None
+    else:
+        assert confirmed(report) == [False] * 4
+        assert primary["stopped_at"] == "D-A" and primary["confirmatory_passed"] is False
+
+
+def test_secondary_base_headroom_does_not_gate_claims() -> None:
+    report = run(lambda arm, seed, task: 0 if arm == "A" and task in HARNESS else RATES[arm])
+    assert report["secondary"]["base_headroom_ok"] is False
+    assert confirmed(report) == [True] * 4
 
 
 @pytest.mark.parametrize(
@@ -189,7 +250,7 @@ def test_claims_stop_at_the_first_failure(change: dict[str, int], failed: int) -
     assert all(row["p"] <= 0.05 and len(row["task_delta_counts"]) == 12 for row in found)
 
 
-@pytest.mark.parametrize(("treatment", "control"), [step[:2] for step in e.SEQUENCE])
+@pytest.mark.parametrize(("treatment", "control"), STRICT)
 @pytest.mark.parametrize("delta", [0, -1])
 def test_every_seed_must_be_positive(treatment: str, control: str, delta: int) -> None:
     """Seed 1 of the treatment ties or loses. The other two seeds keep the lift and p."""
@@ -207,7 +268,7 @@ def test_every_seed_must_be_positive(treatment: str, control: str, delta: int) -
     assert row["confirmatory_passed"] is False
 
 
-@pytest.mark.parametrize(("treatment", "control"), [step[:2] for step in e.SEQUENCE])
+@pytest.mark.parametrize(("treatment", "control"), STRICT)
 def test_no_pack_may_be_negative(treatment: str, control: str) -> None:
     def passes(arm: str, seed: int, task: str) -> int:
         if arm == treatment:
@@ -222,15 +283,33 @@ def test_no_pack_may_be_negative(treatment: str, control: str) -> None:
     assert row["confirmatory_passed"] is False
 
 
+@pytest.mark.parametrize("fault", ["seed", "pack"])
+def test_d_c_needs_only_lift_and_p(fault: str) -> None:
+    """C beats D in one seed or one pack. D-C still passes, as it does in gym_eval."""
+
+    def passes(arm: str, seed: int, task: str) -> int:
+        if arm == "C":
+            worse = seed == 1 if fault == "seed" else task.startswith(h.OSS)
+            return 19 if worse else 8
+        return RATES[arm]
+
+    report = run(passes)
+    row = steps(report)["D-C"]
+    assert row["criteria"] == dict(lift=True, p=True)
+    deltas = row["seed_delta_counts" if fault == "seed" else "pack_delta_counts"]
+    assert min(deltas.values()) < 0
+    assert confirmed(report) == [True] * 4
+
+
 def test_p_above_limit_fails() -> None:
     """Three tasks of 12 carry the whole lift, so the exact p is 1/8."""
     big = [next(t for t in REPO if t.startswith(pack)) for pack in h.PACKS]
 
     def passes(arm: str, seed: int, task: str) -> int:
-        return 32 if arm == "D" and task in big else 0
+        return 32 if arm == "D" and task in big else 2
 
     row = steps(run(passes))["D-A"]
-    assert row["p"] == 0.125 and row["lift"] == 0.25
+    assert row["p"] == 0.125 and row["lift"] == 90 / 384
     assert row["criteria"] == dict(
         lift=True, p=False, every_seed_positive=True, no_negative_pack=True
     )
@@ -264,7 +343,7 @@ def test_comparison_matches_a_direct_count(counts: list[tuple[int, int, int, int
         passed["A", 0, task] = base
         for seed, wins in zip(g.SEEDS, tuned, strict=True):
             passed["D", seed, task] = wins
-    row = e._compare(passed, e.Counter(), REPO, "D", "A", Fraction(1, 5))
+    row = e._compare(passed, e.Counter(), REPO, "D", "A", Fraction(1, 5), True)
     deltas = [sum(tuned) - 3 * base for base, *tuned in counts]
     assert list(row["task_delta_counts"].values()) == deltas
     assert sum(row["seed_delta_counts"].values()) == sum(deltas)
@@ -279,7 +358,9 @@ def test_comparison_matches_a_direct_count(counts: list[tuple[int, int, int, int
 @pytest.mark.parametrize(
     ("change", "named"),
     [
-        (dict(backend="BWRAP"), "backend"),
+        (dict(backend="bwrap"), "backend"),
+        # The enum name is not the wire value.
+        (dict(backend="OPENSWARM_FIRECRACKER"), "backend"),
         (dict(evidence_level=0), "evidence_level"),
         (dict(evidence_level=1), "evidence_level"),
         (dict(security_acceptance=False), "security_acceptance"),
@@ -305,7 +386,13 @@ def test_unproven_pass_refuses_the_grid(change: e.Row, named: str, task: str) ->
 @pytest.mark.parametrize(
     "change",
     [
-        dict(backend="BWRAP"),
+        dict(backend="bwrap"),
+        dict(evidence_level=1),
+        dict(evidence_level=4),
+        dict(hostile_verified=True),
+        dict(metric_value=0.0),
+        dict(metric_value=1.5),
+        dict(attempt_id=None),
         dict(security_acceptance=False),
         dict(receipt_id=None),
         dict(signer_key_id=None),
@@ -333,22 +420,77 @@ def test_metric_must_be_a_finite_number(value: object) -> None:
 def _without_proof(row: e.Row, status: str) -> e.Row:
     identity = {k: row[k] for k in e._Episode.model_fields}
     resolved = status not in ("error", "missing_proof")
-    return dict(**identity, status=status, failure_class=status if resolved else None)
+    found = dict(**identity, status=status, failure_class=status if resolved else None)
+    if status == "static_reject":
+        found.update(receipt_id=row["receipt_id"], attempt_id=row["attempt_id"])
+    return found
 
 
-@pytest.mark.parametrize("status", ["no_patch", "static_reject", "malformed_action"])
+NO_RECEIPT = ["no_patch", "malformed_action", "sensitive_patch"]
+
+
+@pytest.mark.parametrize(
+    ("status", "change", "named"),
+    [
+        (status, change, named)
+        for status in [*NO_RECEIPT, "static_reject"]
+        for change, named in (
+            (dict(signer_key_id="witness-1"), "signer_key_id"),
+            (dict(metric_value=0.0), "metric_value"),
+            (dict(evidence_level=1), "evidence_level"),
+            (dict(hostile_verified=True), "hostile_verified"),
+            (dict(distinct_hosts_verified=True), "distinct_hosts_verified"),
+            (dict(security_acceptance=True), "security_acceptance"),
+            (dict(verdict="fail"), "verdict"),
+            (dict(failure_class="witness_fail"), "failure_class"),
+            (dict(backend="FIRECRACKER"), "backend"),
+        )
+    ]
+    + [
+        (status, change, named)
+        for status in NO_RECEIPT
+        for change, named in (
+            (dict(receipt_id="r"), "receipt_id"),
+            (dict(attempt_id="a"), "attempt_id"),
+            (dict(backend="openswarm_firecracker"), "backend"),
+            (dict(verdict="rejected_hostile"), "verdict"),
+        )
+    ]
+    + [
+        ("static_reject", dict(receipt_id=None), "receipt_id"),
+        ("static_reject", dict(attempt_id=None), "attempt_id"),
+        ("static_reject", dict(receipt_id=None, attempt_id=None), "receipt_id, attempt_id"),
+    ],
+)
+def test_policy_failure_shape_is_exact(status: str, change: e.Row, named: str) -> None:
+    grades, evidence = episodes()
+    at = position(grades, passed=False)
+    grade = e.Grade.model_validate(grades[at])
+    row = _without_proof(evidence[at], status)
+    assert e._outcome(grade, e.Evidence.model_validate(row)) == status
+    with pytest.raises(ValueError, match=rf"invalid {status} record \({named}\)"):
+        e._outcome(grade, e.Evidence.model_validate({**row, **change}))
+
+
+@pytest.mark.parametrize("verdict", ["rejected_hostile", "rejected_vacuous"])
+def test_static_reject_keeps_its_receipt_fields(verdict: str) -> None:
+    grades, evidence = episodes()
+    at = position(grades, passed=False)
+    row = _without_proof(evidence[at], "static_reject")
+    row.update(verdict=verdict, backend="openswarm_firecracker")
+    proof = e.Evidence.model_validate(row)
+    assert e._outcome(e.Grade.model_validate(grades[at]), proof) == "static_reject"
+
+
+@pytest.mark.parametrize("status", [*NO_RECEIPT, "static_reject"])
 def test_policy_failures_are_conclusive(status: str) -> None:
     grades, evidence = episodes()
     at = position(grades, passed=False)
     evidence[at] = _without_proof(evidence[at], status)
-    report = e.evaluate(GYM, checkpoints(), grades, evidence)
+    report = e.evaluate(GYM, checkpoints(), grades, evidence, training())
     assert confirmed(report) == [True] * 4
     assert report["primary"]["arms"]["D"]["outcomes"][status] == 1
-    evidence[at]["signer_key_id"] = "witness-1"
-    with pytest.raises(ValueError, match=f"invalid {status} record"):
-        e.evaluate(GYM, checkpoints(), grades, evidence)
     won = position(grades)
-    evidence[at] = _without_proof(evidence[at], status)
     evidence[won] = _without_proof(evidence[won], status)
     with pytest.raises(ValueError, match=f"invalid {status} record"):
         e.evaluate(GYM, checkpoints(), grades, evidence)
@@ -530,9 +672,12 @@ def training(informative: int = 16) -> Rows:
             groups: Rows = []
             for i, task in enumerate(tasks):
                 original = [1.0, 0.5, *[0.0] * 6] if i < informative else [0.0] * 8
-                permutation = [*range(1, 8), 0] if arm == "S" else list(range(8))
+                permutation = list(range(8))
+                if arm == "S":
+                    permutation = list(e.expected_shuffle_permutation(SHUFFLE_SEED, seed, i))
                 groups.append(
                     dict(
+                        group_index=i,
                         task_id=task,
                         original=original,
                         permutation=permutation,
@@ -543,6 +688,7 @@ def training(informative: int = 16) -> Rows:
                 checkpoint_id=f"{arm}-{seed}",
                 arm=arm,
                 seed=seed,
+                shuffle_seed=SHUFFLE_SEED if arm == "S" else None,
                 informative_groups=informative,
                 evaluation_shuffled=False,
                 groups=groups,
@@ -564,7 +710,60 @@ def test_training_logs_are_summarized() -> None:
     ]
     for row in report["training"]:
         assert (row["informative_groups"], row["constant_groups"]) == (16, 48)
-        assert row["permuted_groups"] == (64 if row["arm"] == "S" else 0)
+        if row["arm"] == "S":
+            assert row["permuted_groups"] > 0 and 0 < row["changed_groups"] <= 16
+            assert (row["shuffle_seed"], row["shuffle_schedule"]) == (SHUFFLE_SEED, "v1")
+        else:
+            assert row["permuted_groups"] == row["changed_groups"] == 0
+            assert row["shuffle_seed"] is row["shuffle_schedule"] is None
+
+
+def test_shuffle_schedule_is_pinned() -> None:
+    """A change to these values needs a new SHUFFLE_SCHEDULE_VERSION."""
+    assert e.SHUFFLE_SCHEDULE_VERSION == "v1"
+    assert [e.expected_shuffle_permutation(0, 1, i) for i in range(2)] == [
+        (6, 4, 7, 5, 0, 2, 1, 3),
+        (0, 4, 5, 1, 3, 2, 7, 6),
+    ]
+    drawn = {
+        e.expected_shuffle_permutation(root, seed, i)
+        for root in range(2)
+        for seed in g.SEEDS
+        for i in range(e.GROUPS)
+    }
+    assert all(sorted(order) == list(range(8)) for order in drawn)
+    # 384 draws from 40,320 orders. Ignoring any one input would leave 192 or fewer.
+    assert len(drawn) > 370
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.integers(0), st.integers(0, 9), st.integers(0, 63), st.integers(1, 16))
+def test_shuffle_is_a_permutation(root: int, seed: int, index: int, size: int) -> None:
+    order = e.expected_shuffle_permutation(root, seed, index, size)
+    assert sorted(order) == list(range(size))
+    assert order == e.expected_shuffle_permutation(root, seed, index, size)
+
+
+def test_shuffle_must_change_an_informative_group() -> None:
+    """Rewards that are equal along one cycle of the scheduled order do not change."""
+    runs = training()
+    run = runs[3]
+    informative = 0
+    for group in cast(Rows, run["groups"]):
+        order = group["permutation"]
+        cycle, at = {0}, order[0]
+        while at not in cycle:
+            cycle.add(at)
+            at = order[at]
+        original = [float(i in cycle) for i in range(8)]
+        group.update(original=original, assigned=[original[i] for i in order])
+        assert group["assigned"] == original
+        informative += len(cycle) < 8
+    assert informative >= 16
+    run["informative_groups"] = informative
+    _seal(run)
+    with pytest.raises(ValueError, match="changed no informative group"):
+        _summaries(runs)
 
 
 def test_too_few_informative_groups() -> None:
@@ -582,7 +781,12 @@ def test_too_few_informative_groups() -> None:
         ("count", "count mismatch"),
         ("assigned", "follow the permutation"),
         ("repeat", "follow the permutation"),
-        ("unshuffled", "only S shuffles"),
+        ("unshuffled", "differ from the shuffle schedule"),
+        ("hand_picked", "differ from the shuffle schedule"),
+        ("other_seed", "share one shuffle_seed"),
+        ("other_root", "differ from the shuffle schedule"),
+        ("no_root", "S needs a shuffle_seed"),
+        ("index", "not in training order"),
         ("held_out", "two passes"),
         ("order", "task order differs"),
         ("bool", "permutation"),
@@ -606,10 +810,20 @@ def test_bad_training_log_is_refused(fault: str, message: str) -> None:
     elif fault == "unshuffled":
         for group in groups:
             group.update(permutation=list(range(8)), assigned=group["original"])
+    elif fault == "hand_picked":
+        # One constant group, so the assigned rewards stay correct.
+        groups[-1]["permutation"] = groups[-1]["permutation"][::-1]
+    elif fault == "other_seed":
+        run["shuffle_seed"] = SHUFFLE_SEED + 1
+    elif fault in ("other_root", "no_root"):
+        for shuffled in runs[3:]:
+            shuffled["shuffle_seed"] = SHUFFLE_SEED + 1 if fault == "other_root" else None
+    elif fault == "index":
+        groups[0]["group_index"], groups[1]["group_index"] = 1, 0
     elif fault == "held_out":
         groups[0]["task_id"] = REPO[0]
     elif fault == "order":
-        groups[0], groups[1] = groups[1], groups[0]
+        groups[0]["task_id"], groups[1]["task_id"] = groups[1]["task_id"], groups[0]["task_id"]
     elif fault == "repeat":
         groups[0]["permutation"] = [0] * 8
         groups[0]["assigned"] = [1.0] * 8
@@ -627,6 +841,10 @@ def test_g_rewards_are_never_shuffled() -> None:
     _seal(runs[0])
     with pytest.raises(ValueError, match="only S shuffles"):
         _summaries(runs)
+    runs = training()
+    runs[0]["shuffle_seed"] = SHUFFLE_SEED
+    with pytest.raises(ValueError, match="only S shuffles"):
+        _summaries(runs)
 
 
 # Report --------------------------------------------------------------------
@@ -634,7 +852,7 @@ def test_g_rewards_are_never_shuffled() -> None:
 
 def test_report_is_deterministic() -> None:
     grades, evidence = episodes()
-    report = e.evaluate(GYM, checkpoints(), grades, evidence)
+    report = e.evaluate(GYM, checkpoints(), grades, evidence, training())
     text = e.render_report(report)
     assert json.loads(text) == report and text == g.canonical(report) + "\n"
     body = {k: v for k, v in report.items() if k != "report_sha256"}
@@ -645,11 +863,11 @@ def test_report_is_deterministic() -> None:
     shuffled.shuffle(evidence)
     # Records and JSON rows give the same bytes.
     records = [e.Grade.model_validate(row) for row in grades]
-    again = e.evaluate(GYM, checkpoints()[::-1], records, evidence)
+    again = e.evaluate(GYM, checkpoints()[::-1], records, evidence, training()[::-1])
     assert e.render_report(again) == text
 
     evidence[0]["signer_key_id"] = "witness-2"
-    changed = e.evaluate(GYM, checkpoints(), grades, evidence)
+    changed = e.evaluate(GYM, checkpoints(), grades, evidence, training())
     assert changed["evidence_sha256"] != report["evidence_sha256"]
     assert changed["report_sha256"] != report["report_sha256"]
     report["primary"]["confirmatory_passed"] = False
