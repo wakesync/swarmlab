@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/portfolio.py, tests/test_itf_portfolio.py
-// last_checked_digest: d4c689ff64bd58795d9f8f60e64adb3e7f8674a41fd020c426015b541115e16a
+// last_checked_digest: 41d941a0ef812168880b0dedcbbd72142d1d2b0184bcc2659bc9827191883486
 // One call of allocate_portfolio: a step picks any input of domain and stores
 // it with its placement plan. Incoming credit is zero on every step.
 // Bounds: hills a and b, workers u and v, at most 2 new slots per hill, at

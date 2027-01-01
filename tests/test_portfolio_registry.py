@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import os
+import random
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -1653,3 +1654,109 @@ def test_positive_score_below_credit_resolution() -> None:
         hills, [WorkerCapability("u", "x", frozenset(), 1, 0)], PoolHeadroom(1, 0)
     )
     assert plan.credit_groups == ({"a": CREDIT_UNIT - 1, "b": 1},)
+
+
+def test_credit_cutoffs_against_all_worker_subsets() -> None:
+    """Brute-force Hall's condition for every possible extra grant, before every winner."""
+    rng = random.Random(1831)
+    checked = 0
+    for case in range(800):
+        # The first family forces a chain of moves: minimum i fits worker i
+        # and i+1; a high priority hill needs worker zero. The sink has slack.
+        n = rng.randint(2, 5)
+        workers = [
+            WorkerCapability(
+                str(i),
+                "x",
+                frozenset(
+                    {str(i), str(i - 1)}
+                    if case % 2
+                    else {str(j) for j in range(n) if rng.random() < 0.55}
+                ),
+                (1 if i < n - 1 else rng.randint(2, 4)) if case % 2 else rng.randint(1, 3),
+                0,
+            )
+            for i in range(n)
+        ]
+        if case % 2:
+            hills = [
+                HillSpec(
+                    f"m{i}",
+                    "p",
+                    "x",
+                    frozenset({str(i)}),
+                    min_slots=1,
+                    max_slots=1,
+                    priority=100 - i,
+                )
+                for i in range(n - 1)
+            ]
+            hills.append(HillSpec("y", "p", "x", frozenset({"-1"}), priority=99))
+            hills.extend(
+                HillSpec(k, "p", "x", frozenset({str(n - 1)}), priority=rng.randint(1, 9))
+                for k in "xz"
+            )
+            room = PoolHeadroom(20, 0)
+            limit = None
+        else:
+            hills = [
+                HillSpec(
+                    str(j),
+                    "p",
+                    "x",
+                    frozenset({str(rng.randrange(n))}),
+                    min_slots=rng.randrange(2),
+                    max_slots=rng.randint(1, 4),
+                    priority=rng.randint(1, 10),
+                    inference_tier=rng.choice(("oss", "frontier", "any")),
+                )
+                for j in range(rng.randint(2, 7))
+            ]
+            room = PoolHeadroom(rng.randrange(7), rng.randrange(7))
+            limit = rng.randint(1, 10)
+        plan = allocate_portfolio(
+            hills, workers, room, placement_strategy="pack", total_limit=limit
+        )
+        counts = {
+            k: nslots - plan.credit_grants.count(k) for k, nslots in plan.slots_by_hill.items()
+        }
+        members = {k for group in plan.credit_groups for k in group}
+        assert set(plan.credit_until) == members
+        # Every subset of workers must fit the demand confined to that subset.
+        cuts: list[tuple[set[str], int]] = []
+        for mask in range(1 << n):
+            inside = [w for i, w in enumerate(workers) if mask & (1 << i)]
+            confined = {
+                h.hill_id
+                for h in hills
+                if all(w in inside for w in workers if h.required_tags <= w.tags)
+            }
+            cuts.append((confined, sum(w.free_slots for w in inside)))
+        for index, winner in enumerate(plan.credit_grants):
+            for h in hills:
+                k = h.hill_id
+                if k not in members:
+                    continue
+                counts[k] += 1
+                feasible = (
+                    counts[k] <= h.remaining_max_slots
+                    and sum(counts.values())
+                    <= min(room.total_slots, limit if limit is not None else room.total_slots)
+                    and sum(counts[g.hill_id] for g in hills if g.inference_tier == "frontier")
+                    <= room.frontier_slots
+                    and sum(counts[g.hill_id] for g in hills if g.inference_tier == "oss")
+                    <= room.oss_slots
+                    and all(
+                        sum(counts[j] for j in confined) <= capacity for confined, capacity in cuts
+                    )
+                )
+                counts[k] -= 1
+                assert (index < plan.credit_until[k]) == feasible, (
+                    case,
+                    index,
+                    k,
+                    plan.credit_grants,
+                )
+                checked += 1
+            counts[winner] += 1
+    assert checked > 3000

@@ -553,8 +553,8 @@ def _try_assign_one_slot(
     assignments: dict[str, dict[str, int]],
     worker_to_hills: dict[str, dict[str, int]],
     spread_context: _SpreadContext | None,
-) -> str | None:
-    """Grant +1 slot to ``hill_id`` and return the sink, or None if infeasible."""
+) -> tuple[str, bool] | None:
+    """Grant a slot and return (sink, shifted), or None if infeasible."""
     path = _find_augmenting_path(
         hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_context
     )
@@ -578,7 +578,7 @@ def _try_assign_one_slot(
 
     sink_worker = path[-1][1]
     worker_remaining[sink_worker] -= 1
-    return sink_worker
+    return sink_worker, len(path) > 1
 
 
 CREDIT_UNIT = 100_000_000_000
@@ -881,7 +881,7 @@ def allocate_portfolio(
         next_usage = inference(hill)
         if next_usage is None:
             continue
-        sink = _try_assign_one_slot(
+        placement = _try_assign_one_slot(
             hill.hill_id,
             matching_by_hill,
             worker_remaining,
@@ -889,8 +889,9 @@ def allocate_portfolio(
             worker_to_hills,
             spread_context,
         )
-        if sink is None:
+        if placement is None:
             continue
+        sink, shifted = placement
         frontier_used, oss_used, any_used = next_usage
         allocated[hill.hill_id] += 1
         grants.append(hill.hill_id)
@@ -904,9 +905,11 @@ def allocate_portfolio(
                 if by_id[k].inference_tier == hill.inference_tier:
                     until[k] = len(grants)
                     eligible.remove(k)
-        # While the sink has room, all shifted hills still reach it along
-        # their new assignments. Only saturation can close a former path.
-        if not worker_remaining[sink] and frontier_used + oss_used + any_used < total_cap:
+        # Moving a slot removes a backward edge from a full worker. Even
+        # with room at the sink, another hill may have lost its only path.
+        if (
+            shifted or not worker_remaining[sink]
+        ) and frontier_used + oss_used + any_used < total_cap:
             for members in classes.values():
                 first = next((k for k in members if k in eligible), None)
                 if (

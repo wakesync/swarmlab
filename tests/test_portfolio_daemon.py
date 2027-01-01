@@ -1496,3 +1496,28 @@ def test_partial_success_uses_earliest_grant_independent_of_worker_order(tmp_pat
         "b": -33_333_333_334,
         "c": 33_333_333_334,
     }
+
+
+def test_shift_closes_path_even_with_room_at_sink() -> None:
+    workers = WorkerRegistry()
+    for w, tags, n, pressure in [("w0", "02", 1, 0), ("w1", "12", 2, 1000)]:
+        workers.register(
+            WorkerRecord(
+                w, "http://" + w, "cpu", tags=frozenset(tags), max_slots=n, pressure_bps=pressure
+            ),
+            now=1,
+        )
+    sup = PortfolioSupervisor(workers, noop)
+    for k, score in [("x", 5), ("z", 1)]:
+        sup.register_hill(HillSpec(k, k, "cpu", frozenset("1"), priority=score, max_slots=1000))
+    sup.register_hill(HillSpec("m", "m", "cpu", frozenset("2"), min_slots=1, max_slots=1))
+    sup.register_hill(
+        HillSpec(
+            "y", "y", "cpu", frozenset("0"), priority=100, recent_improvements=16, max_slots=1000
+        )
+    )
+    trace = dispatch_trace(sup, 3000, PoolHeadroom(99, 99))
+    assert [trace.count(k) for k in ("mxy", "myz")] == [2500, 500]
+    assert (
+        max(map(len, "".join(t.replace("m", "").replace("y", "") for t in trace).split("z"))) == 6
+    )
