@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/gpu_slots.py, src/swarmlab/sandbox/gpu_slot_pool.py, tests/test_itf_gpu_slot_pool.py
-// last_checked_digest: 72c0059f8d5f483dbec3c019f9d27c63c42c7ebdc514ac7a4c85edf7d13a761d
+// last_checked_digest: fe6a44e83a8e02fc4d1ea445520e16a9e6500252cc6e12ed09b5c93f462d7e6c
 // Two ordered GPUs A (4 MiB), B (8 MiB). A and B may be leased
 // independently or together. Quarantine can overlap a live lease.
 // Release inputs name authenticated groups; stale/forged objects are

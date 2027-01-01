@@ -6,6 +6,8 @@ import subprocess
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 
@@ -148,11 +150,27 @@ def test_gpu_invariants(tmp_path: Path, step: str) -> None:
             replay_itf_trace(MODEL, text)
 
 
+@pytest.mark.parametrize("source", ["uuid.uuid4", "time.monotonic"])
+def test_reserve_failure_leaves_pool_unchanged(source: str) -> None:
+    pool = GpuSlotPool(parse_gpu_device_specs(["2"]))
+    before = pool.health_snapshot()
+    with (
+        patch(f"swarmlab.sandbox.gpu_slot_pool.{source}", side_effect=OSError("unavailable")),
+        pytest.raises(OSError, match="unavailable"),
+    ):
+        pool.reserve()
+    assert pool.health_snapshot() == before
+    assert not pool._slots.active
+    assert not pool._leases
+    pool.release(pool.reserve())
+
+
 def test_pool_lease_reuse_and_overlapping_quarantine() -> None:
     pool = GpuSlotPool(parse_gpu_device_specs(["7:GPU-7:B:8", "2:GPU-2:A:4"]))
     old = pool.reserve(2)
     pool.release(old)
     current = pool.reserve(2)
+    assert pool.health_snapshot()["active_gpu_slots"] == 2
     for invalid in (old, replace(current)):
         with pytest.raises(ValueError, match=r"^unknown, forged or released GPU lease$"):
             pool.release(invalid, dirty=True)
@@ -163,9 +181,12 @@ def test_pool_lease_reuse_and_overlapping_quarantine() -> None:
     assert pool.health_snapshot()["quarantined_gpus"] == {7: "check"}
     with pytest.raises(GpuPoolExhausted, match=r"^no suitable GPU slots$"):
         pool.reserve(2)
+    pool.quarantine(2, "inspect")
+    pool.quarantine(7, "recheck")
+    marked = cast(dict[int, str], pool.health_snapshot()["quarantined_gpus"])
+    assert list(marked.items()) == [(7, "recheck"), (2, "inspect")]
     pool.clear_quarantine(7)
+    pool.clear_quarantine(2)
     pool.release(pool.reserve(2), dirty=True)
-    assert pool.health_snapshot()["quarantined_gpus"] == {
-        2: "unclean release",
-        7: "unclean release",
-    }
+    dirty = cast(dict[int, str], pool.health_snapshot()["quarantined_gpus"])
+    assert list(dirty.items()) == [(2, "unclean release"), (7, "unclean release")]
