@@ -37,7 +37,53 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+MAP_ELITES = "map_elites_archive"
+REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    MAP_ELITES: (
+        (
+            "inv_bin",
+            "inv_capacity",
+            "inv_history",
+            "inv_duplicate",
+            "inv_baseline",
+            "inv_dominance",
+            "inv_victim",
+            "inv_champion",
+            "inv_counters",
+            "inv_parents",
+        ),
+        (
+            "added",
+            "replaced",
+            "evicted",
+            "fullDenied",
+            "floorDenied",
+            "overridden",
+            "exactNoise",
+            "stale",
+            "tied",
+            "pulled",
+            "credited",
+            "reserved",
+            "excluded",
+            "explored",
+        ),
+    ),
+    REMOTE: (
+        (
+            "inv_deadline",
+            "inv_reservation",
+            "inv_nonce",
+            "inv_parent",
+            "inv_mirror",
+            "inv_signature",
+            "inv_hostile",
+            "inv_cap",
+            "inv_receipt",
+        ),
+        ("recovered", "fenced", "capped", "hostileDrift", "refusedReplay"),
+    ),
     "task_ownership": (
         ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
         ("contention", "released", "direct", "waiting", "terminal"),
@@ -579,6 +625,35 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    (MAP_ELITES, "binStep", 35, "inv_bin"),
+    (MAP_ELITES, "overflowStep", 35, "inv_capacity"),
+    (MAP_ELITES, "forgetStep", 35, "inv_history"),
+    (MAP_ELITES, "reuseStep", 35, "inv_duplicate"),
+    (MAP_ELITES, "baselineStep", 35, "inv_baseline"),
+    (MAP_ELITES, "weakStep", 35, "inv_dominance"),
+    (MAP_ELITES, "victimStep", 35, "inv_victim"),
+    (MAP_ELITES, "tieStep", 35, "inv_champion"),
+    (MAP_ELITES, "creditStep", 35, "inv_counters"),
+    (MAP_ELITES, "excludeStep", 35, "inv_parents"),
+    (MAP_ELITES, "reserveStep", 35, "inv_parents"),
+    *(
+        (REMOTE, fault, 35, invariant)
+        for fault, invariant in zip(
+            (
+                "lateRetry",
+                "changedHost",
+                "reuseNonce",
+                "swapParent",
+                "skipMirror",
+                "skipSignature",
+                "countAccepted",
+                "promote",
+                "trustDraft",
+            ),
+            FIXED[REMOTE][0],
+            strict=True,
+        )
+    ),
     ("task_ownership", "overwrite", 35, "inv_create"),
     ("task_ownership", "steal", 35, "inv_claim"),
     ("task_ownership", "foreign", 35, "inv_complete"),

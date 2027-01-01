@@ -23,7 +23,7 @@ Times are UTC. V3-E-01 v2 started on Dec 31 and ended on 2027-01-01 at 01:00. Th
 ## Check the receipts
 
 ```bash
-uv run python scripts/verify_public_receipts.py
+uv run python scripts/verify_public_receipts.py legacy
 ```
 
 This scans every file here for private data. It also checks that the 17 envelopes agree with themselves, with the pinned patch digests and with the stated verdict of each pair. It recomputes both speedups of the FP2 climb and checks that the report states them and the `LIMITED` tier.
@@ -33,7 +33,7 @@ This scans every file here for private data. It also checks that the 17 envelope
 The publisher can, with a private file that holds the missing names:
 
 ```bash
-uv run python scripts/verify_public_receipts.py --identity-file PRIVATE_FILE
+uv run python scripts/verify_public_receipts.py legacy --identity-file PRIVATE_FILE
 ```
 
 | Publisher check before this commit | Result |

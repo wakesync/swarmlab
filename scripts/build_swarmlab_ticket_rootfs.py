@@ -40,6 +40,7 @@ INPUTS = (
             "package-lock.json",
             "package.json",
             "swarm-guest-init",
+            "swarm_hibernation_helper.py",
             "swarm_vsock_agent.py",
             "ticket_selfcheck.py",
         )

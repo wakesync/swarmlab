@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -10,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
+from swarmlab.adapters import oss_ticket_pack
 from swarmlab.adapters.flashprove import (
     build_flashprove_cpu_verifier_problem,
     render_problem_lock,
@@ -46,6 +48,36 @@ def test_checked_in_problem_locks_pass() -> None:
     mod = _load_spec_lock_module()
     assert mod.check_all_problem_locks(ROOT) == []
     assert mod.main(["--root", str(ROOT)]) == 0
+
+
+def test_oss_ticket_fixture_and_lock_cannot_change_together(tmp_path: Path) -> None:
+    mod = _load_spec_lock_module()
+    shutil.copytree(ROOT / "problems", tmp_path / "problems")
+    pack = tmp_path / "problems/oss-ticket-pack-v1"
+    lock_path = pack / "lock.json"
+    original = lock_path.read_bytes()
+    assert hashlib.sha256(original).hexdigest() == oss_ticket_pack.LOCK_SHA256
+    assert mod.check_all_problem_locks(tmp_path) == []
+
+    # Same JSON value, other bytes.
+    lock_path.write_bytes(original + b"\n")
+    drift = ["problems/oss-ticket-pack-v1/lock.json: OSS ticket lock drift"]
+    assert mod.check_all_problem_locks(tmp_path) == drift
+
+    # A held-out fixture changes and the lock is regenerated to match it.
+    name = "ledger/cases.json"
+    fixture = pack / name
+    fixture.write_bytes(fixture.read_bytes() + b"\n")
+    lock = json.loads(original)
+    lock["sha256"][name] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+    assert mod.check_all_problem_locks(tmp_path) == drift
+
+    # The pin does not replace the fixture check.
+    lock_path.write_bytes(original)
+    assert mod.check_all_problem_locks(tmp_path) == [
+        "problems/oss-ticket-pack-v1/lock.json: OSS ticket fixtures differ from lock.json"
+    ]
 
 
 def test_mutating_verifier_command_or_frozen_paths_fails_lock(tmp_path: Path) -> None:

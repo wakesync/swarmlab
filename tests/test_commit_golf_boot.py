@@ -209,6 +209,7 @@ def guest(tmp_path: Path) -> Callable[..., list[str]]:
     (tmp_path / "proc/cmdline").write_text("ro quiet swarm.mode=vsockd\n")
     text = INIT.read_text(encoding="utf-8").replace("[ -b /dev/vdc ]", "[ -e /dev/vdc ]")
     text = text.replace("/usr/lib/systemd/systemd", f"{tools}/systemd")
+    text = text.replace("/usr/bin/python3", f"{tools}/python3")
     for name in ("/proc/", "/dev/", "/run/", "/srv/", "/sys/bus/"):
         text = text.replace(name, f"{tmp_path}{name}")
     lines = [
@@ -284,7 +285,11 @@ def test_commit_golf_guest_stops_without_its_stage_disk(
 
 def test_ticket_guest_still_runs_the_agent_directly(guest: Callable[..., list[str]]) -> None:
     calls = guest()
-    assert any(call.startswith("swarm-vsock-agent") for call in calls)
+    assert any(
+        call.startswith("python3 -I -S /usr/local/bin/swarm-vsock-agent")
+        or call.startswith("swarm-vsock-agent")
+        for call in calls
+    )
     assert not any("systemd" in call or "securityfs" in call for call in calls)
 
 

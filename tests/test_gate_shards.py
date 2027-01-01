@@ -6,6 +6,8 @@ import argparse
 import contextlib
 import gc
 import importlib.util
+import json
+import math
 import os
 import shutil
 import signal
@@ -122,6 +124,248 @@ def test_slow_files_that_once_overloaded_shards_are_measured() -> None:
     assert min(costs.values()) > 10 * gate.DEFAULT_TEST_SECONDS, costs
 
 
+def test_recorded_seconds_are_fresh() -> None:
+    files = gate._discover_test_files()
+    stale = sorted(set(gate.TEST_SECONDS) - set(files))
+    assert not stale, f"remove deleted files from TEST_SECONDS: {stale}"
+    bad = {k: v for k, v in gate.TEST_SECONDS.items() if not (math.isfinite(v) and v > 0)}
+    assert not bad, bad
+    # New files may start unmeasured. At 14% they hid a 145 s file and overloaded one shard.
+    unmeasured = sorted(set(files) - set(gate.TEST_SECONDS))
+    assert len(unmeasured) <= len(files) // 10, (
+        f"measure these in TEST_SECONDS, see docs/playbooks/gate-triage.md: {unmeasured}"
+    )
+
+
+_SKIP_OUTPUT = """\
+..s.ss                                                                   [100%]
+- generated xml file: /repo/.runs/gates/junit-shard-1-of-16.xml -
+=========================== short test summary info ============================
+SKIPPED [2] tests/test_a.py:12: tool: not installed
+SKIPPED [1] tests/test_b.py:7: needs KVM
+XFAIL tests/test_c.py::test_known - later
+3 passed, 3 skipped, 1 xfailed in 61.20s (0:01:01)
+"""
+_SKIP_ENTRIES = [
+    "[2] tests/test_a.py:12: tool: not installed",
+    "[1] tests/test_b.py:7: needs KVM",
+]
+
+
+_SKIP_CASES: list[tuple[str, tuple[int, list[str]] | None]] = [
+    (_SKIP_OUTPUT, (3, _SKIP_ENTRIES)),
+    ("..\n2 passed in 0.10s\n", (0, [])),
+    ("===== 1 passed, 2 skipped in 0.10s =====\n", (2, [])),
+    ("\x1b[32m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m\x1b[32m in 0.1s\x1b[0m\n", (1, [])),
+    ("no tests ran in 0.01s\n", (0, [])),
+    ("1 passed in 1m 2s\n", (0, [])),
+    ("1 passed, 2 skipped, 1 warning, 1 deselected, 1 rerun in 1m 2.5s\n", (2, [])),
+    ("===== 1 passed, 1 error in 0.12s =====\n", (0, [])),
+    (
+        "=========================== short test summary info ============================\n"
+        "SKIPPED [1] tests/conftest.py: needs env\n"
+        "1 passed, 1 skipped in 0.12s\n",
+        (1, ["[1] tests/conftest.py: needs env"]),
+    ),
+    # Text printed by a failing test is not the report.
+    ("SKIPPED [9] x.py:1: fake\n9 skipped in 1.0s\n1 failed in 0.10s\n", (0, [])),
+    ("SKIPPED [9] x.py:1: fake\n1 passed, 1 skipped in 0.10s\n", (1, [])),
+    ("SKIPPED [9] x.py:1: fake\n" + _SKIP_OUTPUT, (3, _SKIP_ENTRIES)),
+    # Corrupt, truncated, or non-terminal output must read as unknown, not zero skips.
+    ("", None),
+    ("..s.", None),
+    ("1 garbage in ..s", None),
+    ("2 passed in 0.1s\n..s.", None),
+    ("2 passed in ..s\n", None),
+    ("1 passed, 1 garbage in 0.10s\n", None),
+    ("===== 1 passed in 0.10s\n", None),
+]
+
+
+@pytest.mark.parametrize(("stdout", "expected"), _SKIP_CASES)
+def test_pytest_skips_are_parsed(stdout: str, expected: tuple[int, list[str]] | None) -> None:
+    assert gate._parse_pytest_skips(stdout) == expected
+
+
+def test_skips_match_a_real_pytest_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "test_real.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('n', [1, 2])\n"
+        "@pytest.mark.skip(reason='no tool')\n"
+        "def test_skip(n): pass\n\n"
+        "@pytest.mark.xfail\n"
+        "def test_xfail(): assert False\n\n"
+        "def test_ok(): pass\n"
+    )
+    # Developer PYTEST_ADDOPTS (for example -q doubled into -qq) must not perturb the run.
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-q")
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "-q", "-ra", "-p", "no:cacheprovider", "."],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout
+    parsed = gate._parse_pytest_skips(proc.stdout)
+    assert parsed is not None
+    count, entries = parsed
+    assert count == 2
+    (entry,) = entries
+    assert entry.startswith("[2] test_real.py:") and entry.endswith(": no tool")
+
+
+def test_skips_are_summed_over_shards_or_left_unknown() -> None:
+    def result(*outputs: str) -> dict[str, Any]:
+        commands = [{"cmd": ["uv", "run", "pytest"], "stdout": out} for out in outputs]
+        return {"gate": "test", "verdict": "PASSED", "ok": True, "commands": commands}
+
+    both = result(_SKIP_OUTPUT, _SKIP_OUTPUT)
+    gate._record_skips(both)
+    assert both["skipped_count"] == 6 and both["skipped_tests"] == _SKIP_ENTRIES * 2
+    assert gate._skip_summary(both) == ("  skipped: 6 in tests/test_a.py (4), tests/test_b.py (2)")
+    for partial in (result(_SKIP_OUTPUT, ""), result()):
+        gate._record_skips(partial)
+        assert "skipped_count" not in partial
+        assert gate._skip_summary(partial) is None
+
+
+def test_skip_summary_counts_conftest_skips_without_line_numbers() -> None:
+    output = (
+        "=========================== short test summary info ============================\n"
+        "SKIPPED [2] tests/conftest.py: needs KVM\n"
+        "SKIPPED [1] tests/test_a.py:12: tool: not installed\n"
+        "SKIPPED [3] tests/test_a.py: conftest hook skip\n"
+        "1 passed, 6 skipped in 0.45s\n"
+    )
+    result: dict[str, Any] = {
+        "gate": "test",
+        "verdict": "PASSED",
+        "ok": True,
+        "commands": [{"cmd": ["uv", "run", "pytest"], "stdout": output}],
+    }
+    gate._record_skips(result)
+    assert result["skipped_count"] == 6
+    assert result["skipped_tests"] == [
+        "[2] tests/conftest.py: needs KVM",
+        "[1] tests/test_a.py:12: tool: not installed",
+        "[3] tests/test_a.py: conftest hook skip",
+    ]
+    assert gate._skip_summary(result) == (
+        "  skipped: 6 in tests/conftest.py (2), tests/test_a.py (4)"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_commands",
+    [
+        None,
+        "not-a-list",
+        [None],
+        [{"cmd": None, "stdout": "1 passed in 0.10s\n"}],
+        [{"cmd": ["pytest", 123], "stdout": "1 passed in 0.10s\n"}],
+        [{"cmd": ["pytest"], "stdout": None}],
+    ],
+)
+def test_malformed_sidecar_and_command_payloads_do_not_crash_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_commands: Any,
+) -> None:
+    sidecar_gate: dict[str, Any] = {
+        "gate": "test",
+        "verdict": "PASSED",
+        "ok": True,
+        "cache_hit": False,
+        "input_digest": "a" * 64,
+        "commands": bad_commands,
+    }
+    sidecar_payload = json.dumps({"expected_targets": ["test"], "gates": [sidecar_gate]})
+    assert gate._parse_runner_gates(sidecar_payload, ["test"]) is None
+
+    # Direct _record_skips must also stay defensive and leave skips unknown.
+    direct = dict(sidecar_gate)
+    gate._record_skips(direct)
+    assert "skipped_count" not in direct
+    assert gate._skip_summary(direct) is None
+
+    # Sidecar rejection falls back to Python, writes a receipt, and preserves exit code.
+    def fake_sidecar(*_args: object, **_kwargs: object) -> tuple[int, str, str, bool]:
+        return 0, sidecar_payload, "", False
+
+    def fake_run(name: str, cmds: list[list[str]], _timeout: float) -> dict[str, object]:
+        return {
+            "gate": name,
+            "verdict": "PASSED",
+            "ok": True,
+            "commands": [
+                {"cmd": cmd, "returncode": 0, "stdout": "2 passed in 0.10s\n"} for cmd in cmds
+            ],
+        }
+
+    sidecar_root = tmp_path / "sidecar"
+    sidecar_root.mkdir()
+    monkeypatch.setattr(gate, "ROOT", sidecar_root)
+    monkeypatch.setattr(gate, "_smithers_available", lambda: True)
+    monkeypatch.setattr(gate, "_run_with_process_group_timeout", fake_sidecar)
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    assert gate.main(["test"]) == 0
+    (sidecar_receipt_path,) = (sidecar_root / ".runs/gates").glob("receipt-*.json")
+    sidecar_receipt = json.loads(sidecar_receipt_path.read_text("utf-8"))
+    assert sidecar_receipt["ok"] is True
+    assert sidecar_receipt["orchestrator"] == "python-fallback"
+    assert "unexpected response" in sidecar_receipt["smithers_error"]
+
+    # Even if a malformed GateResult reaches main directly, receipt creation and exit code hold.
+    def fake_malformed_run(name: str, _cmds: list[list[str]], _timeout: float) -> dict[str, Any]:
+        return {
+            "gate": name,
+            "verdict": "FAILED",
+            "ok": False,
+            "commands": bad_commands,
+        }
+
+    direct_root = tmp_path / "direct"
+    direct_root.mkdir()
+    monkeypatch.setattr(gate, "ROOT", direct_root)
+    monkeypatch.setattr(gate, "_run_gate", fake_malformed_run)
+    assert gate.main(["test", "--no-smithers"]) == 1
+    (direct_receipt_path,) = (direct_root / ".runs/gates").glob("receipt-*.json")
+    direct_receipt = json.loads(direct_receipt_path.read_text("utf-8"))
+    assert direct_receipt["ok"] is False
+    assert "skipped_count" not in direct_receipt["gates"][0]
+
+
+@pytest.mark.parametrize("skipping", [False, True])
+def test_main_reports_skips_without_changing_the_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    skipping: bool,
+) -> None:
+    stdout = _SKIP_OUTPUT if skipping else "2 passed in 0.10s\n"
+
+    def fake_run(name: str, cmds: list[list[str]], _timeout: float) -> dict[str, object]:
+        commands = [{"cmd": cmd, "returncode": 0, "stdout": stdout} for cmd in cmds]
+        return {"gate": name, "verdict": "PASSED", "ok": True, "commands": commands}
+
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    assert gate.main(["test", "--no-smithers"]) == 0
+    line = "  skipped: 3 in tests/test_a.py (2), tests/test_b.py (1)"
+    assert (line in capsys.readouterr().out.splitlines()) is skipping
+    (path,) = (tmp_path / ".runs/gates").glob("receipt-*.json")
+    receipt = json.loads(path.read_text("utf-8"))
+    assert receipt["ok"] is True
+    (recorded,) = receipt["gates"]
+    assert recorded["verdict"] == "PASSED"
+    assert recorded["skipped_count"] == (3 if skipping else 0)
+    assert recorded["skipped_tests"] == (_SKIP_ENTRIES if skipping else [])
+
+
 @pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1", "nan", "inf", "-inf", "1e999"])
 def test_default_timeout_fires_before_the_ci_job_limit(
     monkeypatch: pytest.MonkeyPatch, raw: str | None
@@ -184,6 +428,39 @@ def test_all_stays_unsharded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     assert seen["test"] == [
         ["uv", "run", "--locked", "pytest", f"--deselect={gate.QUINT_TEST}"],
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "script"),
+    [("arch", "arch_lint.py"), ("docs", "docs_check.py"), ("locks", "spec_lock.py")],
+)
+def test_integrity_gate_fails_closed_without_its_script(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, script: str
+) -> None:
+    expected = gate._gate_commands()
+    assert expected[name] == [["uv", "run", "--locked", "python3", "-B", f"scripts/{script}"]]
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_cancel", False)
+    assert gate._gate_commands() == expected
+    # Run the script itself without uv, which needs a project.
+    command = [sys.executable, *expected[name][0][4:]]
+    result = gate._run_gate(name, [command], 60.0)
+    assert result["verdict"] == "FAILED" and result["ok"] is False
+    assert script in result["commands"][0]["stderr"]
+
+
+@pytest.mark.parametrize("name", ["problems/p/lock.json", "specs/a.dfy", "uv.lock"])
+def test_tree_digest_covers_locked_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("a")
+    before = gate._tree_digest()
+    path.write_text("b")
+    after = gate._tree_digest()
+    assert before[0] != after[0] and before[1] == after[1] == []
 
 
 def _run_parallel(
@@ -291,7 +568,7 @@ def test_signal_stops_every_command(tmp_path: Path, signum: signal.Signals, jobs
     shutil.copyfile(ROOT / "scripts/gate.py", tmp_path / "scripts/gate.py")
     uv.write_text(_STUBBORN.format(python=sys.executable, started=str(started)))
     uv.chmod(0o755)
-    # This tree has three static gates and the first two run uv, so one is still queued.
+    # The first two static gates run uv, and the later ones are still queued.
     argv = ["scripts/gate.py", "static", "--no-smithers", "--jobs", str(jobs)]
     proc = subprocess.Popen(
         [sys.executable, "-B", *argv],

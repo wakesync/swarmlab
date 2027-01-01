@@ -14,9 +14,10 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -1158,6 +1159,672 @@ def test_logical_guard_itf(tmp_path: Path) -> None:
         assert (state.get_attempt("c") is not None) == s["contender"]
         assert not core.check_controller_invariants(state)
     assert state.get_attempt("c")
+
+
+type Row = dict[str, Any]
+MODEL = Path("specs/quint/vm_hibernation_lifecycle.qnt")
+# Far apart on purpose: neighbouring seeds repeat most of their traces.
+MODEL_SEEDS = (101, 1009, 300007, 4000037)
+INVARIANTS = (
+    "inv_unique_runnable_owner",
+    "inv_no_stale_thaw",
+    "inv_bounded_tokens_and_debt",
+    "inv_no_unpinned_dependency",
+    "inv_matched_disk_mem_epoch",
+    "inv_terminal_monotonic",
+    "inv_no_witness_sleep",
+)
+HOST_EVENTS = {"toggle_disk_full", "evict_base", "restage_base", "admit_cold", "release_cold"}
+# What the traces have to reach together. The full set of events is checked as well.
+REACHED = {
+    "sleep": {"commit_hibernation_ram", "complete_demote_nvme"},
+    "wake": {"wake_coalesced", "wake_from_idle", "begin_thaw", "commit_thaw"},
+    "abort": {"wake_cancel_prepause", "precommit_safe_resume", "enospc_demote_abort"}
+    | {"thaw_retry_pre_resume_ram", "thaw_retry_pre_resume_nvme"},
+    "expiry": {"ttl_expired_marked", "reap_expired"},
+    "quarantine": {"quarantine_commit_edge", "quarantine_thaw_corrupt", "quarantine_swept"}
+    | {"quarantine_dirty_teardown", "commit_fenced_quarantine", "thaw_fenced_quarantine"},
+    "refusal": {"stale_thaw_rejected"},
+}
+
+
+def _itf_int(value: Row) -> Any:
+    return int(value["#bigint"]) if value.keys() == {"#bigint"} else value
+
+
+def _differences(want: Row, got: Row, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    for key in sorted(want.keys() | got.keys()):
+        left, right = want.get(key), got.get(key)
+        # Compared as text, because Python takes True and 1 for equal.
+        texts = repr(left), repr(right)
+        if isinstance(left, dict) and isinstance(right, dict):
+            found += _differences(cast(Row, left), cast(Row, right), f"{prefix}{key}.")
+        elif texts[0] != texts[1]:
+            found.append(f"{prefix}{key}: model {texts[0]}, reducer {texts[1]}")
+    return found
+
+
+def _settled(rec: core.AttemptRecord) -> bool:
+    """Ended and owning nothing. Written out here, not taken from the reducer under test."""
+    ended = rec.state.value in ("REAPED", "QUARANTINED")
+    owns = rec.unsafe_debt or rec.active_token_held or rec.sleep_tokens_held or rec.pin_base
+    return ended and not owns and rec.disk_writer_lease is None
+
+
+class ModelReplay:
+    """Drive the real reducers along one trace of the model's full step.
+
+    Four inputs come from the trace: the event of each step, the attempt it changes, the steps
+    where an attempt is pruned and admitted again, and the step whose event marks a TTL as
+    expired. That step is looked up ahead, because the deadline is fixed at admission. The
+    compared fields are read from the reducers, except for history and environment values that
+    have no reducer field and are tracked here. One step takes one millisecond.
+    """
+
+    def __init__(self, rows: list[Row]) -> None:
+        self.rows = rows
+        self.now = 0
+        self.disk_full = False
+        self.contenders = 0
+        self.plain_prunes = 0
+        self.unsafe_siblings = 0
+        self.turn: dict[str, int] = {}
+        self.admitted_after: dict[str, int] = {}
+        self.aborted: dict[str, int] = {}
+        self.prior: dict[str, tuple[int, int]] = {"a1": (-1, 0), "a2": (-1, 0)}
+        self.state, _ = core.ingest_pressure_sample(
+            core.make_controller(
+                logical_capacity=2, dwell_config=core.DwellPolicyConfig(fallback_idle_ms=1)
+            ),
+            GOOD,
+        )
+        for key in ("a1", "a2"):
+            self.state = self.admit(key).state
+
+    def rec(self, key: str) -> core.AttemptRecord:
+        rec = self.state.get_attempt(key)
+        assert rec is not None
+        return rec
+
+    def admit(self, key: str) -> core.TransitionResult:
+        """Admit with the TTL that ends at this incarnation's ``ttl_expired_marked`` event."""
+        ttl = len(self.rows)
+        if key in ("a1", "a2"):
+            self.turn[key], self.aborted[key] = 1, 0
+            self.admitted_after[key] = self.contenders
+            for later, (before, row) in enumerate(pairwise(self.rows[self.now :]), 1):
+                if row[key] != before[key] and row["event"] == "prune_readmit":
+                    break
+                if row[key] != before[key] and row["event"] == "ttl_expired_marked":
+                    ttl = later
+                    break
+        return core.admit_attempt(
+            self.state,
+            attempt_id=key,
+            attempt_pseudonym=key,
+            tenant_id=key[1:],
+            capabilities=core.SessionCapabilities(is_witness=key == "a2"),
+            now_ms=self.now,
+            ttl_ms=ttl,
+        )
+
+    def readmit(self, key: str) -> core.TransitionResult:
+        """Prune one settled attempt and admit the same ID again.
+
+        The model may pick any settled attempt, the reducer always drops the oldest. Other
+        settled records are therefore held back during the call. All others stay in place, above
+        all a quarantined sibling with unsafe debt, and the reducer must not touch them.
+        """
+        old = self.rec(key)
+        others = tuple(i for i in self.state.attempts if i[0] != key and _settled(i[1]))
+        present = tuple(i for i in self.state.attempts if i not in others)
+        alone = replace(self.state, attempts=present)
+        violated = core.check_controller_invariants(alone)
+        assert not violated, f"step {self.now} before prune: {violated}"
+        pruned, dropped = core.prune_terminal_attempts(alone, include_swept_quarantined=True)
+        assert dropped == (key,), f"step {self.now}: pruned {dropped}, not {key}"
+        bystanders = tuple(i for i in present if i[0] != key)
+        assert pruned.attempts == bystanders, f"step {self.now}: prune changed another record"
+        self.plain_prunes += not others
+        self.unsafe_siblings += any(rec.unsafe_debt for _, rec in bystanders)
+        self.prior[key] = (
+            old.state_epoch,
+            max(old.latest_generation, old.highest_reserved_generation),
+        )
+        self.state = replace(pruned, attempts=(*pruned.attempts, *others))
+        return self.admit(key)
+
+    def attempt(self, state: core.ControllerState, key: str) -> Row:
+        rec = state.get_attempt(key)
+        assert rec is not None
+        expired = self.now >= rec.expires_at_ms
+        tier = rec.tier
+        if rec.state == core.HibernationState.HIBERNATING:
+            tier = rec.target_tier
+        elif rec.unsafe_debt and rec.sleep_tokens_held and rec.generation_handle is None:
+            # An interrupted capture: the reducer drops its target tier, the model keeps it.
+            assert tier == core.SnapshotTier.NONE
+            tier = core.SnapshotTier.RAM_TMPFS
+        names = {
+            core.SnapshotTier.NONE: "NONE",
+            core.SnapshotTier.RAM_TMPFS: "RAM",
+            core.SnapshotTier.NVME: "NVME",
+        }
+        return {
+            "tenant": int(rec.tenant_id),
+            "witness": rec.capabilities.is_witness,
+            "phase": rec.state.value,
+            "epoch": rec.state_epoch,
+            "runnable": rec.runnable_vms,
+            "in_flight_ops": rec.in_flight_ops,
+            "active_held": rec.active_token_held,
+            "sleep_held": rec.sleep_tokens_held,
+            "tier": names[tier],
+            "pin_base": rec.pin_base,
+            "paused": rec.paused,
+            "demoting": rec.demoting,
+            # Expiry voids a queued wake. The reducers check the clock instead of a flag.
+            "wake_pending": rec.wake_pending and not expired,
+            "delete_pending": rec.delete_pending,
+            "expired": expired,
+            "hint_ended": rec.is_turn_ended(self.turn[key]),
+            # The model does not number contenders.
+            "incarnation": rec.incarnation_id - self.admitted_after[key],
+            "gen_floor": rec.generation_floor,
+            "prior_epoch": self.prior[key][0],
+            "prior_gen": self.prior[key][1],
+            "reserved_gen": rec.highest_reserved_generation,
+            "aborted_gen": self.aborted[key],
+            "latest_generation": rec.latest_generation,
+            "pending_gen": rec.pending_capture_generation,
+            "thaw_target_gen": rec.thaw_target_generation,
+            "last_thaw_req_epoch": rec.last_thaw_req_epoch,
+            "last_thaw_actual_epoch": rec.last_thaw_actual_epoch,
+            "mem_epoch": rec.checkpoint_mem_epoch,
+            "disk_epoch": rec.checkpoint_disk_epoch,
+            "restored_mem_epoch": rec.restored_mem_epoch,
+            "restored_disk_epoch": rec.restored_disk_epoch,
+            "unsafe_debt": rec.unsafe_debt,
+            "terminal_ever": rec.terminal_ever,
+        }
+
+    def project(self, state: core.ControllerState) -> Row:
+        return {
+            "a1": self.attempt(state, "a1"),
+            "a2": self.attempt(state, "a2"),
+            "active_free": state.active_tokens_free,
+            "sleep_free": state.sleep_tokens_free,
+            "unsafe_debt_count": state.unsafe_active_debt,
+            "base_exists": state.base_exists,
+            "base_refs": state.base_pinned_refs,
+            "next_incarnation": state.next_incarnation_id - self.contenders,
+            "epoch_floor": state.epoch_floor,
+            "gen_floor": state.generation_floor,
+            "disk_full": self.disk_full,
+            "contender": any(
+                rec.attempt_id.startswith("c") and rec.state not in core.TERMINAL_STATES
+                for rec in state.attempt_records()
+            ),
+        }
+
+    def hint(self, key: str, phase: core.ThinkPhase) -> core.TransitionResult:
+        rec = self.rec(key)
+        return core.apply_think_hint(
+            self.state,
+            core.ThinkHint(
+                tenant_id=rec.tenant_id,
+                attempt_id=key,
+                phase=phase,
+                turn_seq=self.turn[key],
+                lease_epoch=rec.lease_epoch,
+                request_id=f"{self.now}-{phase}",
+                expected_wait_ms=1000,
+                received_at_ms=self.now,
+            ),
+        )
+
+    def host(self, event: str) -> core.ControllerState:
+        state = self.state
+        match event:
+            case "toggle_disk_full":
+                self.disk_full = not self.disk_full
+                return state
+            case "evict_base":
+                evicted = core.evict_unpinned_base(state)
+                assert evicted.reason == "base_evicted", evicted.reason
+                return evicted.state
+            case "restage_base":
+                return core.ensure_base(state)
+            case "admit_cold":
+                self.contenders += 1
+                admitted = self.admit(f"c{self.contenders}")
+                assert admitted.accepted, admitted.reason
+                return admitted.state
+            case "release_cold":
+                gone = core.request_delete_or_expire(state, f"c{self.contenders}", now_ms=self.now)
+                assert gone.reason == "delete"
+                return gone.state
+            case _:
+                raise AssertionError(f"no mapping for host event {event}")
+
+    def refuse_stale_thaws(self, key: str) -> None:
+        """The trace does not say which value was stale, so every stale pair is tried."""
+        rec, row = self.rec(key), self.rows[self.now][key]
+        assert rec.state in core.HIBERNATED_STATES
+        for old_epoch, old_generation in ((1, 0), (1, 1), (0, 1)):
+            generation = rec.latest_generation - old_generation
+            # One reason for each pair: the first that applies, in this order.
+            if generation < 1:
+                reason = "stale_generation"  # Not a generation at all, refused up front.
+            elif row["demoting"]:
+                reason = "demotion_in_progress"
+            elif old_epoch:
+                reason = "stale_epoch"
+            elif row["delete_pending"] or row["expired"]:
+                reason = "expired_or_deleting"
+            else:
+                reason = "stale_generation"
+            result = core.begin_thaw(
+                self.state,
+                key,
+                expected_epoch=rec.state_epoch - old_epoch,
+                expected_generation=generation,
+                expected_generation_handle=rec.generation_handle,
+                now_ms=self.now,
+            )
+            assert not result.accepted and not result.events and result.state is self.state
+            assert result.reason == reason, f"step {self.now}: {result.reason}, not {reason}"
+
+    def apply(self, event: str, key: str) -> tuple[core.TransitionResult, ...]:
+        """Every reducer call that stands for this event. The replay goes on with the first."""
+        state, now, rec = self.state, self.now, self.rec(key)
+        epoch, gen, handle = rec.state_epoch, rec.checkpoint_mem_epoch, rec.generation_handle
+        phase = rec.state
+
+        def capture(cgroup_empty: bool) -> core.TransitionResult:
+            return core.commit_hibernation(
+                state,
+                key,
+                expected_epoch=epoch,
+                mem_epoch=rec.pending_capture_generation,
+                disk_epoch=rec.pending_capture_generation,
+                cgroup_empty=cgroup_empty,
+                actual_sleep_bytes=4096,
+                generation_handle=f"{key}-{rec.pending_capture_generation}",
+                now_ms=now,
+            )
+
+        def capture_failed(safe_resume: bool) -> core.TransitionResult:
+            return core.fail_hibernation_precommit(
+                state,
+                key,
+                expected_epoch=epoch,
+                safe_resume=safe_resume,
+                cgroup_empty=False,
+                reason=event,
+                now_ms=now,
+            )
+
+        def demoted() -> core.TransitionResult:
+            return core.complete_demote(
+                state,
+                key,
+                expected_epoch=epoch,
+                verified_mem_epoch=gen,
+                verified_disk_epoch=rec.checkpoint_disk_epoch,
+                verified_generation_handle=handle,
+                now_ms=now,
+            )
+
+        def demote_aborted() -> core.TransitionResult:
+            return core.abort_demote(state, key, expected_epoch=epoch, reason=event, now_ms=now)
+
+        def thawed(cgroup_empty: bool = False, disk: int = 0) -> core.TransitionResult:
+            return core.commit_thaw(
+                state,
+                key,
+                expected_epoch=epoch,
+                loaded_mem_epoch=gen,
+                loaded_disk_epoch=rec.checkpoint_disk_epoch + disk,
+                loaded_generation_handle=handle,
+                cgroup_empty=cgroup_empty,
+                now_ms=now,
+            )
+
+        def thaw_failed(cgroup_empty: bool, retryable: bool = False) -> core.TransitionResult:
+            return core.fail_thaw(
+                state,
+                key,
+                expected_epoch=epoch,
+                pre_resume_retryable=retryable,
+                cgroup_empty=cgroup_empty,
+                reason=event,
+                now_ms=now,
+            )
+
+        def delete(cgroup_empty: bool) -> core.TransitionResult:
+            return core.request_delete_or_expire(state, key, cgroup_empty=cgroup_empty, now_ms=now)
+
+        match event:
+            case "warm_ready":
+                return (core.stage_warm_ready(state, key, expected_epoch=epoch, now_ms=now),)
+            case "active_exec":
+                return (
+                    core.activate_exec(
+                        state, key, expected_epoch=epoch, in_flight_ops=0, now_ms=now
+                    ),
+                )
+            case "begin_op":
+                return (
+                    core.begin_op(state, key, expected_epoch=epoch, now_ms=now),
+                    core.request_wake(state, key, start_op=True, now_ms=now),
+                )
+            case "end_op":
+                return (
+                    core.end_op(state, key, expected_epoch=epoch, now_ms=now),
+                    core.record_completed_op(state, key, expected_epoch=epoch, now_ms=now),
+                )
+            case "next_turn":
+                # The client starts its next turn. The reducers see only the new number.
+                self.turn[key] += 1
+                return (core.TransitionResult(state, True, event),)
+            case "think_start":
+                return (
+                    self.hint(key, core.ThinkPhase.START),
+                    core.apply_fallback_idle(
+                        state, key, expected_epoch=epoch, idle_barrier_confirmed=True, now_ms=now
+                    ),
+                )
+            case "think_end_noop":
+                return (self.hint(key, core.ThinkPhase.END),)
+            case "wake_from_idle":
+                return (
+                    self.hint(key, core.ThinkPhase.END),
+                    core.request_wake(state, key, now_ms=now),
+                    core.activate_exec(
+                        state, key, expected_epoch=epoch, in_flight_ops=0, now_ms=now
+                    ),
+                )
+            case "begin_hibernation":
+                return (
+                    core.begin_hibernation(
+                        state,
+                        key,
+                        expected_epoch=epoch,
+                        target_tier=core.SnapshotTier.RAM_TMPFS,
+                        estimated_sleep_bytes=4096,
+                        now_ms=now,
+                    ),
+                )
+            case "hibernation_paused":
+                return (core.mark_hibernation_paused(state, key, expected_epoch=epoch, now_ms=now),)
+            case "wake_coalesced":
+                return (core.request_wake(state, key, now_ms=now),)
+            case "wake_cancel_prepause" | "precommit_safe_resume":
+                self.aborted[key] = max(self.aborted[key], rec.pending_capture_generation)
+                self.turn[key] += 1
+                if event == "precommit_safe_resume":
+                    return (capture_failed(safe_resume=True),)
+                return (core.request_wake(state, key, now_ms=now),)
+            case "commit_hibernation_ram":
+                return (capture(cgroup_empty=True),)
+            case "reap_after_delete_race":
+                return (capture(cgroup_empty=True),)
+            case "commit_fenced_quarantine":
+                return (capture(cgroup_empty=False), capture_failed(safe_resume=True))
+            case "quarantine_commit_edge":
+                return (capture_failed(safe_resume=False), capture(cgroup_empty=False))
+            case "begin_demote":
+                return (core.begin_demote(state, key, expected_epoch=epoch, now_ms=now),)
+            case "complete_demote_nvme":
+                return (demoted(),)
+            case "enospc_demote_abort":
+                return (demote_aborted(),)
+            case "demote_fenced_reap":
+                return (demoted(), demote_aborted())
+            case "begin_thaw":
+                return (
+                    core.begin_thaw(
+                        state,
+                        key,
+                        expected_epoch=epoch,
+                        expected_generation=rec.latest_generation,
+                        expected_generation_handle=handle,
+                        now_ms=now,
+                    ),
+                )
+            case "commit_thaw":
+                self.turn[key] += 1
+                return (thawed(),)
+            case "thaw_retry_pre_resume_ram" | "thaw_retry_pre_resume_nvme":
+                return (thaw_failed(cgroup_empty=True, retryable=True),)
+            case "thaw_fenced_reap":
+                return (thawed(cgroup_empty=True), thaw_failed(cgroup_empty=True))
+            case "thaw_fenced_quarantine":
+                return (thawed(), thaw_failed(cgroup_empty=False))
+            case "quarantine_thaw_corrupt":
+                return (thaw_failed(cgroup_empty=False), thawed(disk=1))
+            case "ttl_expired_marked":
+                # Only the clock moves. The TTL given at admission ends at this step.
+                return (core.TransitionResult(state, True, event),)
+            case "reap_expired" if phase == core.HibernationState.HIBERNATING and rec.paused:
+                return (capture(cgroup_empty=True),)
+            case "reap_expired":
+                return (core.check_ttl_expiry(state, key, cgroup_empty=True, now_ms=now),)
+            case "delete_deferred":
+                return (delete(cgroup_empty=False), delete(cgroup_empty=True))
+            case "reap_clean" | "witness_reap_clean":
+                return (delete(cgroup_empty=True),)
+            case "quarantine_dirty_teardown":
+                return (delete(cgroup_empty=False),)
+            case "quarantine_swept":
+                refused = core.sweep_quarantined_cgroup(state, key, cgroup_empty=False, now_ms=now)
+                assert refused.reason == "cgroup_not_empty" and refused.state is state
+                return (core.sweep_quarantined_cgroup(state, key, cgroup_empty=True, now_ms=now),)
+            case "prune_readmit":
+                return (self.readmit(key),)
+            case _:
+                raise AssertionError(f"no mapping for event {event}")
+
+    def check(self, state: core.ControllerState) -> None:
+        row = self.rows[self.now]
+        want = {name: value for name, value in row.items() if name != "event"}
+        found = _differences(want, self.project(state))
+        assert not found, f"step {self.now} {row['event']}: {'; '.join(found)}"
+        violated = core.check_controller_invariants(state)
+        assert not violated, f"step {self.now} {row['event']}: {violated}"
+        # A new session is refused exactly when the model has no logical slot left.
+        full = core.logical_session_count(state) >= core.effective_logical_capacity(state)
+        probe = core.admit_attempt(
+            state,
+            attempt_id="probe",
+            attempt_pseudonym="probe",
+            tenant_id="9",
+            capabilities=core.SessionCapabilities(),
+            now_ms=self.now,
+            ttl_ms=1,
+        )
+        charged = sum(
+            row[key]["phase"] not in ("REAPED", "QUARANTINED") or row[key]["unsafe_debt"]
+            for key in ("a1", "a2")
+        )
+        assert full == (charged + row["contender"] >= 2) == (not probe.accepted)
+        assert probe.accepted or probe.reason == "logical_capacity_exceeded"
+        # The fixed model never tries to evict a pinned base, so ask the reducer here.
+        evicted = core.evict_unpinned_base(state)
+        assert evicted.accepted == (row["base_refs"] == 0), f"step {self.now}: {evicted.reason}"
+
+    def run(self) -> set[str]:
+        """Replay the trace and return the events that were mapped to a reducer call."""
+        assert self.rows[0]["event"] == "init"
+        self.check(self.state)
+        seen = {"init"}
+        for before, row in pairwise(self.rows):
+            self.now += 1
+            event = row["event"]
+            changed = [key for key in ("a1", "a2") if row[key] != before[key]]
+            for key in changed:
+                rose = row[key]["expired"] and not before[key]["expired"]
+                assert not rose or event == "ttl_expired_marked", (
+                    f"step {self.now} {event}: {key} expired without its event"
+                )
+            if event == "stale_thaw_rejected":
+                # It changes nothing, and only the interactive attempt ever sleeps.
+                assert not changed
+                self.refuse_stale_thaws("a1")
+            elif row == before:
+                # The model idles once both attempts are settled.
+                assert all(self.rec(key).state in core.TERMINAL_STATES for key in ("a1", "a2")), (
+                    f"step {self.now} {event}: nothing changed"
+                )
+            elif event in HOST_EVENTS:
+                assert not changed
+                self.state = self.host(event)
+            else:
+                assert len(changed) == 1, f"step {self.now} {event}: changed {changed}"
+                results = self.apply(event, changed[0])
+                for result in results:
+                    assert result.accepted, f"step {self.now} {event}: {result.reason}"
+                    self.check(result.state)
+                self.state = results[0].state
+            self.check(self.state)
+            seen.add(event)
+        return seen
+
+
+def _read_rows(path: Path) -> list[Row]:
+    return [entry["s"] for entry in json.loads(path.read_text(), object_hook=_itf_int)["states"]]
+
+
+def _expression(text: str, start: int, *, call: bool) -> str:
+    """The text from ``start`` to the end of a call's arguments or of one record field."""
+    depth = 0
+    for token in re.finditer(r'"[^"]*"|[(){}\[\],]', text[start:]):
+        mark = token[0]
+        if depth == 0 and (mark in ")}]" or (mark == "," and not call)):
+            return text[start : start + token.start()]
+        depth += (mark in "({[") - (mark in ")}]")
+    raise AssertionError("unbalanced expression in the model")
+
+
+def _model_events(text: str) -> set[str]:
+    """Every event label the fixed step can emit, sampled or not, read from the model's text."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
+    steps = text[: text.index("action bugInjectionStep")]
+    steps += text[text.index("action hostEnvStep") : text.index("action step =")]
+    # A label is assigned to the field ``event`` or passed to a helper as its argument ``ev``.
+    helpers = re.findall(r"\bdef (\w+)\([^)]*\bev: str", steps)
+    assert helpers
+    found = [_expression(steps, m.end(), call=False) for m in re.finditer(r"\bevent\s*:", steps)]
+    for m in re.finditer(rf"(?<!def )\b(?:{'|'.join(helpers)})\(", steps):
+        found.append(_expression(steps, m.end(), call=True))
+    labels: set[str] = set()
+    for expression in found:
+        named = re.findall(r'"([^"]*)"', re.sub(r'[=!]=\s*"[^"]*"', "", expression))
+        assert named or expression.strip() in ("str", "ev"), f"event without a label: {expression}"
+        labels.update(named)
+    return labels
+
+
+def test_model_event_inventory() -> None:
+    """An event that no trace reaches is still listed, whatever its name. Comments are not."""
+    text = MODEL.read_text()
+    anchor = "  action hostEnvStep(bug: str): bool = any {\n"
+    assert text.count(anchor) == 1
+    added = """    // event: "comment"
+    all { s.active_free > ACTIVE_CAP, s' = { ...s, event: "retry2" } },
+    all { s.active_free > ACTIVE_CAP, s' = reapOne(s, 1, "Reap-3", bug) },
+"""
+    assert _model_events(text.replace(anchor, anchor + added)) == _model_events(text) | {
+        "retry2",
+        "Reap-3",
+    }
+
+
+def _quint_traces(out: Path, step: str, seed: int, *extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            _quint_bin(),
+            "run",
+            "specs/quint/vm_hibernation_lifecycle.qnt",
+            "--backend=rust",
+            "--n-threads=1",
+            f"--seed={seed}",
+            f"--step={step}",
+            f"--out-itf={out}",
+            *extra,
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=90,
+    )
+
+
+@pytest.mark.slow
+def test_full_model_itf(tmp_path: Path) -> None:
+    """Replay the unchanged ``step`` for fixed seeds and compare every state."""
+    for seed in MODEL_SEEDS:
+        sizes = ("--max-samples=100", "--n-traces=100", "--max-steps=100")
+        proc = _quint_traces(tmp_path / f"{seed}_{{seq}}.json", "step", seed, *sizes)
+        assert not proc.returncode, proc.stderr
+    paths = sorted(tmp_path.glob("*.json"))
+    assert len(paths) == 100 * len(MODEL_SEEDS)
+    assert len({path.read_text().split('"states"')[1] for path in paths}) == len(paths)
+    seen: set[str] = set()
+    plain_prunes = unsafe_siblings = 0
+    for path in paths:
+        replay = ModelReplay(_read_rows(path))
+        seen |= replay.run()
+        plain_prunes += replay.plain_prunes
+        unsafe_siblings += replay.unsafe_siblings
+    for outcome, events in REACHED.items():
+        assert events <= seen, f"{outcome}: {sorted(events - seen)} not reached"
+    assert seen == _model_events(MODEL.read_text())
+    assert plain_prunes and unsafe_siblings
+    # A false expiry in a clean delete must not supply the clock that would confirm it.
+    rows = _read_rows(paths[0])
+    at = next(i for i, row in enumerate(rows) if row["event"] == "reap_clean")
+    key = next(key for key in ("a1", "a2") if rows[at][key] != rows[at - 1][key])
+    assert not rows[at][key]["expired"]
+    rows[at][key]["expired"] = True
+    with pytest.raises(AssertionError, match=f"step {at} reap_clean: {key} expired without"):
+        ModelReplay(rows[: at + 1]).run()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("step", "invariant", "refusal"),
+    [
+        ("buggyLogicalStep", "inv_bounded_tokens_and_debt", "logical_capacity_exceeded"),
+        ("buggyReadmitAbaStep", "inv_no_stale_thaw", "prune_readmit: a[12].epoch: model 0,"),
+        ("buggyReuseAbortedGenStep", "inv_no_stale_thaw", "begin_hibernation: a1.pending_gen"),
+        (
+            "buggyDoubleReleaseStep",
+            "inv_bounded_tokens_and_debt",
+            "active_free: model 2, reducer 1",
+        ),
+        ("buggyUnpinBaseStep", "inv_no_unpinned_dependency", "base_still_pinned"),
+        ("buggyEpochMismatchStep", "inv_matched_disk_mem_epoch", "a1.disk_epoch: model"),
+        ("buggyStaleThawStep", "inv_no_stale_thaw", "no mapping for event bug_stale_thaw"),
+    ],
+)
+def test_faulty_model_trace_is_rejected(
+    tmp_path: Path, step: str, invariant: str, refusal: str
+) -> None:
+    """The reducers do not follow a faulty model, and an unknown event is an error."""
+    out = tmp_path / "fault.json"
+    sizes = ("--max-samples=2000", "--max-steps=40")
+    proc = _quint_traces(out, step, 35, *sizes, "--invariants", *INVARIANTS)
+    assert proc.returncode == 1
+    broken = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
+    assert broken == [invariant]
+    rows = _read_rows(out)
+    replay = ModelReplay(rows)
+    with pytest.raises(AssertionError, match=refusal):
+        replay.run()
+    assert replay.now == len(rows) - 1
 
 
 def test_logical_cap_strictly_below_active_plus_sleep(
