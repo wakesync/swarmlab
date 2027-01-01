@@ -1,6 +1,8 @@
-"""Bounded reference for remote FP2 replay, not a production integration.
+"""Transitions of one remote witness replay, used by verify_with_remote_witness.
 
-Neither harness.live_agent nor cluster.worker_daemon consumes this reducer.
+harness.live_agent takes phase, failover, hostile progress, evidence ceiling and
+eligibility from here. Requests, signature checks, verdicts, texts and the deadline
+stay there. cluster.worker_daemon does not use this reducer.
 Start after static admission with required set to the number of hostile commands.
 Health summarizes reservation identity, key and jail checks. Busy means retryable
 transport with budget and a retry callback. It may repeat: the caller's deadline

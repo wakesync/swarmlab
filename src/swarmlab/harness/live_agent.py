@@ -145,6 +145,7 @@ from swarmlab.contracts.witness_output import (
 )
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
+from swarmlab.core.remote_witness import Replay, advance
 from swarmlab.harness import stale_patch
 from swarmlab.harness._secret_guard import redact_secrets, refuse_symlinks_in_path
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
@@ -4209,6 +4210,9 @@ def verify_with_remote_witness(
     ``allow_same_node_witness`` is a single-node debugging override: the replay
     may run on the work daemon, but the receipt is capped at ``LIMITED`` with
     ``security_acceptance=False``.
+
+    :mod:`swarmlab.core.remote_witness` decides phase, failover, hostile progress, evidence
+    ceiling and eligibility. A transition it refuses never leads to a PASS or a signature.
     """
     shape = shape or VMShape()
     decision = gate.inspect(problem, attempt.patch_diff)
@@ -4231,6 +4235,11 @@ def verify_with_remote_witness(
     attestations: list[HostileAttestation] = []
     acceptance_mismatch = False
     local_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
+    replay = Replay(required=len(hostile))
+
+    def step(event: str) -> None:
+        nonlocal replay
+        replay = advance(replay, event)
 
     def attest(
         result: RemoteVerifyResult,
@@ -4291,20 +4300,19 @@ def verify_with_remote_witness(
             if callable(witness):
                 witness = witness()
             deadline = time.monotonic() + timeout_s
-            retrying = False
 
             def retry_cancelled() -> bool:
                 if cancelled and cancelled():
                     return True
                 if time.monotonic() >= deadline:
-                    raise _SetupRejected("replay deadline exceeded")
+                    raise _SetupRejected("replay deadline exceeded", "expired")
                 return False
 
             # Never shop for a different verdict once a verifier has replied.
             # Mutants and attestation failures stay bound to that primary.
             while True:
                 try:
-                    stop = retry_cancelled if retrying else cancelled
+                    stop = retry_cancelled if replay.spare else cancelled
                     preflight = witness_rpc(stop, witness.health)
                     if not preflight.ok:
                         raise WorkerError("witness unhealthy")
@@ -4332,7 +4340,7 @@ def verify_with_remote_witness(
                     ):
                         raise _SetupRejected("witness host matches work session host")
                     # Failover bounds acquisition and preflight, never verifier execution.
-                    if retrying and retry_cancelled():
+                    if replay.spare and retry_cancelled():
                         raise ReplayDeferred
                     primary_params = _VerifyCallParams(
                         request_nonce=_fresh_request_nonce(local_nonces),
@@ -4341,6 +4349,10 @@ def verify_with_remote_witness(
                         parse_mode=problem.verifier.parse_mode,
                         hostile_set_sha256=hostile_set,
                     )
+                    capped = allow_same_node_witness or (
+                        session_host is not None and is_same_host(preflight.node, session_host)
+                    )
+                    step("debug" if capped else "ready")
                     primary = witness_rpc(
                         cancelled,
                         _invoke_verify_rpc,
@@ -4362,15 +4374,18 @@ def verify_with_remote_witness(
                         or exc.status not in (None, 429, 503)
                         or not reservation
                         or not reservation.retry
-                        or time.monotonic() >= deadline
                     ):
+                        raise
+                    if time.monotonic() >= deadline:
+                        if replay.phase == "primary":
+                            step("lateBusy")
                         raise
                     if cancelled and cancelled():
                         raise ReplayDeferred from exc
                     reservation.host = reservation.daemon_id = reservation.pubkey_hex = None
                     reservation.failed = False
+                    step("busy")
                     witness = reservation.retry(deadline)
-                    retrying = True
             attestation_error = attest(
                 primary,
                 verify_cmd,
@@ -4379,7 +4394,7 @@ def verify_with_remote_witness(
                 expected_pubkey=preflight.witness_pubkey_hex,
             )
             if attestation_error is not None:
-                raise _WitnessRejected(attestation_error)
+                raise _WitnessRejected(attestation_error, _refusal_event(attestation_error))
             if primary.timed_out:
                 verdict, failure = Verdict.TIMEOUT, "verifier timed out"
             elif problem.problem_id in FP2_IDS and (
@@ -4407,9 +4422,13 @@ def verify_with_remote_witness(
                 if metric is None:
                     raise ValueError("missing numeric metric")
                 if primary.signature_hex is not None and metric != primary.signed_metric_value:
-                    raise _WitnessRejected("witness signed metric mismatch")
+                    raise _WitnessRejected("witness signed metric mismatch", "signature")
                 vacuous = gate.check_verifier_output(primary.stdout)
-                for command in hostile if vacuous is None else ():
+                if vacuous is None:
+                    weak = primary.security_acceptance is not True
+                    unsigned = primary.signature_hex is None
+                    step("weak" if weak else "unsigned" if unsigned else "ok")
+                for command in hostile if replay.phase == "hostile" else ():
                     hostile_runs += 1
                     mutant_params = _VerifyCallParams(
                         request_nonce=_fresh_request_nonce(local_nonces),
@@ -4440,10 +4459,12 @@ def verify_with_remote_witness(
                     )
                     if mutant_error is not None:
                         attestation_error = f"hostile mutant #{hostile_runs - 1}: {mutant_error}"
-                        raise _WitnessRejected(attestation_error)
+                        raise _WitnessRejected(attestation_error, _refusal_event(mutant_error))
                     index = hostile_runs - 1
                     if (primary.signature_hex is None) != (mutant.signature_hex is None):
-                        raise _WitnessRejected(f"hostile mutant #{index}: inconsistent signing")
+                        raise _WitnessRejected(
+                            f"hostile mutant #{index}: inconsistent signing", "signature"
+                        )
                     cut = _GUEST_TRUNCATION_MARKER in mutant.stderr
                     observation = hostile_observation(
                         command,
@@ -4454,15 +4475,19 @@ def verify_with_remote_witness(
                         truncated=cut,
                         clean=mutant.runner.firecracker_rc == 0,
                     )
+                    event = "inconclusive"
                     if primary.security_acceptance and not mutant.security_acceptance:
+                        event = "weak"
                         detail = "ran without the primary run's security acceptance"
                     elif observation == "proven":
                         acceptance_mismatch |= (
                             primary.security_acceptance != mutant.security_acceptance
                         )
+                        event = "ok" if mutant.security_acceptance else "weak"
                         detail = None
                     elif observation == "accepted":
                         vacuous = f"hostile mutant #{index} was accepted (exit 0)"
+                        step("accepted")
                         break
                     elif mutant.timed_out:
                         detail = "timed out"
@@ -4472,6 +4497,7 @@ def verify_with_remote_witness(
                         detail = f"inconclusive (exit {mutant.exit_code})"
                     if detail is not None:
                         failure = f"anti-vacuity: hostile mutant #{index} {detail} (failing closed)"
+                        step(event)
                         break
                     if mutant.signature_hex is not None and mutant.request_nonce is not None:
                         attestations.append(
@@ -4484,6 +4510,7 @@ def verify_with_remote_witness(
                                 signature_hex=mutant.signature_hex,
                             )
                         )
+                    step(event)
                 if failure is not None:
                     verdict = Verdict.ERROR
                     metric, metrics = None, {}
@@ -4491,20 +4518,34 @@ def verify_with_remote_witness(
                     verdict = Verdict.REJECTED_VACUOUS
                     failure = "anti-vacuity: " + vacuous
                     metric, metrics = None, {}
+                elif replay.phase != "receipt":
+                    raise ValueError("replay did not reach its receipt")
                 else:
                     verdict = Verdict.PASS
+            if replay.phase == "primary":
+                step("failed")
+        except ReplayDeferred:
+            step("cancel")
+            raise
         except _WitnessRejected as exc:
             setup_rejected = isinstance(exc, _SetupRejected)
             verdict, failure = Verdict.ERROR, "witness attestation rejected: " + str(exc)
             attestation_error = attestation_error or str(exc)
             metric, metrics = None, {}
+            step(exc.event)
         except WorkerError as exc:
             verdict, failure = Verdict.ERROR, "witness transport error"
             transport_error = str(exc)
             metric, metrics = None, {}
+            if replay.phase != "done":
+                step("transport")
         except (ValueError, RecursionError) as exc:
             verdict, failure = Verdict.ERROR, "replay error: " + type(exc).__name__
             metric, metrics = None, {}
+            if replay.phase in ("health", "primary"):
+                step("failed")
+            elif replay.phase == "hostile":
+                step("inconclusive")
 
     if reservation is not None:
         reservation.failed = not setup_rejected and (
@@ -4537,7 +4578,10 @@ def verify_with_remote_witness(
         and primary.signer_pubkey_hex is not None
         and primary.request_nonce is not None
     )
-    evidence = max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance)
+    evidence = min(
+        max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance),
+        _REPLAY_EVIDENCE[replay.level],
+    )
     if evidence is EvidenceLevel.VERIFIED_ORACLE and not (signed and hostile):
         evidence = EvidenceLevel.LIMITED
     failure_text = _scrubbed(failure, 4096) if failure else None
@@ -4592,6 +4636,7 @@ def verify_with_remote_witness(
             tuple(attestations) if signed and verdict is Verdict.PASS and attestations else None
         ),
     )
+    proven = True
     if signed and not verify_receipt_signature(draft):
         # A deliberate same-host cap changes the signed acceptance bit. Check the
         # original proof before stripping it; never downgrade a broken hostile PASS.
@@ -4601,6 +4646,7 @@ def verify_with_remote_witness(
                 (same_host_fallback or allow_same_node_witness)
                 and verify_receipt_signature(original)
             ):
+                proven = False
                 draft = draft.model_copy(
                     update={
                         "verdict": Verdict.ERROR,
@@ -4628,6 +4674,10 @@ def verify_with_remote_witness(
                 )
             )
         )
+    if verdict is Verdict.PASS:
+        step("trusted" if proven else "tampered")
+    if draft.evidence_level is EvidenceLevel.VERIFIED_ORACLE and not replay.eligible:
+        raise RuntimeError("replay is not eligible for oracle evidence")
     receipt = draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
     trace = WitnessTrace(
         node=primary.node if primary else None,
@@ -4647,8 +4697,28 @@ def verify_with_remote_witness(
     return receipt, trace
 
 
+_REPLAY_EVIDENCE = (
+    EvidenceLevel.UNTESTED,
+    EvidenceLevel.LIMITED,
+    EvidenceLevel.VERIFIED_ORACLE,
+)
+
+
+def _refusal_event(reason: str) -> str:
+    """Name a failed envelope check for the replay reducer. Every name ends the replay."""
+    if reason == "FP2 mirror mismatch":
+        return "mirror"
+    if reason == "witness request_nonce replayed":
+        return "replay"
+    return "signature" if "sign" in reason else "identity"
+
+
 class _WitnessRejected(Exception):
     """Internal: the daemon envelope failed attestation for this replay."""
+
+    def __init__(self, message: str, event: str = "changed") -> None:
+        super().__init__(message)
+        self.event = event
 
 
 class _SetupRejected(_WitnessRejected):
