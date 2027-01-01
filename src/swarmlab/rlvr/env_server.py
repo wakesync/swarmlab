@@ -43,6 +43,13 @@ Capacity and exposure invariants:
 - A finished verification is kept on its environment until the ledger commits it.
   When the ledger stays unavailable, /env/score returns 503 and a retry publishes
   the same evidence under the same publication ID, without another Witness replay.
+- ``trusted_witness_pubkeys`` is the operator's frozen signer allowlist (bare keys, or
+  host or daemon ID to key). It implies ``require_signed_witness``, which in turn needs
+  pins. Both are checked before the port is bound. Every primary, failover and hostile
+  reply must then be signed by a pinned key. Keys seen in discovery are never added.
+- One nonce registry covers all scores of a server. A nonce is claimed atomically and
+  never evicted. When the registry is full, /env/score returns 503 before any Witness
+  call, until the server is restarted. A score that fills it midway is an ERROR.
 - A non-loopback bind without an auth token is refused at construction, and
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
@@ -73,6 +80,7 @@ from dataclasses import dataclass, field
 from http.client import HTTPException, InvalidURL
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from types import MappingProxyType
 from typing import IO, Literal, cast
 
 from swarmlab.cluster.fleet_runner import FleetTask, NodePool, NodeState
@@ -95,6 +103,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
 )
 from swarmlab.contracts.ledger_db import PUBLICATION_LOCK_TIMEOUT_S, LedgerUnavailableError
+from swarmlab.contracts.models import normalize_host_name
 from swarmlab.core.rlvr_env import Env, transition
 from swarmlab.core.rlvr_session import Lifecycle, Session
 from swarmlab.harness.live_agent import (
@@ -105,6 +114,7 @@ from swarmlab.harness.live_agent import (
     MicroVMToolbox,
     RemoteWorkerClient,
     SessionInfo,
+    TrustedPubkeys,
     VMShape,
     WitnessReservation,
     WitnessTrace,
@@ -136,6 +146,10 @@ _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _ENV_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _STEP_CHARS = 16_000
+_PUBKEY_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_WITNESS_NAME_RE = re.compile(r"[0-9a-z._:%-]{1,253}", re.ASCII)
+# One nonce per primary and per hostile replay, for the lifetime of one server.
+_MAX_SEEN_NONCES = 1 << 20
 # A verified score may still commit this long after a stop or close was requested.
 _STOP_PUBLISH_GRACE_S = 5.0
 # After a successful reset these mean that this one environment is gone, busy or closing.
@@ -180,6 +194,58 @@ def parse_env_action(action: object) -> tuple[str, dict[str, object]] | None:
     if not isinstance(name, str) or not isinstance(raw_args, dict):
         return None
     return name, cast(dict[str, object], raw_args)
+
+
+def _pin_key(raw: object) -> str:
+    key = raw.strip().lower() if isinstance(raw, str) else ""
+    if not _PUBKEY_RE.fullmatch(key):
+        raise ValueError("trusted_witness_pubkeys must contain 64-hex Ed25519 public keys")
+    return key
+
+
+def _freeze_witness_pins(pins: TrustedPubkeys | None) -> TrustedPubkeys | None:
+    """Validate the operator's pins and copy them, so the caller cannot change them later."""
+    if pins is None:
+        return None
+    if not pins:
+        raise ValueError("trusted_witness_pubkeys must not be empty")
+    if not isinstance(pins, Mapping):
+        return tuple(dict.fromkeys(_pin_key(raw) for raw in pins))
+    frozen: dict[str, str] = {}
+    for raw_name, raw_key in cast(Mapping[object, object], pins).items():
+        name = normalize_host_name(raw_name) if isinstance(raw_name, str) else ""
+        if not _WITNESS_NAME_RE.fullmatch(name):
+            raise ValueError("trusted_witness_pubkeys has a malformed witness host")
+        if name in frozen:
+            raise ValueError(f"trusted_witness_pubkeys names witness host {name!r} twice")
+        frozen[name] = _pin_key(raw_key)
+    return MappingProxyType(frozen)
+
+
+class _NonceRegistry(set[str]):
+    """Nonces accepted by any score of one server. ``add`` claims a nonce exactly once.
+
+    The envelope check looks a nonce up, verifies two signatures, then adds it. Two scores
+    can both pass the lookup, so the claim itself refuses the second one. This needs no
+    lock around the remote replay. WorkerProtocolError makes that replay an ERROR.
+    """
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self._limit = limit
+        self._lock = threading.Lock()
+
+    @property
+    def full(self) -> bool:
+        return len(self) >= self._limit
+
+    def add(self, nonce: str, /) -> None:
+        with self._lock:
+            if nonce in self:
+                raise WorkerProtocolError("witness request_nonce replayed")
+            if self.full:
+                raise WorkerProtocolError("witness nonce registry full")
+            super().add(nonce)
 
 
 def _mirror_generation(mirror: Path) -> tuple[tuple[int, int, int] | None, ...] | None:
@@ -313,6 +379,8 @@ class RLVREnvServer:
         witness_wait_deadline_s: float = 120.0,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
         publication_timeout_s: float = PUBLICATION_LOCK_TIMEOUT_S,
+        trusted_witness_pubkeys: TrustedPubkeys | None = None,
+        require_signed_witness: bool = False,
     ) -> None:
         if not tasks:
             raise ValueError("at least one task is required")
@@ -320,6 +388,12 @@ class RLVREnvServer:
             raise ValueError("max_envs must be >= 1")
         if pool.witness_hosts and allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        pins = _freeze_witness_pins(trusted_witness_pubkeys)
+        if require_signed_witness and pins is None:
+            raise ValueError("require_signed_witness needs pinned trusted_witness_pubkeys")
+        self._trusted_witness_pubkeys = pins
+        self._require_signed_witness = pins is not None
+        self._seen_nonces = _NonceRegistry(_MAX_SEEN_NONCES)
         self._tasks = dict(tasks)
         self._pool = pool
         self._ledger_root = Path(ledger_root)
@@ -852,6 +926,8 @@ class RLVREnvServer:
                 )
             return (env.witness or env.node).client
 
+        if self._seen_nonces.full:
+            raise RLVREnvError("witness nonce registry full; restart the server", 503)
         self._advance(env, "diff_ok")
         receipt, trace = verify_with_remote_witness(
             problem,
@@ -866,6 +942,9 @@ class RLVREnvServer:
             allow_same_host_witness=self._pool.allow_same_host_witness,
             shape=self._shape,
             allow_same_node_witness=self._allow_same_node_witness,
+            trusted_witness_pubkeys=self._trusted_witness_pubkeys,
+            require_signed_witness=self._require_signed_witness,
+            seen_nonces=self._seen_nonces,
         )
         steps = (
             *env.steps,

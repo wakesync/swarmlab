@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/rlvr/env_server.py, src/swarmlab/core/rlvr_session.py
-// last_checked_digest: 817b68e35daf252b4865ccaea132013c092d657d22cafa302ac9994e3df75f84
+// last_checked_digest: 485581080a8f57c3d3d0b4fdd7ab917de383579056206022ae3f5a00587d2515
 // PR #35 R1: independent grading on two one-slot daemons. An environment
 // is keyed by its work daemon_id; 0 denotes no witness or no lock owner.
 // Scope in env_server.py: one reservation, whose work is always node 1 and witness node 2.
