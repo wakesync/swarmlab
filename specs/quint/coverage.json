@@ -83,6 +83,10 @@
     "src/swarmlab/core/multi_host_witness_quorum.py",
     "src/swarmlab/mcp/witness.py"
   ],
+  "referee_two_gate": [
+    "src/swarmlab/core/referee.py",
+    "tests/test_itf_referee.py"
+  ],
   "relay_lineage": [
     "src/swarmlab/core/relay.py",
     "tests/test_relay_itf.py"
