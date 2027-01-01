@@ -100,7 +100,7 @@ There is no fixed 300-agent limit in SwarmLab.
 | Trajectory scrubber & RLVR/GRPO/DPO/SFT pipeline (`harness/trajectories.py`, `harness/rlvr_pilot.py`) | **Shipped on `main`** | Risk 1 vacuity freeze, leakage checks, Risk 3 kill-criterion evaluator |
 | Cluster coordinator & host-side inference gateway (`cluster`) | **Shipped on `main`** | Authenticated heartbeats, SSE telemetry, per-slot token reservations and accounting, deadlines, header allowlist |
 | Read-only dashboard & atomic static frontier explorer (`dashboard`) | **Shipped on `main`** | Zero-CDN export, SHA-256 manifest, fail-closed verify mode, atomic directory swap |
-| Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented. Live FlashProve results of 2026-12-31: a [paired Witness climb on one node](docs/receipts/2026-12-31/fp2-witness-6wave-climb.md) and a [five-node agent run](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) in which solo agents got 2 verified passes and the swarm 0 |
+| Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented. Live FlashProve results of 2026-12-31: a [paired Witness climb on one node](docs/receipts/2026-12-31/fp2-witness-6wave-climb.md) (evidence tier `LIMITED`) and [three solo against swarm runs](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) with 0, 4 and 2 verified passes for solo agents and 1, 0 and 0 for the swarm |
 | Repo self-governance (`scripts/gate.py`, `spec_lock.py`, `interrogate.py`, `.smithers/`) | **Shipped on `main`** | 6 deterministic gates (lint, types, test, arch, docs, locks) + standalone PR interrogation tool |
 | Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
 | Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
@@ -109,20 +109,20 @@ There is no fixed 300-agent limit in SwarmLab.
 | 600 to 1,000 logical sessions (`Slice 2`) | **Not achieved** | Five of the six nodes use thin pools, which do not support checkpoints yet |
 | GPU serving on SM120 (Blackwell) | **Partial pass** | [41 of 41 requests served](docs/receipts/2026-12-31/gate1-vast-sm120.md) after two overrides; the pinned profile failed to start |
 | LoRA and RL training on a GPU | **Pilot run** | [24 SFT steps and 6 RL updates on one L4](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Held-out loss fell 14.9% on 4 prompts, but the 95% interval includes zero. The RL reward was a filename check, not a verified patch |
-| Full Loop 2 RLVR experiment (several arms, verified against unverified trajectories) | **In progress** | No result yet |
-| Solo against swarm, V3-E-01 v3 | **In progress** | [Version 2](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) showed no benefit from the swarm |
+| Full Loop 2 RLVR experiment (several arms, verified against unverified trajectories) | **First small run, null result** | [Held-out passes stayed at 3 of 8](docs/receipts/2026-12-31/v1e06-loop2-rlvr.md) with verified data and after RL. The grader rejected correct `**` answers, so the RL rewards are not a learning curve. A rerun with several seeds is needed |
+| Solo against swarm, V3-E-01 v3 | **In progress** | [Three earlier runs](docs/receipts/2026-12-31/v3e01-24t-v2-autonomous-fleet.md) showed no reliable benefit from the swarm |
 | Ed25519-signed vsock agent board (`Slice 2`) | **Planned** | Sequenced after the density run |
 | Parallel Custom-Model Evals, Isolated Cyber Range, BYOK Sponsor Queue, OSINT (`Slices 3-6`) | **Planned** | Sequenced behind Slices 1 and 2 |
 
 ### Bare-metal receipts
 
-The [receipts of 2026-12-31](docs/receipts/2026-12-31/README.md) cover the six-node scale run, [hibernation on one node](docs/receipts/2026-12-31/t104-live-hibernation-density.md), the six-wave FP2 Witness climb (2.102728 s Dec 29 baseline to 0.939757 s Dec 31 candidate, unpaired across runs, plus a wave 6b that was noise), a [partial GPU gate](docs/receipts/2026-12-31/gate1-vast-sm120.md), the solo against swarm run and a [small LoRA and RL pilot](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Check them with:
+The [receipts of 2026-12-31](docs/receipts/2026-12-31/README.md) cover the six-node scale run, [hibernation on one node](docs/receipts/2026-12-31/t104-live-hibernation-density.md), the six-wave FP2 Witness climb (2.102728 s Dec 29 baseline to 0.939757 s Dec 31 candidate, 2.2375x unpaired and 2.0168x across the paired steps, evidence tier `LIMITED`, plus a wave 6b that was noise), a [partial GPU gate](docs/receipts/2026-12-31/gate1-vast-sm120.md), three solo against swarm runs, a [small LoRA and RL pilot](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md) and a [first Loop 2 run](docs/receipts/2026-12-31/v1e06-loop2-rlvr.md) with a null result. Check them with:
 
 ```bash
 uv run python scripts/verify_public_receipts.py
 ```
 
-The command checks privacy, digests and the paired verdicts. It does not check the Witness signatures, because the signed bytes contain private host details that are not published.
+The command checks privacy, digests, the paired verdicts and both FP2 speedups. It does not check the Witness signatures, because the signed bytes contain private host details that are not published.
 
 ### What SwarmLab is not
 
