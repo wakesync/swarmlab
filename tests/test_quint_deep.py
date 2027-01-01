@@ -67,12 +67,13 @@ def _load() -> Any:
 deep = _load()
 WITNESSES: tuple[str, ...] = deep.FIXED[MODEL][1]
 OK = "[ok] No violation found (1ms at 1 traces/second).\n"
+VERIFY_OK = "[ok] No violation found (1ms).\n"
 SMALL = ("--model", MODEL, "--seeds", "2", "--max-samples", "3", "--max-steps", "4")
 
 
 def _covered(samples: int = 3, count: int = 1) -> str:
     return OK + "".join(
-        f"{name} was witnessed in {count} trace(s) out of {samples} explored (9%)\n"
+        f"{name} was witnessed in {count} trace(s) out of {samples} explored (9.00%)\n"
         for name in WITNESSES
     )
 
@@ -271,8 +272,34 @@ def test_violation_in_one_seed_fails_and_later_seeds_still_run(
         (OK, 0),
         (_covered(samples=2), 0),
         ("error: [QNT404] Name not found", 1),
+        (_covered().replace(OK, "garbage [ok] No violation foundXYZ\n"), 0),
+        (_covered().replace(OK, "garbage " + OK), 0),
+        (_covered().replace(OK, OK.strip() + "XYZ\n"), 0),
+        (_covered().replace(OK, VERIFY_OK), 0),
+        (OK + _covered(), 0),
+        (_covered() + _covered().removeprefix(OK), 0),
+        (_covered(count=4), 0),
+        (_covered(count=-1), 0),
+        (_covered(samples=4), 0),
+        (_covered() + f"note: {WITNESSES[0]} was witnessed in 1 trace(s)", 0),
     ],
-    ids=["silent", "bad-exit", "no-witness-lines", "too-few-samples", "quint-error"],
+    ids=[
+        "silent",
+        "bad-exit",
+        "no-witness-lines",
+        "too-few-samples",
+        "quint-error",
+        "malformed-ok",
+        "ok-prefix",
+        "ok-suffix",
+        "verify-ok-in-simulate",
+        "duplicate-ok",
+        "duplicate-witnesses",
+        "count-above-samples",
+        "negative-count",
+        "too-many-samples",
+        "malformed-witness",
+    ],
 )
 def test_unclear_results_fail_closed(
     fake_quint: Callable[..., Path],
@@ -285,6 +312,32 @@ def test_unclear_results_fail_closed(
     assert code == 1
     assert report["status"] == "failed"
     assert {run["status"] for run in report["runs"]} == {"error"}
+
+
+def test_ok_on_stderr_fails_closed(
+    fake_quint: Callable[..., Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_quint(f"sys.stderr.write({OK!r})\n{_say(_covered().removeprefix(OK))}")
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (1, "failed")
+    assert {run["status"] for run in report["runs"]} == {"error"}
+    assert OK.strip() in report["runs"][0]["output"]
+
+
+def test_violation_on_stderr_fails_closed(
+    fake_quint: Callable[..., Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_quint(f"sys.stderr.write('[violation] Found an issue')\n{_say(_covered())}")
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (1, "violated")
+
+
+def test_zero_millisecond_rate_passes(
+    fake_quint: Callable[..., Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_quint(_say(_covered().replace("1ms at 1 ", "0ms at Infinity ")))
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (0, "passed")
 
 
 def test_violation_text_wins_over_exit_zero(
@@ -344,8 +397,7 @@ def test_verify_requires_java_then_apalache_then_runs(
     fake_quint: Callable[..., Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     args = ("--mode", "verify", "--model", MODEL)
-    # Verify OUT_DIR is redirected to a temp scratch directory rather than the repo.
-    bin_dir = fake_quint(f"assert os.path.isdir(os.environ['OUT_DIR'])\n{_say(OK)}")
+    bin_dir = fake_quint(_say(VERIFY_OK))
     code, report = _report(capsys, *args)
     assert (code, report["status"]) == (127, "tool_missing")
     assert "Java not found" in report["error"]
@@ -372,6 +424,98 @@ def test_output_redacts_home_path(
     assert code == 1
     assert str(tmp_path) not in report["runs"][0]["output"]
     assert "~/secret/spec.qnt" in report["runs"][0]["output"]
+
+
+def test_scratch_directories_stay_outside_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.delenv("OUT_DIR", raising=False)
+    body = (
+        "import os; d = os.environ['TMPDIR']; assert os.path.isdir(d); "
+        "print(d); print(os.environ['OUT_DIR'])"
+    )
+    result = deep.execute([sys.executable, "-c", body], 30)
+    assert result.returncode == 0, result.stderr
+    tmpdir, out_dir = result.stdout.splitlines()
+    assert tmpdir == out_dir
+    assert Path(tmpdir).name.startswith("quint-deep-")
+    assert not Path(tmpdir).is_relative_to(ROOT)
+    assert not Path(tmpdir).exists()
+
+
+def test_empty_quint_home_does_not_fall_back(
+    fake_quint: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bin_dir = fake_quint(_say(VERIFY_OK))
+    (bin_dir / "java").write_text("#!/bin/sh\n", encoding="utf-8")
+    (bin_dir / "java").chmod(0o755)
+    binary = tmp_path / f".quint/apalache-dist-{deep.APALACHE_VERSION}/apalache/bin/apalache-mc"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    args = ("--mode", "verify", "--model", MODEL)
+    assert _report(capsys, *args)[0] == 0
+    monkeypatch.setenv("QUINT_HOME", "")
+    code, report = _report(capsys, *args)
+    assert (code, report["status"]) == (127, "tool_missing")
+    assert "Apalache" in report["error"]
+
+
+def test_error_redacts_home_path(
+    fake_quint: Callable[..., Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_quint(_say(_covered()), version=f"{tmp_path}/secret")
+    code = deep.main([*SMALL, "--json"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "~/secret" in json.loads(captured.out)["error"]
+    assert str(tmp_path) not in captured.out + captured.err
+
+
+def test_os_error_redacts_home_path(
+    fake_quint: Callable[..., Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = fake_quint("") / "quint"
+    path.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (1, "failed")
+    assert "~/bin/quint" in report["error"]
+    assert str(tmp_path) not in report["error"]
+
+
+def test_redaction_precedes_output_tail(
+    fake_quint: Callable[..., Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Without redaction first, the tail would start inside the home path.
+    suffix = "x" * (deep.OUTPUT_TAIL - len(tmp_path.name) - 1)
+    fake_quint(_say(f"{tmp_path}{suffix}", 1))
+    _, report = _report(capsys, *SMALL)
+    assert tmp_path.name not in report["runs"][0]["output"]
+
+
+def test_oversized_output_is_bounded_and_fails_closed(
+    fake_quint: Callable[..., Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deep, "CAPTURE_LIMIT", 10_000)
+    # Each stream far exceeds the pipe buffer, so an undrained pipe would block the child.
+    flood = (
+        "for stream in (sys.stderr, sys.stdout):\n"
+        "    for _ in range(64):\n"
+        "        stream.write('x' * 65535 + '\\n')\n"
+        "    stream.flush()\n"
+    )
+    quint = fake_quint(flood + _say(_covered())) / "quint"
+    result = deep.execute([str(quint)], 30)
+    assert result.returncode == 0
+    assert result.truncated
+    assert len(result.stdout) == len(result.stderr) == 10_000
+    assert result.stdout.endswith(_covered() + "\n")
+    code, report = _report(capsys, *SMALL)
+    assert (code, report["status"]) == (1, "failed")
+    assert {run["status"] for run in report["runs"]} == {"error"}
 
 
 def _wait_gone(pid: int) -> None:
@@ -412,6 +556,37 @@ def test_timeout_fails_closed_and_kills_process_group(
     assert (run["status"], run["returncode"]) == ("timeout", None)
     assert "partial" in run["output"]
     _wait_gone(int(pid_file.read_text()))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("flood", [False, True], ids=["silent", "flooding"])
+def test_cleanup_is_bounded_when_processes_survive(
+    flood: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "pid"
+    body = f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+    body += "while True:\n    " + ("os.write(1, b'x' * 65536)" if flood else "time.sleep(60)")
+    killpg = os.killpg
+    attempts: list[int] = []
+
+    def ignore_kill(pid: int, signum: int) -> None:
+        assert signum == signal.SIGKILL
+        attempts.append(pid)
+
+    monkeypatch.setattr(deep, "CLEANUP_TIMEOUT", 0.5)
+    monkeypatch.setattr(os, "killpg", ignore_kill)
+    started = time.monotonic()
+    try:
+        result = deep.execute([sys.executable, "-c", body], 1.5)
+        elapsed = time.monotonic() - started
+    finally:
+        for pid in attempts:
+            killpg(pid, signal.SIGKILL)
+    assert result.returncode is None
+    assert attempts == [int(pid_file.read_text())]
+    assert 2.0 <= elapsed < 10
+    assert len(result.stdout) <= deep.CAPTURE_LIMIT
+    _wait_gone(attempts[0])
 
 
 @pytest.mark.slow

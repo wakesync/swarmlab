@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -54,6 +55,23 @@ MAX_SAMPLES = 1_000_000
 DEFAULT_TIMEOUT = 600.0
 MAX_TIMEOUT = 7200.0
 OUTPUT_TAIL = 4000
+# Retained bytes per stream. Real runs print under 1 KiB, and truncated output never passes.
+CAPTURE_LIMIT = 1_048_576
+READ_SIZE = 65_536
+# Total seconds allowed after SIGKILL to drain pipes and reap the process.
+CLEANUP_TIMEOUT = 5.0
+
+# Exact stdout records of Quint 0.33.1 with --verbosity=1. JavaScript prints the rate as
+# "Infinity" when the elapsed time rounds to 0 ms.
+SIMULATE_OK = re.compile(
+    r"\[ok\] No violation found \([0-9]+ms at (?:[0-9]+|Infinity) traces/second\)\."
+)
+VERIFY_OK = re.compile(r"\[ok\] No violation found \([0-9]+ms\)\.")
+WITNESSED = re.compile(
+    r"(\w+) was witnessed in ([0-9]{1,12}) trace\(s\) out of ([0-9]{1,12}) explored "
+    r"\([0-9]{1,3}\.[0-9]{2}%\)",
+    re.ASCII,
+)
 
 Mode = Literal["simulate", "verify"]
 RunStatus = Literal["planned", "passed", "violated", "timeout", "error"]
@@ -105,6 +123,34 @@ class Report(TypedDict):
     unwitnessed: dict[str, list[str]]
 
 
+@dataclass(frozen=True)
+class Result:
+    """Outcome of one command. ``returncode`` is None after a timeout."""
+
+    returncode: int | None
+    stdout: str
+    stderr: str
+    truncated: bool = False
+
+
+class Capture:
+    """Keep the last ``CAPTURE_LIMIT`` bytes of a stream and record whether any were dropped."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.truncated = False
+
+    def add(self, chunk: bytes) -> None:
+        self.data += chunk
+        excess = len(self.data) - CAPTURE_LIMIT
+        if excess > 0:
+            del self.data[:excess]
+            self.truncated = True
+
+    def text(self) -> str:
+        return self.data.decode("utf-8", errors="replace")
+
+
 class ToolMissing(Exception):
     """A required external tool is not installed."""
 
@@ -147,6 +193,12 @@ def verify_command(model: str, steps: int, port: int | str) -> list[str]:
     ]
 
 
+def redact(text: str) -> str:
+    """Replace the home directory with ``~`` so reports do not expose local paths."""
+    home = str(Path.home())
+    return text if home in {"/", "."} else text.replace(home, "~")
+
+
 def find_quint() -> str:
     found = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     if not found:
@@ -162,7 +214,9 @@ def require_apalache() -> None:
     if not shutil.which("java"):
         raise ToolMissing("Java not found on PATH. Apalache needs a JRE, version 17 or later.")
     quint_home = os.environ.get("QUINT_HOME")
-    home = Path(quint_home) if quint_home else Path.home() / ".quint"
+    # Quint only falls back when QUINT_HOME is unset. Empty or relative values resolve
+    # against its working directory, which execute() sets to ROOT.
+    home = ROOT / quint_home if quint_home is not None else Path.home() / ".quint"
     binary_name = "apalache-mc.bat" if os.name == "nt" else "apalache-mc"
     binary = home / f"apalache-dist-{APALACHE_VERSION}" / "apalache" / "bin" / binary_name
     if not binary.is_file():
@@ -172,48 +226,90 @@ def require_apalache() -> None:
         )
 
 
-def execute(command: Sequence[str], timeout: float) -> tuple[int | None, str]:
-    """Run a command with a hard timeout and return ``(returncode, output)``.
+def _drain(selector: selectors.BaseSelector, captures: dict[int, Capture], deadline: float) -> bool:
+    """Read registered pipes until all reach EOF. Return False if the deadline passes first."""
+    while selector.get_map():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        for key, _ in selector.select(remaining):
+            chunk = os.read(key.fd, READ_SIZE)
+            if chunk:
+                captures[key.fd].add(chunk)
+            else:
+                selector.unregister(key.fd)
+    return True
 
-    Uses a dedicated process group so timeout or termination also stops any Apalache child.
+
+def execute(command: Sequence[str], timeout: float) -> Result:
+    """Run a command with a hard timeout and bounded output capture.
+
+    A dedicated process group lets cleanup stop any Apalache child. Cleanup has its own
+    deadline, so an unkillable process or an inherited pipe cannot block the runner.
     """
-    with tempfile.TemporaryDirectory(prefix="quint-deep-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="quint-deep-", ignore_cleanup_errors=True) as scratch:
         # Apalache writes run logs under OUT_DIR, which defaults to _apalache-out/ in cwd.
-        env = dict(os.environ, NO_COLOR="1", OUT_DIR=scratch)
+        # Its launcher creates SANY* directories under TMPDIR, which defaults to tmp/ in cwd.
+        env = dict(os.environ, NO_COLOR="1", OUT_DIR=scratch, TMPDIR=scratch)
         env.pop("FORCE_COLOR", None)
-        with subprocess.Popen(
+        deadline = time.monotonic() + timeout
+        # Popen's context manager waits without a limit on exit, so it is not used here.
+        proc = subprocess.Popen(
             command,
             cwd=ROOT,
             env=env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             start_new_session=True,
-        ) as proc:
+        )
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        out, err = Capture(), Capture()
+        captures = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
+        returncode: int | None = None
+        with proc.stdout, proc.stderr, selectors.DefaultSelector() as selector:
             try:
-                output, _ = proc.communicate(timeout=timeout)
-                return proc.returncode, output
-            except BaseException as exc:
-                if proc.returncode is None:
+                for fd in captures:
+                    selector.register(fd, selectors.EVENT_READ)
+                if _drain(selector, captures, deadline):
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        returncode = proc.wait(max(0.0, deadline - time.monotonic()))
+            finally:
+                if returncode is None:
+                    cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                if not isinstance(exc, subprocess.TimeoutExpired):
-                    raise
-                output, _ = proc.communicate()
-                return None, output
+                    _drain(selector, captures, cleanup_deadline)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(max(0.0, cleanup_deadline - time.monotonic()))
+        return Result(returncode, out.text(), err.text(), out.truncated or err.truncated)
 
 
-def classify(run: Run, returncode: int | None, output: str, samples: int | None) -> None:
-    """Classify one command outcome fail-closed."""
+def parse_witnesses(stdout: str, expected: Sequence[str], samples: int) -> dict[str, int] | None:
+    """Return witness counts, or None unless each expected witness has one valid record."""
+    counts: dict[str, int] = {}
+    for line in stdout.split("\n"):
+        if "was witnessed in" not in line:
+            continue
+        match = WITNESSED.fullmatch(line)
+        if match is None:
+            return None
+        name, count, total = match[1], int(match[2]), int(match[3])
+        if name in counts or total != samples or count > total:
+            return None
+        counts[name] = count
+    return counts if set(counts) == set(expected) else None
+
+
+def classify(run: Run, result: Result, samples: int | None) -> None:
+    """Classify one command outcome fail-closed. ``samples`` is None for verify runs."""
     invariants, witnesses = FIXED[run["model"]]
-    run["returncode"] = returncode
-    home = str(Path.home())
-    tail = output[-OUTPUT_TAIL:]
-    run["output"] = tail.replace(home, "~") if home and home != "/" else tail
-    if returncode is None:
+    run["returncode"] = result.returncode
+    output = "\n".join(text for text in (result.stdout, result.stderr) if text)
+    # Redact first, because cutting a path in half would hide it from redaction.
+    run["output"] = redact(output)[-OUTPUT_TAIL:]
+    if result.returncode is None:
         run["status"] = "timeout"
         return
     if "[violation]" in output:
@@ -223,14 +319,17 @@ def classify(run: Run, returncode: int | None, output: str, samples: int | None)
         run["status"] = "violated"
         return
     run["status"] = "error"
-    if returncode != 0 or "[ok] No violation found" not in output:
+    if result.returncode != 0 or result.truncated:
+        return
+    success = VERIFY_OK if samples is None else SIMULATE_OK
+    records = [line for line in result.stdout.split("\n") if "[ok]" in line]
+    if len(records) != 1 or not success.fullmatch(records[0]):
         return
     if samples is not None:
-        pattern = rf"^(\w+) was witnessed in (\d+) trace\(s\) out of {samples} explored"
-        counts = {name: int(n) for name, n in re.findall(pattern, output, re.MULTILINE)}
-        run["witnesses"] = counts
-        if set(counts) != set(witnesses):
+        counts = parse_witnesses(result.stdout, witnesses, samples)
+        if counts is None:
             return
+        run["witnesses"] = counts
     run["status"] = "passed"
 
 
@@ -250,9 +349,10 @@ def check_inventory(models: Sequence[str]) -> None:
 
 
 def check_version(quint: str, timeout: float) -> None:
-    code, output = execute([quint, "--version"], min(timeout, 90.0))
-    if code != 0 or output.strip() != QUINT_VERSION:
-        raise ValueError(f"expected Quint {QUINT_VERSION}, got {output.strip()[:200]!r}")
+    result = execute([quint, "--version"], min(timeout, 90.0))
+    if result.returncode != 0 or result.stdout.strip() != QUINT_VERSION:
+        got = redact(result.stdout.strip() or result.stderr.strip())[:200]
+        raise ValueError(f"expected Quint {QUINT_VERSION}, got {got!r}")
 
 
 def plan(config: Config) -> list[Run]:
@@ -295,9 +395,9 @@ def run_all(config: Config, report: Report) -> None:
         if config.mode == "verify":
             run["command"] = verify_command(run["model"], config.max_steps, free_port())
         started = time.monotonic()
-        code, output = execute([quint, *run["command"][1:]], config.timeout)
+        result = execute([quint, *run["command"][1:]], config.timeout)
         run["duration_seconds"] = round(time.monotonic() - started, 3)
-        classify(run, code, output, config.max_samples)
+        classify(run, result, config.max_samples)
         seed = "" if run["seed"] is None else f" seed={run['seed']}"
         print(
             f"{run['status'].upper()} {config.mode} {run['model']}{seed} "
@@ -513,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report["status"] = "failed"
             report["exit_code"] = 1
             report["error"] = str(exc)
+        report["error"] = redact(report["error"])
         if report["error"]:
             print(f"FAIL: {report['error']}", file=sys.stderr)
         if not config.as_json:
