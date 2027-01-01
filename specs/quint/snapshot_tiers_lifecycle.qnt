@@ -1,8 +1,8 @@
 // covered_files: src/swarmlab/core/snapshot_tiers.py, src/swarmlab/sandbox/snapshot_tiers.py
-// last_checked_digest: fa9e89236d1f60d40bb8a08ae4c9314a2df03c00a4e0c848961a2f4a79736778
+// last_checked_digest: 473d1c4c165d8f662418cc97ae6b66fe5923c7c5d3d8bf8755a7d34f59f5b462
 // One pristine base and two private generations of one tenant, one writer, one reader.
 // L1 and L3 share a device, L2 has its own. A tier's new files wait in "<tier>.new".
-// Every save and every file step is a crash point. lock names the ledger transaction in
+// Every modeled save and abstract file-set step is a crash point. lock names the ledger transaction in
 // progress, or the restart: down, purged, saved. A lease token is "w" (writer) or "r" (reader).
 // Purge, clean, read, verify and fence belong to sandbox/checkpoint.py and are modelled only.
 // Not modelled: a second writer at the same time (a lost writer leaves its row behind),
@@ -258,17 +258,38 @@ module snapshot_tiers_lifecycle {
     val crash = if (x.lock == "down") none else go("crash", { ...idle(x), reader: "", view: Set(), lock: "down" })
     main.union(abort).union(crash)
   }
-  // Sampling only: every edge stays possible, but failures are drawn less often than progress.
+  // Sampling only. Five of eight draws follow a path to an eviction, and may crash in it. One
+  // disturbs a write that has renamed its files. The others, and these where nothing matches,
+  // take failures less often than progress. Every successor stays enabled on every step.
+  pure def wanted(x: State): Set[str] =
+    if (Set("evict", "emptied", "evicted").contains(x.lock)) Set("erase", "forget", "reserve", "crash")
+    else if (x.job != "") Set("reserve", "write", "rename", "commit", "done")
+    else if (x.reader != "") Set("confirm", "unread")
+    else if (not(has(x, "base"))) Set("base")
+    else if (has(x, "b")) (if (x.rows.get("b").fenced) Set("verifyB") else Set("moveB"))
+    else if (has(x, "a")) (if (x.rows.get("a").fenced) Set("verifyA") else Set("delta", "moveA"))
+    else Set("first", "full")
   pure def weight(o: str): int =
     if (Set("crash", "purge", "abandon", "lost").contains(o)) 1
     else if (Set("abort", "fail", "reapBase", "reapA", "reapB", "discardBase", "discardA", "discardB",
       "fenceBase", "fenceA", "fenceB").contains(o)) 2
     else 8
-  action protocol(bug: str): bool = {
-    nondet luck = 1.to(8).oneOf()
-    val edges = relation(s, bug)
+  pure def trouble(x: State): Set[str] =
+    if (x.lock == "undo") Set("abort")
+    else if (x.phase == "committed") Set("fail")
+    else if (x.phase == "renamed") (if (x.rows.keys().exists(k => x.rows.get(k).fenced
+      and not(x.rows.get(k).staging))) Set("fail") else Set("crash", "fenceBase", "fenceA", "fenceB"))
+    else Set()
+  pure def drawn(edges: Set[Edge], names: Set[str], luck: int): Set[Edge] = {
+    val focus = edges.filter(e => names.contains(e.op))
     val likely = edges.filter(e => weight(e.op) >= luck)
-    nondet edge = (if (likely == Set()) edges else likely).oneOf()
+    if (names != Set() and focus != Set()) focus else if (likely != Set()) likely else edges
+  }
+  action protocol(bug: str): bool = {
+    nondet race = 1.to(8).oneOf()
+    nondet luck = 1.to(8).oneOf()
+    nondet edge = drawn(relation(s, bug),
+      if (race <= 5) wanted(s) else if (race <= 6) trouble(s) else Set(), luck).oneOf()
     all { s' = edge.s, before' = s, op' = edge.op }
   }
   action step = protocol("")

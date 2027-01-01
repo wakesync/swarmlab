@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +19,7 @@ import pytest
 
 from swarmlab.core import snapshot_tiers as core
 from swarmlab.core.itf import replay_itf_trace
-from swarmlab.core.snapshot_tiers import Refusal, Row, Tier
+from swarmlab.core.snapshot_tiers import Refusal, Tier
 from swarmlab.sandbox import snapshot_tiers as tiers
 from swarmlab.sandbox.checkpoint import LocalCheckpointEngine
 
@@ -107,6 +107,46 @@ type Files = frozenset[tuple[str, str]]
 
 
 @dataclass(frozen=True)
+class Row:
+    """A ledger entry that can be part of a hashable state."""
+
+    tenant: str
+    attempt: str
+    tier: str
+    digest: str
+    parent: str
+    charge: int
+    touched: int
+    mappings: int = 0
+    leases: frozenset[str] = frozenset()
+    staging: bool = False
+    moving: bool = False
+    deleting: bool = False
+    fenced: bool = False
+    cache_owner: str = ""
+
+
+type Rows = Mapping[str, Row]
+
+
+def without(rows: Rows, k: str) -> Rows:
+    return {key: row for key, row in rows.items() if key != k}
+
+
+def apply(rows: Rows, changes: core.Changes) -> Rows:
+    """SnapshotStore.adopt for immutable rows."""
+    after = dict(rows)
+    for k, change in changes.items():
+        if change is None:
+            del after[k]
+            continue
+        fields = cast(dict[str, Any], dict(change))
+        ended = {fields.pop("ended")} if "ended" in fields else set[str]()
+        after[k] = replace(after[k], **fields, leases=after[k].leases - ended)
+    return after
+
+
+@dataclass(frozen=True)
 class World:
     rows: frozenset[tuple[str, Row]] = frozenset()
     files: Files = frozenset()
@@ -118,17 +158,17 @@ class World:
     victim: str = ""
 
 
-def put(w: World, rows: core.Ledger, **changes: Any) -> World:
+def put(w: World, rows: Rows, **changes: Any) -> World:
     # The bookkeeping that only orders evictions is not part of the model.
     plain = {k: replace(row, touched=0, cache_owner="") for k, row in rows.items()}
     return replace(w, rows=frozenset(plain.items()), **changes)
 
 
-def idle(w: World, rows: core.Ledger, **changes: Any) -> World:
+def idle(w: World, rows: Rows, **changes: Any) -> World:
     return put(w, rows, **{"job": "", "phase": "", "lock": "", "victim": "", **changes})
 
 
-def usable(rows: core.Ledger, k: str) -> bool:
+def usable(rows: Rows, k: str) -> bool:
     while k:
         row = rows.get(k)
         if row is None or row.fenced or row.staging or row.deleting:
@@ -141,14 +181,11 @@ def leased(row: Row, token: str) -> Row:
     return replace(row, leases=row.leases | {token}, mappings=row.mappings + 1)
 
 
-def released(rows: core.Ledger, k: str, token: str) -> core.Ledger:
-    if k not in rows or token not in rows[k].leases:
-        return rows
-    row = rows[k]
-    return {**rows, k: replace(row, leases=row.leases - {token}, mappings=row.mappings - 1)}
+def released(rows: Rows, k: str, token: str) -> Rows:
+    return apply(rows, core.release(rows, (k, token)))
 
 
-def target(rows: core.Ledger, job: Job) -> Row:
+def target(rows: Rows, job: Job) -> Row:
     """The row that checkpoint.py hands to the store."""
     if job.tier == Tier.L2 and job.key in rows:
         return replace(rows[job.key], tier=job.tier)
@@ -156,7 +193,7 @@ def target(rows: core.Ledger, job: Job) -> Row:
     return Row(owner, owner, job.tier, "", job.parent, job.charge, 0, fenced=job.tier != Tier.L3)
 
 
-def begin(w: World, rows: core.Ledger, op: str) -> World | None:
+def begin(w: World, rows: Rows, op: str) -> World | None:
     job = JOBS[op]
     if w.job or (job.pin and not usable(rows, job.pin)):
         return None
@@ -170,7 +207,7 @@ def begin(w: World, rows: core.Ledger, op: str) -> World | None:
     return put(w, rows, job=op, phase="ready")
 
 
-def reserve(w: World, rows: core.Ledger, job: Job) -> World | None:
+def reserve(w: World, rows: Rows, job: Job) -> World | None:
     new = target(rows, job)
     lease = (job.pin, "w") if job.pin else None
     move = job.key in rows
@@ -183,19 +220,25 @@ def reserve(w: World, rows: core.Ledger, job: Job) -> World | None:
                 return None
     device = DEVICES[job.tier]
     used = sum(rows[k].charge for t, k in w.files if k in rows and DEVICES[Tier(t[:2])] == device)
-    room = core.Room(TOTAL[device] - used, TOTAL[device], device, DEVICES)
+    ends = {k: core.destination(row) for k, row in rows.items()}
+    waiting = [k for k, end in ends.items() if end is not None and DEVICES[end] == device]
+    room = core.Room(TOTAL[device] - used, TOTAL[device], device == DEVICES[Tier.L3], waiting)
     bases = core.evictable(rows, new.tenant, new.parent)
     victim = core.make_room(rows, new.charge, room, QUOTA, bases, move=move)
     if isinstance(victim, Refusal):
         return None
-    if victim:
+    if victim is not None:
         marked = core.condemn(rows, victim, attested=False)
         assert not isinstance(marked, Refusal)
-        return put(w, marked, lock="evict", victim=victim)
-    return put(w, core.reserve(rows, job.key, new, lease), phase="reserved", lock="")
+        return put(w, apply(rows, marked), lock="evict", victim=victim)
+    if lease:
+        rows = released(rows, *lease)
+    if not move:
+        rows = {**rows, job.key: new}
+    return put(w, apply(rows, core.reserve(job.key, move=move)), phase="reserved", lock="")
 
 
-def write(w: World, rows: core.Ledger, op: str, job: Job) -> World | None:
+def write(w: World, rows: Rows, op: str, job: Job) -> World | None:
     """The steps of one writer, one file operation or save at a time."""
     k, stage, dest = job.key, (f"{job.tier}.new", job.key), (str(job.tier), job.key)
     match op, w.phase:
@@ -208,8 +251,14 @@ def write(w: World, rows: core.Ledger, op: str, job: Job) -> World | None:
         case "rename", "staged":
             return put(w, rows, phase="renamed", files=w.files - {stage} | {dest})
         case "commit", "renamed":
-            after = core.publish(rows, k, target(rows, job))
-            return None if isinstance(after, Refusal) else put(w, after, phase="committed")
+            used = core.renew(rows, k, target(rows, job))
+            if isinstance(used, Refusal):
+                return None
+            rows = apply(rows, used)
+            after = core.publish(rows, k, str(job.tier), move=job.tier == Tier.L2)
+            if isinstance(after, Refusal):
+                return None
+            return put(w, apply(rows, after), phase="committed")
         case "done", "committed":
             old = {("L1", k)} if job.tier == Tier.L2 else set[tuple[str, str]]()
             return idle(w, rows, files=w.files - old)
@@ -227,7 +276,7 @@ def write(w: World, rows: core.Ledger, op: str, job: Job) -> World | None:
             return None
 
 
-def on_key(w: World, rows: core.Ledger, verb: str, k: str) -> World | None:
+def on_key(w: World, rows: Rows, verb: str, k: str) -> World | None:
     if k not in rows:
         return None
     row = rows[k]
@@ -235,7 +284,9 @@ def on_key(w: World, rows: core.Ledger, verb: str, k: str) -> World | None:
         if row.fenced != (verb == "discard"):
             return None
         marked = core.condemn(rows, k, attested=verb == "discard")
-        return None if isinstance(marked, Refusal) else put(w, marked, lock="reap", victim=k)
+        if isinstance(marked, Refusal):
+            return None
+        return put(w, apply(rows, marked), lock="reap", victim=k)
     if verb == "fence":
         busy = row.fenced or row.staging or row.deleting
         return None if busy else put(w, {**rows, k: replace(row, fenced=True)})
@@ -250,7 +301,7 @@ def on_key(w: World, rows: core.Ledger, verb: str, k: str) -> World | None:
     return put(w, {**rows, k: leased(row, "r")}, reader=k, view=w.files & chain)
 
 
-def confirm(w: World, rows: core.Ledger) -> World | None:
+def confirm(w: World, rows: Rows) -> World | None:
     row = rows.get(w.reader)
     if row is None or not row.fenced or (row.parent and not usable(rows, row.parent)):
         return None
@@ -260,7 +311,7 @@ def confirm(w: World, rows: core.Ledger) -> World | None:
     return put(w, rows, reader="", view=frozenset())
 
 
-def restart(w: World, rows: core.Ledger, op: str) -> World | None:
+def restart(w: World, rows: Rows, op: str) -> World | None:
     """LocalCheckpointEngine.reconcile: delete marked files, save, sweep."""
     match op, w.lock:
         case "purge", "down" | "":
@@ -289,7 +340,7 @@ def restart(w: World, rows: core.Ledger, op: str) -> World | None:
             return None
 
 
-def transact(w: World, rows: core.Ledger, op: str) -> World | None:
+def transact(w: World, rows: Rows, op: str) -> World | None:
     """Removal and rollback: files first, then the row, each saved on its own."""
     evicting = w.lock in ("evict", "emptied", "evicted")
     match op, w.lock:
@@ -297,12 +348,12 @@ def transact(w: World, rows: core.Ledger, op: str) -> World | None:
             gone = {(str(t), w.victim) for t in Tier}
             return put(w, rows, files=w.files - gone, lock="emptied" if evicting else "reaped")
         case "forget", "reaped" | "emptied":
-            rows = core.forget(rows, w.victim)
+            rows = without(rows, w.victim)
             return put(w, rows, lock="evicted" if evicting else "", victim="")
         case "settle", "undo":
             undo = core.undo(rows, JOBS[w.job].key, JOBS[w.job].tier)
             assert undo
-            return idle(w, undo.rows)
+            return idle(w, apply(rows, undo.changes))
         case "abort", "reap" | "reaped":
             return put(w, rows, lock="", victim="")
         case "abort", "undo":
@@ -430,11 +481,11 @@ def canonical(value: object) -> object:
     return result
 
 
-def charged(rows: core.Ledger) -> int:
+def charged(rows: Rows) -> int:
     return sum(row.charge * (2 if row.moving else 1) for row in rows.values())
 
 
-def stored(files: Files, rows: core.Ledger, cold: bool) -> int:
+def stored(files: Files, rows: Rows, cold: bool) -> int:
     return sum(rows[k].charge for t, k in files if k in rows and t.startswith("L2") == cold)
 
 
@@ -448,7 +499,7 @@ def invariants(frame: Frame) -> dict[str, bool]:
         base_usable = not before[rows[job.key].parent].fenced
     if job and lock == "evict" and op == "reserve":
         cold = job.tier == Tier.L2
-        rest = core.forget(rows, "base")
+        rest = without(rows, "base")
         need = rows[job.key].charge if cold else job.charge
         waiting = sum(r.charge for r in rest.values() if (r.moving if cold else r.staging))
         helps = charged(rest) + need <= (47 if cold else 42)
@@ -517,14 +568,8 @@ def test_parity_and_replay(tmp_path: Path) -> None:
         SPEC.read_text().rsplit("}", 1)[0]
         + """
   var successors: Set[Edge]
-  action start = all { init, successors' = relation(empty, "") }
-  action walk = {
-    nondet luck = 1.to(8).oneOf()
-    val edges = relation(s, "")
-    val likely = edges.filter(e => weight(e.op) >= luck)
-    nondet edge = (if (likely == Set()) edges else likely).oneOf()
-    all { s' = edge.s, before' = s, op' = edge.op, successors' = relation(edge.s, "") }
-  }
+  action start = all { init, successors' = Set() }
+  action walk = all { step, successors' = relation(s, "") }
 }
 """
     )
@@ -544,7 +589,8 @@ def test_parity_and_replay(tmp_path: Path) -> None:
         frames: list[Frame] = []
         replay_itf_trace(Replay(), json.dumps(trace), visit=frames.append)
         assert len(frames) == 41
-        for frame, found in zip(frames, successors, strict=True):
+        # A step also records what was possible before it.
+        for frame, found in zip(frames[:-1], successors[1:], strict=True):
             if frame.s in checked:
                 continue
             checked.add(frame.s)
@@ -685,7 +731,7 @@ class Rig:
         raw = json.loads((path / "store/ledger").read_bytes()[32:])
         rows = {
             SHORT[k]: replace(
-                tiers.Entry(**entry).row(),
+                Row(**cast(dict[str, Any], {**entry, "leases": frozenset(entry["leases"])})),
                 digest="",
                 parent=SHORT.get(entry["parent"], ""),
                 charge=entry["charge"] // UNIT,
@@ -934,22 +980,22 @@ REFUSALS: dict[str, tuple[Callable[[], object], type[Exception], str]] = {
         "parent unavailable",
     ),
     "room": (
-        lambda: core.make_room({}, 99, core.Room(0, 9, 0, DEVICES), QUOTA, [], move=False),
+        lambda: core.make_room({}, 99, core.Room(0, 9, True, []), QUOTA, [], move=False),
         tiers.QuotaExceededError,
         "host or filesystem reserve",
     ),
     "parent_fenced": (
-        lambda: core.publish({"p": row(fenced=True), "a": row(parent="p")}, "a", row()),
+        lambda: core.renew({"p": row(fenced=True), "a": row(parent="p")}, "a", row()),
         tiers.IntegrityError,
         "parent fenced",
     ),
     "not_moving": (
-        lambda: core.publish({"a": row()}, "a", row("L2")),
+        lambda: core.publish({"a": row()}, "a", "L2", move=True),
         tiers.IntegrityError,
         "move invalidated",
     ),
     "read": (
-        lambda: core.publish({"a": row(moving=True, mappings=1)}, "a", row("L2")),
+        lambda: core.publish({"a": row(moving=True, mappings=1)}, "a", "L2", move=True),
         tiers.PinInUseError,
         "a",
     ),
@@ -996,11 +1042,11 @@ def test_private_quotas_are_separate() -> None:
 def test_undo_keeps_what_was_published() -> None:
     source = row()
     moving = {"a": replace(source, moving=True)}
-    assert core.undo(moving, "a", "L2") == core.Undo({"a": source}, everywhere=False)
+    assert core.undo(moving, "a", "L2") == core.Undo({"a": {"moving": False}}, everywhere=False)
     staging = {"a": row(staging=True, fenced=True)}
-    assert core.undo(staging, "a", "L1") == core.Undo({}, everywhere=False)
+    assert core.undo(staging, "a", "L1") == core.Undo({"a": None}, everywhere=False)
     fenced = {"a": row(fenced=True)}
-    assert core.undo(fenced, "a", "L1") == core.Undo({}, everywhere=True)
+    assert core.undo(fenced, "a", "L1") == core.Undo({"a": None}, everywhere=True)
     assert core.undo({**fenced, "b": row(parent="a")}, "a", "L1") is None
     assert core.undo({"a": source}, "a", "L1") is None
     assert core.undo({"a": row("L2")}, "a", "L2") is None
@@ -1023,14 +1069,207 @@ def test_eviction_order_and_pending_writes() -> None:
     assert core.evictable(rows, "t", "") == ["old", "young", "foreign"]
     assert core.evictable(rows, "t", "old") == ["young", "foreign"]
 
-    def ask(rows: core.Ledger, tier: Tier, free: int) -> str | Refusal:
-        room = core.Room(free, 50, DEVICES[tier], DEVICES)
-        return core.make_room(rows, 5, room, QUOTA, [], move=tier == Tier.L2)
+    def fits(rows: Rows, waiting: list[str], free: int) -> bool:
+        room = core.Room(free, 50, True, waiting)
+        return core.make_room(rows, 5, room, QUOTA, [], move=True) is None
 
-    # 5 new, 1 scratch and a fifth of 50. A write in flight needs its space as well.
-    moving = {"a": replace(row(), charge=7, moving=True)}
-    staging = {"a": replace(row(), charge=7, staging=True)}
-    assert ask({}, Tier.L1, 16) == "" and ask({}, Tier.L1, 15) != ""
-    assert ask(staging, Tier.L1, 23) == "" and ask(staging, Tier.L1, 22) != ""
-    assert ask(moving, Tier.L2, 23) == "" and ask(moving, Tier.L2, 22) != ""
-    assert ask(moving, Tier.L1, 16) == "" and ask(staging, Tier.L2, 16) == ""
+    # 5 new, 1 scratch and a fifth of 50. A write in flight to this device needs its space too.
+    unfinished = {"a": replace(row(), charge=7, moving=True)}
+    assert fits({}, [], 16) and not fits({}, [], 15)
+    assert fits(unfinished, ["a"], 23) and not fits(unfinished, ["a"], 22)
+    assert fits(unfinished, [], 16)
+    assert core.destination(row(staging=True)) == Tier.L1
+    assert core.destination(row(moving=True, staging=True)) == Tier.L2
+    assert core.destination(row(deleting=True, fenced=True)) is None
+
+
+K = {name: name * 64 for name in "abcd"}
+
+
+class Plain:
+    """A real store with L2 on a device of its own, and a log of every device question."""
+
+    def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
+        for name in ("store", "zram"):
+            (path / name).mkdir(mode=0o700)
+        self.edges: dict[str, Callable[[], None]] = {}
+        self.store = tiers.SnapshotStore(
+            path / "store",
+            tiers.Limits(10**6, 10**6, 10**6, 1, 1, 1),
+            b"k" * 32,
+            verify_volatile=lambda _: True,
+            initialize=True,
+            zram=path / "zram",
+            verify_zram=lambda _: True,
+            fault=lambda edge: self.edges.get(edge, lambda: None)(),
+        )
+        self.asked: list[str] | None = None
+        self.broken = ""
+
+        def stat(path: Path, *, follow_symlinks: bool = True) -> Any:
+            self.ask(path.name)
+            return Rig.stat(path, follow_symlinks=follow_symlinks)
+
+        patch.setattr(Path, "stat", stat)
+        patch.setattr(shutil, "disk_usage", self.usage)
+
+    def ask(self, name: str) -> None:
+        if self.asked is not None:
+            self.asked.append(name)
+            if name == self.broken:
+                raise OSError(tiers.errno.EIO, "io")
+
+    def usage(self, path: Path) -> SimpleNamespace:
+        self.ask("usage " + path.name)
+        return SimpleNamespace(total=10**7, free=10**7)
+
+    def ledger(self, **rows: tiers.Entry) -> None:
+        with self.store.transaction():
+            self.store.entries = {K[name]: entry for name, entry in rows.items()}
+            self.store.save()
+        for name, entry in rows.items():
+            (self.store.roots[Tier(entry.tier)] / K[name]).mkdir(0o700, exist_ok=True)
+
+
+@pytest.fixture
+def plain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Plain:
+    return Plain(tmp_path, monkeypatch)
+
+
+def entry(tier: str = "L1", parent: str = "", **changes: Any) -> tiers.Entry:
+    values: dict[str, Any] = {"digest": "", "charge": 20000, "touched": 1, **changes}
+    return tiers.Entry("t", "t", tier, parent=K.get(parent, parent), **values)
+
+
+def test_reserve_asks_only_the_devices_it_needs(plain: Plain) -> None:
+    """A broken device refuses a write only if the answer depends on it."""
+    store = plain.store
+
+    def asked(tier: Tier, broken: str = "") -> list[str]:
+        with store.transaction():
+            plain.asked, plain.broken = [], broken
+            try:
+                store.reserve(tier, "t", "t", 4096, move=tier == Tier.L2)
+                return plain.asked
+            finally:
+                plain.asked = None
+
+    start = ["hot", "pristine", "usage hot"]
+    assert asked(Tier.L1) == asked(Tier.L1, "cold") == start
+    plain.ledger(a=entry(), b=entry("L3", staging=True))
+    assert asked(Tier.L1, "cold") == [*start, "pristine", "hot"]
+    plain.ledger(a=entry(moving=True), b=entry("L2"), c=entry("L1", staging=True))
+    assert asked(Tier.L1) == [*start, "cold", "hot", "hot", "hot"]
+    start = ["cold", "pristine", "usage cold"]
+    assert asked(Tier.L2) == [*start, "cold", "cold", "hot", "cold"]
+    for tier, broken in ((Tier.L1, "cold"), (Tier.L2, "pristine"), (Tier.L1, "usage hot")):
+        with pytest.raises(tiers.IntegrityError, match="storage IO"):
+            asked(tier, broken)
+
+
+def test_changed_target_keeps_the_reader_guard(plain: Plain) -> None:
+    """publish() decides once that it moves. The caller's entry may change before the commit."""
+    store = plain.store
+    plain.ledger(a=entry())
+    new = entry("L2")
+    hot = store.roots[Tier.L1] / K["a"]
+
+    def read_and_change() -> None:
+        new.tier = Tier.L1
+        with store.transaction():
+            held = store.entries[K["a"]]
+            held.leases["r"], held.mappings = "reader", 1
+            store.save()
+
+    plain.edges["pre-commit"] = read_and_change
+    store.prepare(K["a"], new, "")
+    with pytest.raises(tiers.PinInUseError, match=K["a"]):
+        store.publish(K["a"], new, FILES)
+    assert hot.is_dir()
+    with store.transaction():
+        found = store.entries[K["a"]]
+        assert (found.tier, found.moving, found.leases) == ("L1", True, {"r": "reader"})
+
+
+UNUSUAL = (
+    *("leases=null", "leases=[]", 'leases=["x"]', "leases=0"),
+    *("parent=[]", "parent=null", "parent=0", "parent={}"),
+    *('moving="0"', "moving=0", "moving=0.5"),
+    *('fenced=""', "fenced=null", "fenced=[]"),
+    *("tenant=null", "tenant=[]", "tenant={}"),
+)
+
+
+@pytest.mark.parametrize("case", UNUSUAL)
+def test_unusual_rows_still_load_and_count(plain: Plain, case: str) -> None:
+    """transaction() accepts these. A decision converts nothing that it does not need."""
+    store = plain.store
+    field, _, text = case.partition("=")
+    value = json.loads(text)
+    plain.ledger(a=entry("L3", cache_owner="x"), b=entry(), c=entry())
+    with store.transaction():
+        setattr(store.entries[K["a"]], field, value)
+        store.save()
+    with store.transaction():
+        assert store.pins(K["a"]) == store.pins(K["b"]) == 0
+        store.check_unmapped(K["a"])
+        store.reserve(Tier.L1, "t", "t", 4096)
+        store.remove(K["b"])
+    with store.transaction():
+        odd = store.entries[K["a"]]
+        assert getattr(odd, field) == value and type(getattr(odd, field)) is type(value)
+        # 20,000 each for a and c. The flag "0" is true, but adds nothing to the total.
+        store.limits = replace(store.limits, capacity=100_000)
+        store.reserve(Tier.L1, "u", "", 30_000)
+        with pytest.raises(tiers.QuotaExceededError, match="host or filesystem reserve"):
+            store.reserve(Tier.L1, "u", "", 50_001)
+
+
+def test_flag_that_is_no_number_is_invalid(plain: Plain) -> None:
+    plain.ledger(a=entry())
+    with plain.store.transaction():
+        vars(plain.store.entries[K["a"]])["moving"] = "yes"
+        plain.store.save()
+    with pytest.raises(tiers.IntegrityError, match="invalid metadata"), plain.store.transaction():
+        plain.store.reserve(Tier.L1, "t", "t", 4096)
+
+
+def test_entries_and_leases_keep_their_identity(plain: Plain) -> None:
+    store = plain.store
+    plain.ledger(a=entry(), b=entry(leases={"w": "x", "r": "y"}, mappings=2), c=entry())
+    with store.transaction():
+        entries = dict(store.entries)
+        leases = {k: held.leases for k, held in entries.items()}
+        store.remove(K["a"])
+        leases[K["c"]]["v"] = "kept"
+        store.adopt(core.release(store.entries, (K["b"], "w")))
+        store.adopt(core.release(store.entries, (K["b"], "gone")))
+        for k, held in store.entries.items():
+            assert held is entries[k] and held.leases is leases[k]
+        assert (leases[K["b"]], store.entries[K["b"]].mappings) == ({"r": "y"}, 1)
+        store.save()
+    with store.transaction():
+        assert store.entries[K["c"]].leases == {"v": "kept"}
+
+
+@pytest.mark.parametrize("base", ["L1", "L3"])
+def test_refused_move_has_marked_its_base_in_memory(plain: Plain, base: str) -> None:
+    store = plain.store
+    plain.ledger(a=entry(base, touched=1), b=entry(parent="a", moving=True, mappings=1))
+    new = entry("L2", "a", touched=9)
+    with pytest.raises(tiers.PinInUseError):
+        store.publish(K["b"], new, FILES)
+    held = store.entries[K["a"]]
+    assert (held.touched, held.cache_owner) == (9, "t" if base == "L3" else "")
+    with store.transaction():
+        assert (store.entries[K["a"]].touched, store.entries[K["a"]].cache_owner) == (1, "")
+
+
+def test_eviction_counts_like_pins_and_sweep_checks_every_place_first(plain: Plain) -> None:
+    rows = {K["a"]: entry("L3", mappings=-1), K["b"]: entry("L1", "a")}
+    assert core.pins(rows, K["a"]) == 0 and core.evictable(rows, "t", "") == [K["a"]]
+    plain.ledger(a=entry())
+    with pytest.raises(tiers.IntegrityError, match="invalid metadata"), plain.store.transaction():
+        plain.store.entries[K["a"]].tier = "L9"
+        plain.store.sweep()
+    assert (plain.store.roots[Tier.L1] / K["a"]).is_dir()
