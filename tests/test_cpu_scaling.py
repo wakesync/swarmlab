@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import time
 from collections.abc import Callable, Iterator
 
 import pytest
 
-from cpu_scaling import assert_scales
+from cpu_scaling import assert_scales, best_cpu
 
 
 class Clock:
@@ -89,3 +90,35 @@ def test_both_minima_survive_noisy_later_rounds(clock: Clock) -> None:
     with pytest.raises(AssertionError, match=r"1\.0000s -> 13\.0000s, limit 12\.0000s"):
         assert_scales(small, large, ratio=12)
     assert clock.calls == 18
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("raises", [True, False])
+def test_best_cpu_restores_gc(enabled: bool, raises: bool) -> None:
+    def check() -> None:
+        assert not gc.isenabled()
+        if raises:
+            raise RuntimeError("check failed")
+
+    original = gc.isenabled()
+    try:
+        (gc.enable if enabled else gc.disable)()
+        if raises:
+            with pytest.raises(RuntimeError, match="check failed"):
+                best_cpu(check)
+        else:
+            best_cpu(check)
+        assert gc.isenabled() is enabled
+    finally:
+        (gc.enable if original else gc.disable)()
+
+
+def test_large_sample_avoids_automatic_collections(clock: Clock) -> None:
+    def large() -> None:
+        before = gc.get_stats()
+        containers = [[i] for i in range(150_000)]
+        assert gc.get_stats() == before
+        assert len(containers) == 150_000
+        clock.now += 5.0
+
+    assert_scales(clock.costing(1.0), large, ratio=12)

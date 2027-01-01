@@ -2818,9 +2818,14 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
         return check
 
     # Five times the input should cost much less than 25 times the CPU.
-    assert_scales(wide_check(800), wide_check(4000), ratio=12)
+    assert_scales(wide_check(800), wide_check(4000), ratio=12, label="wide")
     for deep in (False, True):
-        assert_scales(nested_check(50, deep=deep), nested_check(250, deep=deep), ratio=12)
+        assert_scales(
+            nested_check(50, deep=deep),
+            nested_check(250, deep=deep),
+            ratio=12,
+            label=f"nested(deep={deep})",
+        )
 
 
 def test_rust_substantive_token_change_inside_string_with_slashes() -> None:
