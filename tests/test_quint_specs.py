@@ -28,6 +28,7 @@ SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "gpu_slot_pool_lifecycle",
     "map_elites_archive",
     "task_ownership",
     "harness_turns",
@@ -98,6 +99,12 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample gpu_slot_pool_lifecycle inv_reserve step=reuseDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_refusal step=partial seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_release step=splitLease seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_teardown step=forgetDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_quarantine step=skipActive seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_clear step=clearLive seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
         "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",
@@ -194,6 +201,8 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {FLEET} inv_strict_jail_precedence step=buggyMaskStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_no_double_reader_close step=buggyCloseStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_stopped_clean step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUnownedCloseStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUncountedCloseStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_capacity step=buggyCapacityStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_binding step=buggyBindingStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_independence step=buggyIndependenceStep seed=35 exit=1",
@@ -208,6 +217,10 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {RLVR} inv_shutdown_drained step=buggyStopStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyOverbookStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggySelfGradeStep seed=35 exit=1",
         f"PASS counterexample {ENV} inv_one_rpc step=unlocked seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=closing seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=thaw seed=35 exit=1",

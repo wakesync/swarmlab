@@ -44,6 +44,11 @@
     "src/swarmlab/cluster/gateway_lease.py",
     "src/swarmlab/core/gateway_lease.py"
   ],
+  "gpu_slot_pool_lifecycle": [
+    "src/swarmlab/core/gpu_slots.py",
+    "src/swarmlab/sandbox/gpu_slot_pool.py",
+    "tests/test_itf_gpu_slot_pool.py"
+  ],
   "harness_grounding_lifecycle": [
     "src/swarmlab/core/harness_grounding.py",
     "src/swarmlab/harness/grounding.py",
