@@ -223,8 +223,14 @@ def verify_public_witness_receipt(
     elif isinstance(receipt_or_bytes, PublicWitnessReceipt):
         data = _wire_fields(receipt_or_bytes)
     receipt = _validate(PublicWitnessReceipt, data)
-    pin = PinnedKeyring.model_validate(keyring).resolve(receipt.key_id)
-    if pin.node_alias is not None and receipt.node_alias != pin.node_alias:
+    ring = PinnedKeyring.model_validate(keyring)
+    pin = ring.resolve(receipt.key_id)
+    if (pin.node_alias is not None and receipt.node_alias != pin.node_alias) or any(
+        other.status == "active"
+        and other.key_id != pin.key_id
+        and other.node_alias == receipt.node_alias
+        for other in ring.keys
+    ):
         raise ValueError("signer alias mismatch")
     if not ed25519.verify(
         bytes.fromhex(pin.public_key_hex),

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import traceback
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -793,3 +794,91 @@ def test_empty_receipts_cannot_satisfy_bindings(tmp_path: Path) -> None:
     )
     with pytest.raises(StaticExportError, match="stronger signature check"):
         build_public_exhibit(_exhibit(), receipts=(), keyring=RING)
+
+
+@pytest.mark.parametrize("owner, alias", [(0, "node-05"), (1, "node-04")])
+def test_alias_pin_refusal(tmp_path: Path, owner: int, alias: str) -> None:
+    keys = list(RING.keys)
+    keys[owner] = keys[owner].model_copy(update={"node_alias": alias})
+    _refused_everywhere(
+        tmp_path,
+        _exhibit(),
+        (_receipt(),),
+        "signer alias mismatch",
+        PinnedKeyring(keys=tuple(keys)),
+    )
+
+
+@pytest.mark.parametrize(
+    "value", ["x", "rerun-01", b"x", bytearray(b"x"), {"x": 1}, Counter({"x": 2}), 5, [["x"]], [1]]
+)
+def test_invalid_nonce_collection(tmp_path: Path, value: object) -> None:
+    _refused_everywhere(
+        tmp_path,
+        _exhibit(),
+        (_receipt(request_nonce="x"),),
+        "nonce coverage",
+        expected_request_nonces=value,
+    )
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.0])
+def test_invalid_threshold(tmp_path: Path, value: object) -> None:
+    _refused_everywhere(
+        tmp_path, _exhibit(), (_receipt(),), "distinct signer", min_distinct_signers=value
+    )
+
+
+@pytest.mark.parametrize("first_node", ["node-04", None])
+def test_unnamed_rerun_bindings(tmp_path: Path, first_node: str | None) -> None:
+    exhibit = _exhibit(first_node, None)
+    first = _receipt()
+    second = _receipt(
+        seed=OTHER_SEED, key_id="witness-02", node_alias="node-05", request_nonce="second"
+    )
+    out = tmp_path / "valid"
+    bundle = export_public_exhibit(
+        exhibit, out, receipts=(first, second), keyring=RING, min_distinct_signers=2
+    )
+    assert load_public_exhibit(out, flusher, keyring=RING, min_distinct_signers=2) == bundle
+    _refused_everywhere(
+        tmp_path / "repeat",
+        exhibit,
+        (first, _receipt(request_nonce="second")),
+        "distinct signer",
+        min_distinct_signers=2,
+    )
+    _refused_everywhere(
+        tmp_path / "key",
+        exhibit,
+        (first, _receipt(node_alias="node-05", request_nonce="second")),
+        "bindings conflict",
+        min_distinct_signers=2,
+    )
+    shared = _receipt(seed=OTHER_SEED, key_id="witness-02", request_nonce="second")
+    _refused_everywhere(
+        tmp_path / "alias", exhibit, (first, shared), "bindings conflict", min_distinct_signers=2
+    )
+
+
+def test_binding_privacy() -> None:
+    with pytest.raises(StaticExportError, match="nonce coverage") as caught:
+        build_public_exhibit(
+            _exhibit(), receipts=(_receipt(),), keyring=RING, expected_request_nonces=[CANARY]
+        )
+    _assert_silent(caught.value)
+
+
+@pytest.mark.parametrize(
+    "entry", [build_public_exhibit, export_public_exhibit, load_public_exhibit]
+)
+def test_unknown_binding(entry: Callable[..., Any], tmp_path: Path) -> None:
+    args = (
+        (tmp_path, flusher)
+        if entry is load_public_exhibit
+        else (_exhibit(), tmp_path)
+        if entry is export_public_exhibit
+        else (_exhibit(),)
+    )
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        entry(*args, expected_fact_ids=None)

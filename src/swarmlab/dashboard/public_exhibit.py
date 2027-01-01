@@ -31,13 +31,16 @@ What it does not prove:
 
 - That the key belongs to a Witness. The keyring is trusted configuration of the caller. It is
   never read from a bundle or written to one, so a reader must get the pinned key from somewhere
-  other than the bundle.
+  other than the bundle. Within one exhibit each key maps to exactly one alias and vice versa.
+  Rotate keys between exhibits. For high assurance, pin ``node_alias`` on every active key.
 - That the run is recent. An exhibit is an archive, so neither ``issued_at`` nor the request nonce
-  is checked for freshness. Nonces only have to differ within one exhibit.
+  is checked for freshness. Nonces must be unique within an exhibit. Callers can require exact
+  nonce coverage, a signed fact id, base SHA, command digest and a minimum distinct signer count.
+  Callers must issue and consume fresh nonces themselves to prevent replay.
 - Anything else in the exhibit. Titles, ``shows``, ``source_pin``, fact ids and stages other than
   reruns are statements of the publisher, and no signature covers the bundle as a whole. Someone
   can remove the receipts together with the claim, and what is left is a valid unsigned exhibit.
-  A reader who expects a signed one must pass ``require_signed=True``.
+  A reader who expects a signed one must pass ``require_signed=True`` or a non-null binding.
 """
 
 from __future__ import annotations
@@ -52,7 +55,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypedDict, Unpack, cast
+from typing import Any, Final, Literal, Protocol, TypedDict, cast
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -483,11 +486,16 @@ def _check_receipts(
         )
     ):
         raise StaticExportError("unexpected public receipt fact, source or command")
-    if expected_request_nonces is not None and (
-        isinstance(expected_request_nonces, str)
-        or Counter(iter(expected_request_nonces)) != Counter(r.request_nonce for r in receipts)
-    ):
-        raise StaticExportError("unexpected request nonce coverage")
+    if expected_request_nonces is not None:
+        if isinstance(expected_request_nonces, (str, bytes, bytearray, Mapping)) or not isinstance(
+            cast(object, expected_request_nonces), Collection
+        ):
+            raise StaticExportError("unexpected request nonce coverage")
+        nonces = tuple(expected_request_nonces)
+        if not all(type(n) is str for n in nonces) or Counter(nonces) != Counter(
+            r.request_nonce for r in receipts
+        ):
+            raise StaticExportError("unexpected request nonce coverage")
     files = {f"{RECEIPT_DIR}/{hashlib.sha256(raw).hexdigest()}.json": raw for raw, _ in verified}
     return files, receipts
 
@@ -684,7 +692,11 @@ def build_public_exhibit(
     receipts: Sequence[PublicWitnessReceipt | bytes] = (),
     keyring: PinnedKeyring | None = None,
     require_signed: bool = False,
-    **bindings: Unpack[_Bindings],
+    expected_fact_id: str | None = None,
+    expected_base_sha: str | None = None,
+    expected_verify_cmd_sha256: str | None = None,
+    expected_request_nonces: Collection[str] | None = None,
+    min_distinct_signers: int | None = None,
 ) -> PublicExhibitBundle:
     """Verify an exhibit with everything it refers to. Nothing is written.
 
@@ -692,10 +704,24 @@ def build_public_exhibit(
     :data:`PINNED_CHECK`. ``require_signed`` refuses an exhibit without receipts.
     Any non-null binding requires signed receipts. Expected fact, base and command apply to
     all receipts; expected nonces must match exactly. Signer thresholds count distinct pins.
+    Keys and aliases must pair one-to-one even for unnamed reruns. Rotate between exhibits,
+    not within one. For high assurance, pin ``node_alias`` on every active key.
     Raises ``StaticExportError``, or ``StaticExportLeakError`` for private text.
     """
     bundle, verified = _assemble(
-        exhibit, dvr, vocabulary, tuple(receipts), keyring, require_signed, bindings
+        exhibit,
+        dvr,
+        vocabulary,
+        tuple(receipts),
+        keyring,
+        require_signed,
+        _Bindings(
+            expected_fact_id=expected_fact_id,
+            expected_base_sha=expected_base_sha,
+            expected_verify_cmd_sha256=expected_verify_cmd_sha256,
+            expected_request_nonces=expected_request_nonces,
+            min_distinct_signers=min_distinct_signers,
+        ),
     )
     _check_signature_claim(bundle.exhibit, evidence, verified)
     return bundle
@@ -711,7 +737,11 @@ def export_public_exhibit(
     receipts: Sequence[PublicWitnessReceipt | bytes] = (),
     keyring: PinnedKeyring | None = None,
     require_signed: bool = False,
-    **bindings: Unpack[_Bindings],
+    expected_fact_id: str | None = None,
+    expected_base_sha: str | None = None,
+    expected_verify_cmd_sha256: str | None = None,
+    expected_request_nonces: Collection[str] | None = None,
+    min_distinct_signers: int | None = None,
 ) -> PublicExhibitBundle:
     """Build an exhibit and publish it to the new directory ``output_dir`` in one step.
 
@@ -725,7 +755,11 @@ def export_public_exhibit(
         receipts=receipts,
         keyring=keyring,
         require_signed=require_signed,
-        **bindings,
+        expected_fact_id=expected_fact_id,
+        expected_base_sha=expected_base_sha,
+        expected_verify_cmd_sha256=expected_verify_cmd_sha256,
+        expected_request_nonces=expected_request_nonces,
+        min_distinct_signers=min_distinct_signers,
     )
     publish_new_directory(bundle.files, output_dir)
     check_directory(output_dir, bundle.files)
@@ -752,7 +786,11 @@ def load_public_exhibit(
     *,
     keyring: PinnedKeyring | None = None,
     require_signed: bool = False,
-    **bindings: Unpack[_Bindings],
+    expected_fact_id: str | None = None,
+    expected_base_sha: str | None = None,
+    expected_verify_cmd_sha256: str | None = None,
+    expected_request_nonces: Collection[str] | None = None,
+    min_distinct_signers: int | None = None,
 ) -> PublicExhibitBundle:
     """Verify a published bundle before playback and return the checked bytes.
 
@@ -786,6 +824,20 @@ def load_public_exhibit(
         raise StaticExportLeakError(f"exhibit refused: {exc}") from None
     except (OSError, ValueError, RecursionError) as exc:
         raise StaticExportError(f"exhibit unreadable: {type(exc).__name__}") from None
-    bundle, _ = _assemble(exhibit, dvr, vocabulary, receipts, keyring, require_signed, bindings)
+    bundle, _ = _assemble(
+        exhibit,
+        dvr,
+        vocabulary,
+        receipts,
+        keyring,
+        require_signed,
+        _Bindings(
+            expected_fact_id=expected_fact_id,
+            expected_base_sha=expected_base_sha,
+            expected_verify_cmd_sha256=expected_verify_cmd_sha256,
+            expected_request_nonces=expected_request_nonces,
+            min_distinct_signers=min_distinct_signers,
+        ),
+    )
     check_directory(root, bundle.files)
     return bundle
