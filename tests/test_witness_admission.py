@@ -291,7 +291,9 @@ def test_fleet(
         min_witness_replicates=3,
         witness_screen=None if mode == "verify-timeout" else WitnessScreenPolicy(("screen",)),
         witness_admission_dir=None if mode == "off" else root,
-        witness_admission_timeout_s=0.1,
+        # Dedicated timeout/wait modes exercise the 0.1s deadline; signal tests
+        # graceful stop draining and needs headroom against CI scheduling jitter.
+        witness_admission_timeout_s=5.0 if mode == "signal" else 0.1,
         telemetry_db=telemetry,
     )
     if mode == "late":
@@ -322,6 +324,7 @@ def test_fleet(
         assert not LedgerStore(cfg.ledger_root).list_receipts()
         return
     probes: list[bool] = []
+    signal_stop_trace: list[str] = []
     if mode in ("signal", "restart", "probe", "late"):
         original = witness.health
 
@@ -341,10 +344,16 @@ def test_fleet(
         witness.health = health  # type: ignore[method-assign]
         if mode == "signal":
 
-            def handler(cmd: str, _: str):
-                if len(witness.verify_cmds) == 2:
+            def handler(cmd: str, _: str) -> tuple[int, str, bool, bool]:
+                call_index = len(witness.verify_cmds)
+                if call_index == 2:
+                    signal_stop_trace.append("stop_enter")
                     runner.stop("signal")
-                return replay(cmd, _)
+                    signal_stop_trace.append("stop_returned")
+                result = replay(cmd, _)
+                if call_index >= 2:
+                    signal_stop_trace.append(f"replay_cmd_{call_index}")
+                return result
 
             witness.verify_handler = handler
         if mode == "restart":
@@ -374,12 +383,39 @@ def test_fleet(
         _assert_no_stall(json.dumps(summary.to_dict()))
         return
     summary = runner.run()
+    diag = (
+        f"mode={mode} summary={summary.to_dict()} "
+        f"errors={summary.errors} "
+        f"admission_timeouts={summary.witness_admission_timeouts} "
+        f"stale_patches_saved={summary.stale_patches_saved} "
+        f"infrastructure_error={summary.infrastructure_error!r} "
+        f"last_timeout={summary.last_timeout!r} "
+        f"slot_failures={summary.slot_failures!r} "
+        f"verify_cmds={witness.verify_cmds!r} "
+        f"signal_stop_trace={signal_stop_trace!r}"
+    )
+    if mode == "signal":
+        assert signal_stop_trace == [
+            "stop_enter",
+            "stop_returned",
+            "replay_cmd_2",
+            "replay_cmd_3",
+            "replay_cmd_4",
+            "replay_cmd_5",
+            "replay_cmd_6",
+            "replay_cmd_7",
+        ], diag
+        assert summary.errors == 0, diag
+        assert summary.witness_admission_timeouts == 0, diag
+        assert summary.infrastructure_error is None, diag
+        assert not summary.slot_failures, diag
+        assert summary.stop_reason == "signal", diag
     if mode in ("probe", "late"):
-        assert len(probes) >= 3
-    assert summary.passed == summary.promoted == 1
-    assert len(witness.verify_cmds) == 7
+        assert len(probes) >= 3, diag
+    assert summary.passed == summary.promoted == 1, diag
+    assert len(witness.verify_cmds) == 7, diag
     if mode == "off":
-        assert not root.exists() and "witness_admission" not in summary.to_dict()
+        assert not root.exists() and "witness_admission" not in summary.to_dict(), diag
         return
     with TelemetryStore(telemetry) as store:
         events = [
@@ -387,8 +423,10 @@ def test_fleet(
             for e in store.iter_events(cfg.run_id)
             if e.payload.get("event") == "witness.admission"
         ]
-    assert [e["stage"] for e in events] == ["screen", *(["verify", "hostile"] * 3)]
-    assert summary.witness_admission_runs == 7
+    assert [e["stage"] for e in events] == ["screen", *(["verify", "hostile"] * 3)], (
+        f"{diag} events={events!r}"
+    )
+    assert summary.witness_admission_runs == 7, f"{diag} events={events!r}"
 
 
 def _assert_no_stall(summary: str) -> None:

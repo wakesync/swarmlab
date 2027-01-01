@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from check_spec_drift import verify
@@ -38,6 +41,7 @@ GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
+REMOTE = "remote_witness_lifecycle"
 FIXED = {
     MAP_ELITES: (
         (
@@ -68,6 +72,20 @@ FIXED = {
             "excluded",
             "explored",
         ),
+    ),
+    REMOTE: (
+        (
+            "inv_deadline",
+            "inv_reservation",
+            "inv_nonce",
+            "inv_parent",
+            "inv_mirror",
+            "inv_signature",
+            "inv_hostile",
+            "inv_cap",
+            "inv_receipt",
+        ),
+        ("recovered", "fenced", "capped", "hostileDrift", "refusedReplay"),
     ),
     "task_ownership": (
         ("inv_create", "inv_claim", "inv_complete", "inv_dependency", "inv_release", "inv_refusal"),
@@ -621,6 +639,24 @@ CONTROLS = (
     (MAP_ELITES, "creditStep", 35, "inv_counters"),
     (MAP_ELITES, "excludeStep", 35, "inv_parents"),
     (MAP_ELITES, "reserveStep", 35, "inv_parents"),
+    *(
+        (REMOTE, fault, 35, invariant)
+        for fault, invariant in zip(
+            (
+                "lateRetry",
+                "changedHost",
+                "reuseNonce",
+                "swapParent",
+                "skipMirror",
+                "skipSignature",
+                "countAccepted",
+                "promote",
+                "trustDraft",
+            ),
+            FIXED[REMOTE][0],
+            strict=True,
+        )
+    ),
     ("task_ownership", "overwrite", 35, "inv_create"),
     ("task_ownership", "steal", 35, "inv_claim"),
     ("task_ownership", "foreign", 35, "inv_complete"),
@@ -890,26 +926,62 @@ def failure(proc: subprocess.CompletedProcess[str]) -> int:
     return 1
 
 
-def check(quint: str) -> int:
-    version = invoke(quint, "--version")
+DEFAULT_JOBS = min(4, os.cpu_count() or 1)
+MAX_JOBS = 64
+
+
+def check(quint: str, jobs: int = DEFAULT_JOBS) -> int:
+    try:
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            return run_checks(quint, pool)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL running Quint: {exc}", file=sys.stderr)
+        return 1
+
+
+def run_checks(quint: str, pool: ThreadPoolExecutor) -> int:
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return invoke(quint, *args)
+        except Exception as exc:
+            raise RuntimeError(f"{' '.join(args)}: {exc}") from exc
+
+    version = run(["--version"])
     if version.returncode or version.stdout.strip() != "0.33.1":
         print("Expected Quint 0.33.1", file=sys.stderr)
         return failure(version)
-    for path in sorted((ROOT / SPECS).glob("*.qnt")):
+    print("Quint", version.stdout.strip())
+    paths = sorted((ROOT / SPECS).glob("*.qnt"))
+    for path in paths:
         verify(ROOT, path)
         declared = set(re.findall(r"\bval\s+(inv_\w+)", path.read_text()))
         if path.stem not in FIXED or declared != set(FIXED[path.stem][0]):
             print(f"Invariant inventory mismatch: {path}: {sorted(declared)}", file=sys.stderr)
             return 1
-        proc = invoke(quint, "typecheck", str(path.relative_to(ROOT)))
+    # map yields in input order, regardless of worker completion order.
+    typechecks = (["typecheck", str(path.relative_to(ROOT))] for path in paths)
+    for path, proc in zip(paths, pool.map(run, typechecks), strict=True):
         if proc.returncode != 0:
             return failure(proc)
         print("PASS typecheck", path.name)
 
-    for model, (invariants, witnesses) in FIXED.items():
-        proc = invoke(
-            quint, *simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses
+    # Quint installs the Rust evaluator in ~/.quint on first use. Only fan
+    # out the remaining simulations after one successful run warms the cache.
+    def simulations() -> Iterator[subprocess.CompletedProcess[str]]:
+        commands = (
+            [*simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses]
+            for model, (invariants, witnesses) in FIXED.items()
         )
+        first = next(commands, None)
+        if first is None:
+            return
+        yield run(first)
+        yield from pool.map(run, commands)
+
+    for (model, (invariants, witnesses)), proc in zip(FIXED.items(), simulations(), strict=True):
         if proc.returncode != 0 or "[ok] No violation found" not in proc.stdout:
             return failure(proc)
         # Guard against vacuous success, e.g. a model that can only stutter.
@@ -923,13 +995,15 @@ def check(quint: str) -> int:
         print(f"PASS fixed {model} seed=35 samples={SAMPLES} steps={STEPS}", *invariants)
         print("  coverage", *(f"{name}={count}" for name, count in counts))
 
+    controls: list[list[str]] = []
     for model, step, seed, target in CONTROLS:
         checks = FIXED[model][0] if model != RLVR else (target, "inv_capacity_bounds")
         if model == GW and step == "leak":
             # Freeing a pinned slot also violates inv_pin, even before stop.
             # Keep that earlier release witness from masking the shutdown fault.
             checks = tuple(name for name in checks if name != "inv_pin")
-        proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
+        controls.append([*simulation(model, seed), f"--step={step}", "--invariants", *checks])
+    for (model, step, seed, target), proc in zip(CONTROLS, pool.map(run, controls), strict=True):
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (
             proc.returncode != 1
@@ -943,15 +1017,21 @@ def check(quint: str) -> int:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=os.environ.get("SWARMLAB_QUINT_JOBS", DEFAULT_JOBS),
+        help="parallel checks (default: SWARMLAB_QUINT_JOBS or up to 4 CPUs)",
+    )
+    jobs = parser.parse_args().jobs
+    if not 1 <= jobs <= MAX_JOBS:
+        parser.error(f"--jobs must be 1..{MAX_JOBS}")
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     if not quint:
         print("Quint not found on PATH or in the global npm bin directory", file=sys.stderr)
         return 127
-    try:
-        return check(quint)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"FAIL running Quint: {exc}", file=sys.stderr)
-        return 1
+    return check(quint, jobs)
 
 
 if __name__ == "__main__":

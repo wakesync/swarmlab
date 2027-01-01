@@ -136,7 +136,7 @@ def signed(tree: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
 def test_published_receipts_pass_and_say_what_was_not_checked(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert verifier.main([]) == 0
+    assert verifier.main(["legacy"]) == 0
     out = capsys.readouterr().out
     assert "0 findings" in out
     assert "17 consistent" in out
@@ -316,7 +316,7 @@ def test_private_text_is_refused_and_not_repeated(
     tree: Path, text: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tree / "extra.md").write_text(text, encoding="utf-8")
-    assert verifier.main(["--root", str(tree)]) == 1
+    assert verifier.main(["legacy", "--root", str(tree)]) == 1
     assert text not in capsys.readouterr().err
 
 
