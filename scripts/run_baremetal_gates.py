@@ -2,17 +2,22 @@
 
 Use uv run python scripts/run_baremetal_gates.py all --json. Configure the
 Firecracker images, SWARMLAB_JAILED_SMOKE=1, SWARMLAB_OPENSWARM_VERIFIER,
-FLASHPROVE_REPO and Noble dependencies first. Run hibernation as non-root;
-select suites separately when host privilege requirements differ.
+FLASHPROVE_REPO and Noble dependencies first. Install sudo, nft, openssl,
+Envoy and its image, e2fsprogs and rustc +nightly-2026-02-27. Run kvm as
+root with /dev/kvm and Firecracker/jailer, and hibernation separately as non-root.
+The fp2-mirror gate excludes test_indexer_bench.py: its pinned verifier uses
+SWARMLAB_FLASHPROVE_DIR, not FLASHPROVE_REPO, and requires PID namespaces.
 """
 
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,7 +30,7 @@ SUITES = {
     ),
     "hibernation": ("tests/test_hibernation_guest_helper.py",),
     "network": ("tests/test_network_pep.py", "tests/test_authz_dns_pep.py"),
-    "fp2-mirror": ("tests/test_fp2_packs.py",),
+    "fp2-mirror": ("tests/test_fp2_packs.py", "tests/test_flashprove_mirror.py"),
     "noble": ("tests/test_public_witness_receipt.py",),
 }
 TIMEOUT = 1800
@@ -35,16 +40,20 @@ def parse_report(path: Path) -> dict[str, int]:
     """Read pytest's single testsuite, with or without the testsuites wrapper."""
     if path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("oversized report")
-    suite = ET.parse(path).getroot()
+    xml = path.read_text(encoding="utf-8")
+    if "<!DOCTYPE" in xml or "\x00" in xml:
+        raise ValueError("unexpected report declaration")
+    suite = ET.fromstring(xml)
     if suite.tag == "testsuites" and len(suite) == 1:
         suite = suite[0]
-    if suite.tag != "testsuite":
+    if suite.tag != "testsuite" or suite.find(".//testsuite") is not None:
         raise ValueError("unexpected report structure")
     tests, failed, skipped, errors = (
         int(suite.attrib[key]) for key in ("tests", "failures", "skipped", "errors")
     )
-    passed = tests - failed - skipped - errors
-    if min(passed, failed, skipped, errors) < 0 or len(suite.findall("testcase")) != tests:
+    # A failed call can also have a teardown error.
+    passed = max(0, tests - failed - skipped - errors)
+    if min(tests, failed, skipped, errors) < 0 or len(suite.findall("testcase")) != tests:
         raise ValueError("inconsistent counts")
     for tag, count in (("failure", failed), ("skipped", skipped), ("error", errors)):
         if len(suite.findall(f"testcase/{tag}")) != count:
@@ -58,15 +67,35 @@ def run_suite(name: str) -> dict[str, object]:
     try:
         with TemporaryDirectory() as directory:
             report = Path(directory) / "pytest.xml"
-            proc = subprocess.run(
-                [sys.executable, "-B", "-m", "pytest", "--junitxml", str(report), *SUITES[name]],
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "pytest",
+                    "-p",
+                    "no:cacheprovider",
+                    "--junitxml",
+                    str(report),
+                    *SUITES[name],
+                ],
                 cwd=ROOT,
-                env={**os.environ, "PYTEST_ADDOPTS": ""},
-                timeout=TIMEOUT,
+                env={**os.environ, "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1"},
+                start_new_session=True,
                 stdout=sys.stderr,
-                check=False,
             )
-            result["exit_code"] = proc.returncode
+            try:
+                result["exit_code"] = proc.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                # Keep the leader unreaped until escalation to prevent PGID reuse.
+                try:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        time.sleep(1)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                finally:
+                    proc.wait()
+                raise
             counts = parse_report(report)
             result.update(counts)
             result["ok"] = (
@@ -74,7 +103,7 @@ def run_suite(name: str) -> dict[str, object]:
             )
     except subprocess.TimeoutExpired:
         result["reason"] = "timeout"
-    except (OSError, ValueError, KeyError, ET.ParseError, LookupError):
+    except (OSError, ValueError, ET.ParseError, LookupError):
         result["reason"] = "execution failed or invalid JUnit report"
     result["duration_seconds"] = round(time.monotonic() - start, 3)
     return result
@@ -110,7 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             else "\n".join(f"{name}: {', '.join(files)}" for name, files in plan.items())
         )
         return 0
-    results = [run_suite(name) for name in plan]
+    results: list[dict[str, object]] = []
+    for name in plan:
+        results.append(run_suite(name))
+        if results[-1].get("reason") == "timeout":
+            break
     ok = bool(results) and all(item["ok"] for item in results)
     if args.json:
         print(json.dumps({"ok": ok, "suites": results}))
