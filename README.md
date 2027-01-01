@@ -105,7 +105,7 @@ There is no fixed 300-agent limit in SwarmLab.
 | Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
 | Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
 | Six-node Firecracker density run (`Slice 2`) | **Measured, resident guests only** | [300 guests held for 300 s, 360 for 60 s](docs/receipts/2026-12-31/6node-360vm-scale.md), light turns |
-| Firecracker hibernation (`Slice 2`) | **Measured on one node** | [128 logical sessions on 24 resident slots](docs/receipts/2026-12-31/t104-live-hibernation-density.md), 128 thaws, 0 errors, median wake 15.5 s under load. Host side on `main`; the guest helper is not in this repository, and checkpoint hibernation is not switched on across the cluster |
+| Firecracker hibernation (`Slice 2`) | **Measured on one node** | [128 logical sessions on 24 resident slots](docs/receipts/2026-12-31/t104-live-hibernation-density.md), 128 thaws, 0 terminal errors (with temporary capacity refusals retried), median wake 15.5 s under load. Host side on `main`; the guest helper is not in this repository, and checkpoint hibernation is not switched on across the cluster |
 | 600 to 1,000 logical sessions (`Slice 2`) | **Not achieved** | Five of the six nodes use thin pools, which do not support checkpoints yet |
 | GPU serving on SM120 (Blackwell) | **Partial pass** | [41 of 41 requests served](docs/receipts/2026-12-31/gate1-vast-sm120.md) after two overrides; the pinned profile failed to start |
 | LoRA and RL training on a GPU | **Pilot run** | [24 SFT steps and 6 RL updates on one L4](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Held-out loss fell 14.9% on 4 prompts, but the 95% interval includes zero. The RL reward was a filename check, not a verified patch |
@@ -116,7 +116,7 @@ There is no fixed 300-agent limit in SwarmLab.
 
 ### Bare-metal receipts
 
-The [receipts of 2026-12-31](docs/receipts/2026-12-31/README.md) cover the six-node scale run, [hibernation on one node](docs/receipts/2026-12-31/t104-live-hibernation-density.md), the six-wave FP2 Witness climb (2.102728 s to 0.939757 s, and a wave 6b that was noise), a [partial GPU gate](docs/receipts/2026-12-31/gate1-vast-sm120.md), the solo against swarm run and a [small LoRA and RL pilot](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Check them with:
+The [receipts of 2026-12-31](docs/receipts/2026-12-31/README.md) cover the six-node scale run, [hibernation on one node](docs/receipts/2026-12-31/t104-live-hibernation-density.md), the six-wave FP2 Witness climb (2.102728 s Dec 29 baseline to 0.939757 s Dec 31 candidate, unpaired across runs, plus a wave 6b that was noise), a [partial GPU gate](docs/receipts/2026-12-31/gate1-vast-sm120.md), the solo against swarm run and a [small LoRA and RL pilot](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md). Check them with:
 
 ```bash
 uv run python scripts/verify_public_receipts.py

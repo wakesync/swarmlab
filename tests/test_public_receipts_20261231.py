@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import sys
 from collections.abc import Callable
@@ -271,3 +272,72 @@ def test_linked_files_are_public_safe(name: str) -> None:
     text = (ROOT / name).read_text(encoding="utf-8")
     assert scan_public_payload(text) == ()
     assert detect_credential(text) is None
+
+
+def test_extra_top_level_file_and_nested_dir_are_refused(tree: Path) -> None:
+    extra = tree / "notes.txt"
+    extra.write_text("clean text\n", encoding="utf-8")
+    with pytest.raises(verifier.ReceiptError, match="unexpected report files"):
+        verifier.verify(tree)
+    extra.unlink()
+
+    nested = tree / "extra-dir"
+    nested.mkdir()
+    (nested / "child.txt").write_text("clean\n", encoding="utf-8")
+    with pytest.raises(verifier.ReceiptError, match="unexpected report files"):
+        verifier.verify(tree)
+
+
+def test_wrong_entry_types_are_refused(tree: Path) -> None:
+    readme = tree / "README.md"
+    readme.unlink()
+    readme.mkdir()
+    with pytest.raises(verifier.ReceiptError, match="expected a regular file"):
+        verifier.verify(tree)
+
+
+def test_nested_dir_inside_envelopes_is_refused(tree: Path) -> None:
+    nested = tree / "fp2-envelopes" / "nested"
+    nested.mkdir()
+    (nested / "00.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(verifier.ReceiptError, match="unexpected envelope files"):
+        verifier.verify(tree)
+
+
+def test_envelope_replaced_with_directory_is_refused(tree: Path) -> None:
+    env = tree / "fp2-envelopes" / "00-baseline.json"
+    env.unlink()
+    env.mkdir()
+    with pytest.raises(verifier.ReceiptError, match="expected a regular file"):
+        verifier.verify(tree)
+
+
+def test_fifo_and_symlink_are_refused(tree: Path) -> None:
+    link = tree / "link.md"
+    link.symlink_to(tree / "README.md")
+    with pytest.raises(verifier.ReceiptError, match="symlinks are not allowed"):
+        verifier.verify(tree)
+    link.unlink()
+
+    fifo = tree / "pipe.txt"
+    os.mkfifo(fifo)
+    with pytest.raises(verifier.ReceiptError, match="non-regular file not allowed"):
+        verifier.verify(tree)
+
+
+def test_io_file_count_and_byte_limits_are_enforced(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verifier, "MAX_FILES", 2)
+    with pytest.raises(verifier.ReceiptError, match="exceeds 2 files"):
+        verifier.verify(tree)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(verifier, "MAX_FILE_BYTES", 64)
+    with pytest.raises(verifier.ReceiptError, match="exceeds 64 byte limit"):
+        verifier.verify(tree)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(verifier, "MAX_TOTAL_BYTES", 1024)
+    with pytest.raises(verifier.ReceiptError, match="exceeds 1024 bytes"):
+        verifier.verify(tree)

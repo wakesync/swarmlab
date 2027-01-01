@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import stat
 import sys
 from collections.abc import Mapping
 from copy import deepcopy
@@ -33,6 +35,10 @@ from swarmlab.harness._secret_guard import detect_credential
 ROOT: Final = Path(__file__).resolve().parents[1]
 RECEIPTS: Final = ROOT / "docs" / "receipts" / "2026-12-31"
 SCHEMA: Final = "swarmlab.redacted-witness-envelope.v1"
+MAX_FILES: Final = 64
+MAX_ENTRIES: Final = 80
+MAX_FILE_BYTES: Final = 512 * 1024
+MAX_TOTAL_BYTES: Final = 4 * 1024 * 1024
 REPORTS: Final = (
     "6node-360vm-scale.md",
     "README.md",
@@ -117,30 +123,98 @@ def _need(condition: bool, message: str) -> None:
         raise ReceiptError(message)
 
 
+def _read_regular_text(path: Path, label: str, *, max_bytes: int) -> tuple[str, int]:
+    """Read a regular non-symlink file up to ``max_bytes`` without blocking on special files."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        lstat = path.lstat()
+    except OSError as exc:
+        raise ReceiptError(f"{label}: unreadable ({type(exc).__name__})") from None
+    _need(not stat.S_ISLNK(lstat.st_mode), f"{label}: symlinks are not allowed")
+    _need(stat.S_ISREG(lstat.st_mode), f"{label}: expected a regular file")
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ReceiptError(f"{label}: unreadable ({type(exc).__name__})") from None
+    try:
+        st = os.fstat(fd)
+        _need(stat.S_ISREG(st.st_mode), f"{label}: expected a regular file")
+        _need(st.st_size <= max_bytes, f"{label}: file exceeds {max_bytes} byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            _need(total <= max_bytes, f"{label}: file exceeds {max_bytes} byte limit")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    try:
+        return raw.decode("utf-8"), len(raw)
+    except UnicodeDecodeError:
+        raise ReceiptError(f"{label}: invalid UTF-8") from None
+
+
 def _load(path: Path) -> Json:
-    value: object = json.loads(path.read_text(encoding="utf-8"))
+    text, _ = _read_regular_text(path, path.name, max_bytes=MAX_FILE_BYTES)
+    value: object = json.loads(text)
     _need(isinstance(value, dict), f"{path.name}: expected a JSON object")
     return cast(Json, value)
 
 
 def scan_tree(root: Path) -> int:
-    """Scan every file name and content for private data. Return the number of files."""
-    count = 0
-    for path in sorted(root.rglob("*")):
-        name = path.relative_to(root).as_posix()
-        _need(not path.is_symlink(), f"{name}: symlinks are not allowed")
-        if path.is_dir():
-            continue
-        text = path.read_text(encoding="utf-8")
-        findings = [*scan_public_payload(name), *scan_public_payload(text)]
-        if path.suffix == ".json":
-            findings.extend(scan_public_payload(json.loads(text)))
-        rules = sorted({finding.rule for finding in findings})
-        _need(not rules, f"{name}: privacy scan found {', '.join(rules)}")
-        _need(detect_credential(text) is None, f"{name}: possible credential")
-        count += 1
-    _need(count > 0, "no receipts found")
-    return count
+    """Scan every file name and content for private data under strict I/O caps."""
+    try:
+        root_stat = root.lstat()
+    except OSError as exc:
+        raise ReceiptError(f"receipts root unreadable ({type(exc).__name__})") from None
+    _need(not stat.S_ISLNK(root_stat.st_mode), "receipts root cannot be a symlink")
+    _need(stat.S_ISDIR(root_stat.st_mode), "receipts root must be a directory")
+
+    entries_seen = 0
+    files_scanned = 0
+    total_bytes = 0
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        children: list[tuple[str, Path, bool]] = []
+        with os.scandir(current) as it:
+            for entry in it:
+                entries_seen += 1
+                _need(entries_seen <= MAX_ENTRIES, f"receipts tree exceeds {MAX_ENTRIES} entries")
+                child = Path(entry.path)
+                name = child.relative_to(root).as_posix()
+                st = entry.stat(follow_symlinks=False)
+                _need(not stat.S_ISLNK(st.st_mode), f"{name}: symlinks are not allowed")
+                is_dir = stat.S_ISDIR(st.st_mode)
+                _need(is_dir or stat.S_ISREG(st.st_mode), f"{name}: non-regular file not allowed")
+                children.append((name, child, is_dir))
+        children.sort(key=lambda item: item[0])
+        dirs: list[Path] = []
+        for name, child, is_dir in children:
+            if is_dir:
+                findings = scan_public_payload(name)
+                rules = sorted({finding.rule for finding in findings})
+                _need(not rules, f"{name}: privacy scan found {', '.join(rules)}")
+                dirs.append(child)
+                continue
+            files_scanned += 1
+            _need(files_scanned <= MAX_FILES, f"receipts tree exceeds {MAX_FILES} files")
+            text, size = _read_regular_text(child, name, max_bytes=MAX_FILE_BYTES)
+            total_bytes += size
+            _need(total_bytes <= MAX_TOTAL_BYTES, f"receipts tree exceeds {MAX_TOTAL_BYTES} bytes")
+            findings = [*scan_public_payload(name), *scan_public_payload(text)]
+            if child.suffix == ".json":
+                findings.extend(scan_public_payload(json.loads(text)))
+            rules = sorted({finding.rule for finding in findings})
+            _need(not rules, f"{name}: privacy scan found {', '.join(rules)}")
+            _need(detect_credential(text) is None, f"{name}: possible credential")
+        stack.extend(reversed(dirs))
+    _need(files_scanned > 0, "no receipts found")
+    return files_scanned
 
 
 def check_content(name: str, document: Json, candidate: str, key_id: str) -> Json:
@@ -276,10 +350,18 @@ def complete(document: Json, identity: Json, public_key_hex: str) -> Json:
 def verify(root: Path, identity_file: Path | None = None) -> Report:
     """Run every check on the receipts under ``root``."""
     files = scan_tree(root)
-    _need({path.name for path in root.glob("*.md")} == set(REPORTS), "unexpected report files")
+    top_entries = {path.name: path for path in root.iterdir()}
+    expected_top = set(REPORTS) | {"fp2-envelopes"}
+    _need(top_entries.keys() == expected_top, "unexpected report files")
+    for name in REPORTS:
+        _need(stat.S_ISREG(top_entries[name].lstat().st_mode), f"{name}: expected a regular file")
     expected = expected_envelopes()
-    folder = root / "fp2-envelopes"
-    _need({path.name for path in folder.iterdir()} == expected.keys(), "unexpected envelope files")
+    folder = top_entries["fp2-envelopes"]
+    _need(stat.S_ISDIR(folder.lstat().st_mode), "fp2-envelopes: expected a directory")
+    env_entries = {path.name: path for path in folder.iterdir()}
+    _need(env_entries.keys() == expected.keys(), "unexpected envelope files")
+    for name, path in env_entries.items():
+        _need(stat.S_ISREG(path.lstat().st_mode), f"fp2-envelopes/{name}: expected a regular file")
     documents = {name: _load(folder / name) for name in expected}
     benches = {name: check_content(name, documents[name], *expected[name]) for name in expected}
     nonces = {document["envelope"]["request_nonce"] for document in documents.values()}
