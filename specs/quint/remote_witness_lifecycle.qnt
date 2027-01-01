@@ -1,8 +1,10 @@
 // covered_files: src/swarmlab/core/remote_witness.py, src/swarmlab/harness/live_agent.py
-// last_checked_digest: 723f2022374810c8a81c440d06135cc7c5c8a7f5b0fe4bb750e12a551203eac2
-// verify_with_remote_witness in live_agent takes its transitions from the reducer.
-// How it maps replies to events is tested, not modeled. worker_daemon is not
-// covered. One gated request
+// last_checked_digest: fc8c451d103742e554c68d405863695916dfd30cc65eaa1581948d1fb2c1bc99
+// verify_with_remote_witness in live_agent checks the reducer's phase before the
+// primary, a failover, every hostile command and a PASS, and bounds evidence by
+// level and eligible. Tested, not modeled: how it maps replies to events, retry
+// conditions, and the cap for a witness on the session host after the exchange.
+// debug is the same-node override. worker_daemon is not covered. One gated request
 // with 0 to 3 Surface C commands, chosen at the start. The reducer only compares
 // held with required; Python tests step it with larger counts, this model does not.
 // Busy may repeat without limit: deadline and witness supply stay outside, so

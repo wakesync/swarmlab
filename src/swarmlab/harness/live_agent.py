@@ -4211,8 +4211,10 @@ def verify_with_remote_witness(
     may run on the work daemon, but the receipt is capped at ``LIMITED`` with
     ``security_acceptance=False``.
 
-    :mod:`swarmlab.core.remote_witness` decides phase, failover, hostile progress, evidence
-    ceiling and eligibility. A transition it refuses never leads to a PASS or a signature.
+    :mod:`swarmlab.core.remote_witness` holds the phase. The primary, a failover and every
+    hostile replay start only in the phase it returned, a PASS needs its receipt phase, and
+    its level and eligibility bound the evidence. Retry conditions, the deadline, verdicts and
+    the cap for a witness on the session host are decided here.
     """
     shape = shape or VMShape()
     decision = gate.inspect(problem, attempt.patch_diff)
@@ -4237,9 +4239,10 @@ def verify_with_remote_witness(
     local_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
     replay = Replay(required=len(hostile))
 
-    def step(event: str) -> None:
+    def step(event: str) -> str:
         nonlocal replay
         replay = advance(replay, event)
+        return replay.phase
 
     def attest(
         result: RemoteVerifyResult,
@@ -4349,10 +4352,10 @@ def verify_with_remote_witness(
                         parse_mode=problem.verifier.parse_mode,
                         hostile_set_sha256=hostile_set,
                     )
-                    capped = allow_same_node_witness or (
-                        session_host is not None and is_same_host(preflight.node, session_host)
-                    )
-                    step("debug" if capped else "ready")
+                    # A shared host is capped after the exchange: no name lookup may
+                    # delay or fail the request here.
+                    if step("debug" if allow_same_node_witness else "ready") != "primary":
+                        raise ValueError("replay may not send its primary")
                     primary = witness_rpc(
                         cancelled,
                         _invoke_verify_rpc,
@@ -4382,9 +4385,10 @@ def verify_with_remote_witness(
                         raise
                     if cancelled and cancelled():
                         raise ReplayDeferred from exc
+                    if step("busy") != "health" or not replay.spare:
+                        raise
                     reservation.host = reservation.daemon_id = reservation.pubkey_hex = None
                     reservation.failed = False
-                    step("busy")
                     witness = reservation.retry(deadline)
             attestation_error = attest(
                 primary,
@@ -4428,7 +4432,9 @@ def verify_with_remote_witness(
                     weak = primary.security_acceptance is not True
                     unsigned = primary.signature_hex is None
                     step("weak" if weak else "unsigned" if unsigned else "ok")
-                for command in hostile if replay.phase == "hostile" else ():
+                for command in hostile if vacuous is None else ():
+                    if replay.phase != "hostile":
+                        raise ValueError("replay may not send a hostile command")
                     hostile_runs += 1
                     mutant_params = _VerifyCallParams(
                         request_nonce=_fresh_request_nonce(local_nonces),

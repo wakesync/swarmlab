@@ -1,18 +1,22 @@
 """Transitions of one remote witness replay, used by verify_with_remote_witness.
 
-harness.live_agent takes phase, failover, hostile progress, evidence ceiling and
-eligibility from here. Requests, signature checks, verdicts, texts and the deadline
-stay there. cluster.worker_daemon does not use this reducer.
+harness.live_agent reports each observation as an event and checks the returned
+phase before the primary, a failover, every hostile command and a PASS. Level and
+eligible bound the evidence. Retry conditions, the deadline, signature checks,
+verdicts and texts stay there, and so does the cap for a witness on the session
+host: it is applied after the exchange, so level and eligible can be higher than
+the receipt. cluster.worker_daemon does not use this reducer.
+
 Start after static admission with required set to the number of hostile commands.
 Health summarizes reservation identity, key and jail checks. Busy means retryable
 transport with budget and a retry callback. It may repeat: the caller's deadline
 and its supply of witnesses bound failover, so nothing here promises termination.
-Expired is losing that budget during spare health. Debug caps only the witness it
-describes, and a spare is judged anew. Transport is any other worker error; failed
-is a replay without a usable result, in health a malformed reply. Cancel yields no
-receipt. Identity includes base, patch, environment and command. Signature covers
-both Ed25519 checks; unsigned is optional mode only, with consistent signing on
-subsequent calls.
+Expired is losing that budget during spare health. Debug is the same-node override:
+it caps only the witness it describes, and a spare is judged anew. Transport is any
+other worker error; failed is a replay without a usable result, in health a
+malformed reply. Cancel yields no receipt. Identity includes base, patch,
+environment and command. Signature covers both Ed25519 checks; unsigned is optional
+mode only, with consistent signing on subsequent calls.
 Mirror compares each staged tree to the problem pin. WrongParent includes
 hostile set or parent nonce mismatch. Serial numbers abstract distinct accepted
 requests, not entropy or a persistent nonce cache. Receipt trust is evaluated

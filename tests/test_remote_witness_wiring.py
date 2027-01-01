@@ -24,6 +24,7 @@ from swarmlab.contracts import Attempt, EvidenceLevel, ProblemSpec, Verification
 from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.contracts.models import verify_receipt_signature
 from swarmlab.core.remote_witness import Replay, advance
+from swarmlab.harness import host_identity
 from swarmlab.harness import live_agent as live
 from test_fp2_packs import attempt as fp2_attempt
 from test_fp2_packs import real_output_text
@@ -56,6 +57,8 @@ class Host:
     name: str | None = None
     signed: bool = True
     accepted: bool = True
+    # Time between the return of a health call and the next line of the caller.
+    stall_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,9 @@ class Case:
     retry: bool = True
     options: dict[str, object] = field(default_factory=dict[str, object])
     bound: dict[str, object] = field(default_factory=dict[str, object])
+    # The local host name is not cached yet, and looking it up fails or takes a cancel.
+    lookup_error: Exception | None = None
+    lookup_cancels: bool = False
     # Cancel at this clock reading, which is between a failed request and its failover.
     cancel_at_reading: int = 0
 
@@ -88,6 +94,8 @@ class World:
     seen: set[str] = field(default_factory=set[str])
     readings: int = 0
     cancel_at_reading: int = 0
+    # Requests already sent at each lookup of the local host name.
+    lookups: list[int] = field(default_factory=list[int])
 
     def clock(self) -> float:
         self.readings += 1
@@ -249,6 +257,22 @@ def run(
     if case.retry:
         reservation.retry = retry
 
+    def lookup() -> str:
+        world.lookups.append(len(world.log))
+        world.cancelled |= case.lookup_cancels
+        if case.lookup_error is not None:
+            raise case.lookup_error
+        return "coordinator"
+
+    wire = live.witness_rpc
+
+    def rpc(
+        stop: Callable[[], bool] | None, call: Callable[..., Any], *args: Any, **kw: Any
+    ) -> Any:
+        reply = wire(stop, call, *args, **kw)
+        world.now += sum(d.host.stall_s for d in daemons if call == d.health)
+        return reply
+
     def record(state: Replay, event: str) -> Replay:
         world.events.append(event)
         return step(state, event)
@@ -271,7 +295,10 @@ def run(
         patch.object(live, "datetime", SimpleNamespace(now=_now)),
         patch.object(live, "secrets", SimpleNamespace(token_hex=world.token)),
         patch.object(live, "advance", record),
+        patch.object(live, "witness_rpc", rpc),
+        patch.object(host_identity, "socket", SimpleNamespace(gethostname=lookup, getfqdn=lookup)),
     ):
+        host_identity._own_names.cache_clear()
         try:
             result = load()(
                 problem,
@@ -286,6 +313,8 @@ def run(
             )
         except Exception as exc:
             raised = exc
+        finally:
+            host_identity._own_names.cache_clear()
     return Outcome(world, reservation, result, raised)
 
 
@@ -342,20 +371,79 @@ CASES: dict[str, Case] = {
         transport=True,
     ),
     "capped-then-independent": Case(
-        "debug busy ready ok ok ok trusted",
+        "ready busy ready ok ok ok trusted",
         "a.health a.primary retry b.health b.primary b.hostile b.hostile",
         (Host((busy(),), name="work-host"), Host()),
         ORACLE,
         options=SHARED,
     ),
     "independent-then-capped": Case(
-        "ready busy debug ok ok ok trusted",
+        "ready busy ready ok ok ok trusted",
         "a.health a.primary retry b.health b.primary b.hostile b.hostile",
         (LATE, Host(name="work-host")),
         "pass LIMITED",
         options=SHARED,
     ),
     "same-node": Case("debug ok ok ok trusted", PASS_2, want="pass LIMITED", options=SAME),
+    "same-host": Case(
+        "ready ok ok ok trusted",
+        PASS_2,
+        (Host(name="work-host"),),
+        "pass LIMITED",
+        options=SHARED,
+    ),
+    "same-host-unsigned": Case(
+        "ready unsigned ok ok trusted",
+        PASS_2,
+        (Host(name="work-host", signed=False),),
+        "pass LIMITED",
+        options=SHARED,
+    ),
+    "same-host-reused-run": Case(
+        "ready ok ok ok tampered",
+        PASS_2,
+        (Host((Reply(), Reply({"run_id": "a-1"})), name="work-host"),),
+        reason="invalid signed hostile proof",
+        options=SHARED,
+    ),
+    "cold-lookup-oserror": Case(
+        "ready transport",
+        "a.health a.primary",
+        (LATE,),
+        reason="witness transport error",
+        failed=True,
+        transport=True,
+        retry=False,
+        options=SHARED,
+        lookup_error=OSError("resolver"),
+    ),
+    "cold-lookup-unicode-error": Case(
+        "ready transport",
+        "a.health a.primary",
+        (LATE,),
+        reason="witness transport error",
+        failed=True,
+        transport=True,
+        retry=False,
+        options=SHARED,
+        lookup_error=UnicodeError("label too long"),
+    ),
+    "cold-lookup-cancelled": Case(
+        "ready ok ok ok trusted", PASS_2, want=ORACLE, options=SHARED, lookup_cancels=True
+    ),
+    "cold-lookup-fails-after-exchange": Case(
+        "ready ok ok ok",
+        PASS_2,
+        want="OSError",
+        options=SHARED,
+        lookup_error=OSError("resolver"),
+    ),
+    "expired-after-spare-health": Case(
+        "busy expired",
+        "a.health retry b.health",
+        (DOWN, Host(stall_s=31)),
+        reason="witness attestation rejected: replay deadline exceeded",
+    ),
     "expired-in-spare-health": Case(
         "busy expired",
         "a.health retry b.health",
@@ -435,27 +523,29 @@ CASES: dict[str, Case] = {
     "work-host": Case(
         "changed", "a.health", (Host(name="work-host"),), reason="matches work session host"
     ),
-    "cancel-health": Case("cancel", "a.health", (Host(health=Reply(cancel=True)),), "deferred"),
+    "cancel-health": Case(
+        "cancel", "a.health", (Host(health=Reply(cancel=True)),), "ReplayDeferred"
+    ),
     "cancel-before-failover": Case(
-        "cancel", "a.health", (DOWN, Host()), "deferred", cancel_at_reading=2
+        "cancel", "a.health", (DOWN, Host()), "ReplayDeferred", cancel_at_reading=2
     ),
     "cancel-before-failover-from-primary": Case(
-        "ready cancel", "a.health a.primary", (LATE, Host()), "deferred", cancel_at_reading=2
+        "ready cancel", "a.health a.primary", (LATE, Host()), "ReplayDeferred", cancel_at_reading=2
     ),
     "cancel-spare-health": Case(
         "busy cancel",
         "a.health retry b.health",
         (DOWN, Host(health=Reply(cancel=True))),
-        "deferred",
+        "ReplayDeferred",
     ),
     "cancel-primary": Case(
-        "ready cancel", "a.health a.primary", (Host((Reply(cancel=True),)),), "deferred"
+        "ready cancel", "a.health a.primary", (Host((Reply(cancel=True),)),), "ReplayDeferred"
     ),
     "cancel-hostile": Case(
         "ready ok cancel",
         "a.health a.primary a.hostile",
         (Host((Reply(), Reply(cancel=True))),),
-        "deferred",
+        "ReplayDeferred",
     ),
     "primary-status": Case(
         "ready transport",
@@ -671,12 +761,17 @@ def test_events_requests_and_receipt(name: str) -> None:
     assert " ".join(out.world.log) == case.calls
     assert " ".join(out.world.events) == case.events.strip()
     assert out.reservation.failed is case.failed
-    if case.want == "deferred":
-        assert isinstance(out.raised, live.ReplayDeferred) and out.result is None
+    if case.options == SHARED:
+        # The override compares hosts only once no further request can follow.
+        assert set(out.world.lookups) <= {len(out.world.log)}
+    if out.result is None:
+        assert type(out.raised).__name__ == case.want
         return
-    assert out.raised is None and out.result is not None
     receipt, trace = out.result
     assert summary(receipt) == case.want
+    assert live.is_eligible_receipt(
+        receipt, EvidenceLevel.VERIFIED_ORACLE, trusted_witness_pubkeys=(KEY,), require_signed=True
+    ) is (case.want == ORACLE)
     assert case.reason is None or case.reason in (receipt.failure_reason or "")
     assert (trace.transport_error is not None) is case.transport
     assert trace.hostile_runs == case.calls.count("hostile")
@@ -686,33 +781,40 @@ def test_events_requests_and_receipt(name: str) -> None:
 
 # A defect in the host is simulated by changing what one step tells the reducer. The
 # replies stay those of a full PASS, so without the reducer each run would publish it.
-# The last field is the exact ending: an error receipt, a cap, or no receipt at all.
-ILLEGAL: dict[str, tuple[int, str, str]] = {
-    "hostile reply before the primary": (0, "ok", "error UNTESTED"),
-    "hostile reply after the last one": (4, "ok", "ValueError"),
-    "retry after the primary verdict": (2, "busy", "error UNTESTED"),
-    "deadline passed": (1, "lateBusy", "error UNTESTED"),
-    "replayed nonce": (2, "replay", "error UNTESTED"),
-    "wrong parent": (2, "wrongParent", "error UNTESTED"),
-    "accepted mutant counted": (3, "accepted", "error UNTESTED"),
-    "oracle level without signature": (1, "unsigned", "pass LIMITED"),
-    "oracle level without independence": (0, "debug", "pass LIMITED"),
-    "oracle level without jail": (1, "weak", "pass LIMITED"),
-    "eligible after a tampered draft": (4, "tampered", "RuntimeError"),
+# Then the exact ending, which is an error receipt, a cap, or no receipt at all, and
+# every request sent: a replay that has ended sends nothing more.
+ILLEGAL: dict[str, tuple[int, str, str, str]] = {
+    "changed witness": (0, "changed", "error UNTESTED", "a.health"),
+    "retry before the primary": (0, "busy", "error UNTESTED", "a.health"),
+    "hostile reply before the primary": (0, "ok", "error UNTESTED", "a.health"),
+    "hostile reply after the last one": (4, "ok", "ValueError", PASS_2),
+    "retry after the primary verdict": (2, "busy", "error UNTESTED", PASS_2[:-10]),
+    "deadline passed": (1, "lateBusy", "error UNTESTED", "a.health a.primary"),
+    "replayed nonce": (2, "replay", "error UNTESTED", PASS_2[:-10]),
+    "wrong parent": (2, "wrongParent", "error UNTESTED", PASS_2[:-10]),
+    "accepted mutant counted": (3, "accepted", "error UNTESTED", PASS_2),
+    "oracle level without signature": (1, "unsigned", "pass LIMITED", PASS_2),
+    "oracle level without independence": (0, "debug", "pass LIMITED", PASS_2),
+    "oracle level without jail": (1, "weak", "pass LIMITED", PASS_2),
+    "eligible after a tampered draft": (4, "tampered", "RuntimeError", PASS_2),
 }
+
+
+def substitute(index: int, event: str) -> Callable[[Replay, str], Replay]:
+    """The real reducer, except that step ``index`` reports ``event``."""
+    planned = iter(range(index + 1))
+
+    def defect(state: Replay, expected: str) -> Replay:
+        return advance(state, event if next(planned, None) == index else expected)
+
+    return defect
 
 
 @pytest.mark.parametrize("name", ILLEGAL)
 def test_reducer_blocks_illegal_transition(name: str) -> None:
-    index, event, ending = ILLEGAL[name]
-    calls = 0
-
-    def defect(state: Replay, planned: str) -> Replay:
-        nonlocal calls
-        calls += 1
-        return advance(state, event if calls == index + 1 else planned)
-
-    out = run(CASES["oracle"], defect)
+    index, event, ending, calls = ILLEGAL[name]
+    out = run(CASES["oracle"], substitute(index, event))
+    assert " ".join(out.world.log) == calls
     if out.result is None:
         assert type(out.raised).__name__ == ending
         return
@@ -723,6 +825,20 @@ def test_reducer_blocks_illegal_transition(name: str) -> None:
     )
     if ending.startswith("error"):
         assert receipt.signature_hex is None and receipt.metric_value is None
+
+
+@pytest.mark.parametrize(
+    ("first", "index", "calls"), [(DOWN, 0, "a.health"), (LATE, 1, "a.health a.primary")]
+)
+def test_refused_failover_keeps_the_reservation(first: Host, index: int, calls: str) -> None:
+    bound: dict[str, object] = {"host": "host-a", "daemon_id": "a" * 8, "pubkey_hex": KEY}
+    out = run(Case("", "", (first, Host()), bound=bound), substitute(index, "transport"))
+    assert " ".join(out.world.log) == calls
+    held = out.reservation
+    assert (held.host, held.daemon_id, held.pubkey_hex) == ("host-a", "a" * 8, KEY)
+    assert held.failed and out.result is not None
+    assert summary(out.result[0]) == "error UNTESTED"
+    assert out.result[1].transport_error == "busy"
 
 
 def test_unsigned_replies_do_not_bind_the_parent_and_stay_limited() -> None:
