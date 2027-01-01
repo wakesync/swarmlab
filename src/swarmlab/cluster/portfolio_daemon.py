@@ -12,8 +12,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
-from fractions import Fraction
-from heapq import heapify, heappop, heappush
 from pathlib import Path
 from threading import BoundedSemaphore, Event, Lock, Thread
 from typing import Any, cast
@@ -660,38 +658,17 @@ def _longest(values: Iterable[str]) -> str:
 def _split_room(
     plan: AllocationPlan, hills: Mapping[str, HillSpec], headroom: PoolHeadroom, room: int
 ) -> PoolHeadroom:
-    """Share ``room`` between the tiers by what ``plan`` gave each hill.
+    """Report the tier split after the allocator shared the total reservation limit.
 
-    Like the allocator, this serves minimums in score order, then the rest in proportion to
-    score. A tier without demand gets nothing.
+    This is accounting only: the same midpoint order and eligible groups as
+    in normal ticks have already decided every grant. Assign flexible slots
+    to OSS first, leaving enough room for every fixed frontier grant.
     """
-    ranked = sorted(
-        (-Fraction(hill.score_numerator, hill.score_denominator), hill_id)
-        for hill_id, hill in hills.items()
-        if plan.slots_by_hill[hill_id]
+    fixed_frontier = sum(
+        n for k, n in plan.slots_by_hill.items() if hills[k].inference_tier == "frontier"
     )
-    taken: Counter[str] = Counter()
-    left = room
-    queue: list[tuple[Fraction, str, int]] = []
-    unmet: dict[str, int] = {}
-    for rank, hill_id in ranked:
-        hill = hills[hill_id]
-        first = min(plan.slots_by_hill[hill_id], hill.remaining_min_slots, left)
-        taken[hill.inference_tier] += first
-        left -= first
-        unmet[hill_id] = plan.slots_by_hill[hill_id] - first
-        if unmet[hill_id]:
-            queue.append((rank, hill_id, 1))
-    heapify(queue)
-    while left and queue:
-        rank, hill_id, share = heappop(queue)
-        taken[hills[hill_id].inference_tier] += 1
-        left -= 1
-        unmet[hill_id] -= 1
-        if unmet[hill_id]:
-            heappush(queue, (rank * share / (share + 1), hill_id, share + 1))
-    oss = min(headroom.oss_slots, taken["oss"] + taken["any"])
-    return PoolHeadroom(room - left - oss, oss)
+    oss = min(headroom.oss_slots, room - fixed_frontier)
+    return PoolHeadroom(room - oss, oss)
 
 
 class PortfolioSupervisor:
@@ -1250,10 +1227,14 @@ class PortfolioSupervisor:
                     self._hills.values(), workers, effective_headroom, credit=self._credit
                 )
                 if plan.total_allocated > room:
-                    effective_headroom = _split_room(plan, self._hills, effective_headroom, room)
                     plan = allocate_portfolio(
-                        self._hills.values(), workers, effective_headroom, credit=self._credit
+                        self._hills.values(),
+                        workers,
+                        effective_headroom,
+                        credit=self._credit,
+                        total_limit=room,
                     )
+                    effective_headroom = _split_room(plan, self._hills, effective_headroom, room)
                 # Reserve the batch before dropping the state lock for external calls.
                 self._tick_seq += 1
                 tick_num = self._tick_seq

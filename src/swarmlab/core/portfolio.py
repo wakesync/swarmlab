@@ -688,9 +688,13 @@ def allocate_portfolio(
     headroom: PoolHeadroom,
     *,
     credit: Mapping[str, int] | None = None,
+    total_limit: int | None = None,
     placement_strategy: Literal["spread", "pack"] = "spread",
 ) -> AllocationPlan:
     """Deterministically allocate new rollout slots across active hills.
+
+    ``total_limit`` optionally caps combined headroom (e.g. daemon reservation
+    space) without choosing which inference tier must give up the excess.
 
     1. Excludes unhealthy, draining, and witness-only workers.
     2. Skips manual pauses, stalled hills and open infrastructure circuits.
@@ -783,7 +787,11 @@ def allocate_portfolio(
     total_cap = frontier_cap + oss_cap
     frontier_used = 0
     oss_used = 0
-    any_used = 0
+    # Virtual flexible reservations reduce only the total Hall bound. Both
+    # tiers can still contend, including for the final tracked reservation.
+    any_used = (
+        0 if total_limit is None else max(0, total_cap - _require_int(total_limit, "total_limit"))
+    )
 
     # Phase 1: satisfy remaining min_slots in effective-score descending order.
     for hill in active_hills:

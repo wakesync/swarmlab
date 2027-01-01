@@ -1310,8 +1310,13 @@ def test_split_room_charges_only_final_competitors(
     monkeypatch.setattr(daemon_mod, "MAX_TRACKED_SLOTS", 1)
     result = sup.tick(2, headroom=ROOM)
     assert result.headroom == PoolHeadroom(1, 0)
-    assert not result.plan.credit_groups
-    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {}
+    # Both tiers competed for the one reservation. The discarded two-grant
+    # plan would instead have left both balances at zero.
+    assert result.plan.credit_grants == ("a",)
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "a": -50_000_000_000,
+        "b": 50_000_000_000,
+    }
 
 
 def dispatch_trace(sup: PortfolioSupervisor, count: int, room: PoolHeadroom) -> list[str]:
@@ -1393,3 +1398,14 @@ def test_credit_never_blocks_admission_dispatch_or_save(
         assert "fair_credit" not in saved and saved["note"] == extra["note"]
         assert PortfolioSupervisor(registry(), noop).load_state(path) == 24
     assert len(json.loads(sup.save_state(path).read_text())["fair_credit"]) == 24
+
+
+def test_last_reservation_rotates_across_disjoint_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
+    workers = registry()
+    workers.register(WorkerRecord("g", "http://g", "gpu", max_slots=1), now=1)
+    sup = PortfolioSupervisor(workers, noop)
+    sup.register_hill(HillSpec("a", "a", "cpu", priority=51, inference_tier="frontier"))
+    sup.register_hill(HillSpec("b", "b", "gpu", priority=49, inference_tier="oss"))
+    monkeypatch.setattr(daemon_mod, "MAX_TRACKED_SLOTS", 1)
+    trace = dispatch_trace(sup, 400, ROOM)
+    assert [trace.count(k) for k in "ab"] == [204, 196]
