@@ -40,9 +40,40 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+SNAPSHOTS = "snapshot_tiers_lifecycle"
 MAP_ELITES = "map_elites_archive"
 REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    SNAPSHOTS: (
+        (
+            "inv_capacity",
+            "inv_private_quota",
+            "inv_device_reserve",
+            "inv_lease_count",
+            "inv_reader_files",
+            "inv_pins",
+            "inv_committed_files",
+            "inv_fenced_base",
+            "inv_eviction_helps",
+            "inv_no_silent_loss",
+            "inv_recovered",
+        ),
+        (
+            "evictedToFit",
+            "evictedToMove",
+            "demoted",
+            "staleCopy",
+            "deltaPublished",
+            "crashedMidDelete",
+            "crashedMidMove",
+            "crashedMidEviction",
+            "recoveredLive",
+            "hollowFence",
+            "fencedWhileWriting",
+            "removalRetried",
+            "rowLeftBehind",
+        ),
+    ),
     "portfolio_allocation": (
         (
             "inv_worker_room",
@@ -696,6 +727,21 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    (SNAPSHOTS, "overcommit", 35, "inv_capacity"),
+    (SNAPSHOTS, "overdraw", 35, "inv_private_quota"),
+    (SNAPSHOTS, "overfill", 35, "inv_device_reserve"),
+    (SNAPSHOTS, "keepCount", 35, "inv_lease_count"),
+    (SNAPSHOTS, "moveRead", 35, "inv_reader_files"),
+    (SNAPSHOTS, "pull", 35, "inv_pins"),
+    (SNAPSHOTS, "undoBlind", 35, "inv_reader_files"),
+    (SNAPSHOTS, "commitFirst", 35, "inv_committed_files"),
+    (SNAPSHOTS, "eraseFirst", 35, "inv_committed_files"),
+    (SNAPSHOTS, "admitFenced", 35, "inv_fenced_base"),
+    (SNAPSHOTS, "publishFenced", 35, "inv_fenced_base"),
+    (SNAPSHOTS, "greedy", 35, "inv_eviction_helps"),
+    (SNAPSHOTS, "dropMove", 35, "inv_no_silent_loss"),
+    (SNAPSHOTS, "sweepNames", 35, "inv_recovered"),
+    (SNAPSHOTS, "keepMarked", 35, "inv_recovered"),
     ("portfolio_allocation", "overbook", 35, "inv_worker_room"),
     ("portfolio_allocation", "overfill", 35, "inv_hill_max"),
     ("portfolio_allocation", "crossTier", 35, "inv_inference"),

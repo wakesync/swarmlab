@@ -26,8 +26,10 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+SNAPSHOTS = "snapshot_tiers_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    SNAPSHOTS,
     "portfolio_allocation",
     "gpu_slot_pool_lifecycle",
     "referee_two_gate",
@@ -101,6 +103,21 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        f"PASS counterexample {SNAPSHOTS} inv_capacity step=overcommit seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_private_quota step=overdraw seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_device_reserve step=overfill seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_lease_count step=keepCount seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_reader_files step=moveRead seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_pins step=pull seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_reader_files step=undoBlind seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_committed_files step=commitFirst seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_committed_files step=eraseFirst seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_fenced_base step=admitFenced seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_fenced_base step=publishFenced seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_eviction_helps step=greedy seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_no_silent_loss step=dropMove seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_recovered step=sweepNames seed=35 exit=1",
+        f"PASS counterexample {SNAPSHOTS} inv_recovered step=keepMarked seed=35 exit=1",
         "PASS counterexample portfolio_allocation inv_worker_room step=overbook seed=35 exit=1",
         "PASS counterexample portfolio_allocation inv_hill_max step=overfill seed=35 exit=1",
         "PASS counterexample portfolio_allocation inv_inference step=crossTier seed=35 exit=1",
