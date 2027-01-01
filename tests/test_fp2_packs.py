@@ -1947,6 +1947,84 @@ def test_clock_unrelated_names(edit: str) -> None:
     assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
 
 
+_SHADOWED = "fn sample() { Instant::now(); }\nfn main() {\nsample();\nwork();\n}"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "let main = 1; consume(main);",
+        "let r#main = 1; consume(r#main);",
+        "let main: usize = 1; consume(&main);",
+        "let mut main = 0; main += 1; consume(main);",
+        "let main = size(); if main > 0 { consume(main); }",
+        "let main = 1; let main = main + 1; consume(main);",
+        "let main = 1; { let main = 2; consume(main); } consume(main);",
+        "let main = 1; let next = || main + 1; consume(next());",
+        "let sample = 1; consume(Pair { sample });",
+    ],
+)
+def test_clock_local_reads(edit: str) -> None:
+    after = _SHADOWED.replace("work();", edit)
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", _SHADOWED, after)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        # Out of scope, or not in scope yet.
+        "{ let sample = 1; } sample();",
+        "sample(); let sample = 1;",
+        "let sample = sample();",
+        "let sample = { sample(); 1 };",
+        # The local itself carries the timer.
+        "let sample = sample; sample();",
+        "let main = sample; main();",
+        "let main = || Instant::now(); main();",
+        "let main = { let f = sample; f }; main();",
+        "let sample = 1; { let sample = || Instant::now(); sample(); }",
+        "let mut sample = noop; sample = crate::sample; sample();",
+        # Paths, items and macros do not read the local.
+        "let sample = 1; self::sample();",
+        "let sample = 1; fn inner() { sample(); }",
+        "let sample = 1; { sample(); use crate::sample; }",
+        "let sample = 1; { import!(); sample(); }",
+        "let sample = 1; { crate::import!(); sample(); }",
+        "let sample = 1; call!(sample);",
+        "discard! { let sample = 1; sample(); }",
+        # The binding may not exist, or may be replaced.
+        "#[cfg(any())] let sample = 1; sample();",
+        "let sample = 1; let (sample, _) = pair; sample();",
+        "let sample = 1; if let Some(sample) = timer { sample(); }",
+        "let sample = 1; let run = |sample: fn()| sample();",
+        "let sample = 1; let run = |n: [u8; 2], sample: fn()| { sample(); };",
+        "let sample = 1; match timer { Pair { sample } => sample(), }",
+        "let sample = 1; match timer { A => { work(); } Some(sample) if ok => sample(), }",
+        "let sample = 1; for sample in timers { sample(); }",
+        "let sample = 1; bind!(sample); sample();",
+    ],
+)
+def test_clock_shadowing_keeps_timer_checks(edit: str) -> None:
+    after = _SHADOWED.replace("work();", edit)
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", _SHADOWED, after)
+
+
+@pytest.mark.parametrize("setup", ["let jobs = [sample];", "let (jobs, n) = ([sample], 1);"])
+def test_clock_local_keeps_copied_timer(setup: str) -> None:
+    before = _SHADOWED.replace("sample();\nwork", f"{setup}\nwork")
+    after = before.replace("work();", "let main = jobs[0]; main();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+def test_clock_local_growth() -> None:
+    def scan(n: int) -> None:
+        lets = "let main = 1; { consume(main); }\n" * n
+        source = f"fn main() {{ Instant::now();\n{lets}}}"
+        assert _clock_sites(_RustView(source)).total() == 2
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
+
+
 def test_clock_chain_growth() -> None:
     def scan(n: int) -> None:
         source = "".join(f"fn f{i}() {{ f{i + 1}(); }}\n" for i in range(n))

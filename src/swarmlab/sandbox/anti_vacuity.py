@@ -2082,6 +2082,147 @@ _CLOCK_NO_ARGS = re.compile(r"\(\s*(?:&\s*(?:'\w+\s*)?)?(?:mut\s+)?self\s*+(?:,\
 _CLOCK_ALIAS = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*+(?=(?:&\s*)?\w+(?:\s*::\s*\w+)*\s*;)")
 
 
+_ITEM_WORDS = frozenset(
+    ("fn", "const", "static", "use", "mod", "impl", "trait", "struct", "enum", "union", "type")
+) | {"extern", "macro", "macro_rules"}
+# A mutable local could later hold a function, unless it starts as one of these.
+_SCALAR_INIT = re.compile(r"-?(?:\d\w*(?:\.\d\w*)?|true|false);")
+
+
+@dataclass
+class _LocalScope:
+    floor: int = -1  # Locals declared at or before this token are out of reach.
+    base: int = -1
+    macro: bool = False
+    flow: str = ""  # The local whose initializer contains the current token.
+    outer: str = ""
+    name: str = ""
+    declared: int = -1
+    arm: int = 0
+    saved: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+
+
+def _clock_barriers(tokens: list[str]) -> set[int]:
+    """Delimiters that directly hold an item, or a macro that could expand to one.
+
+    Items are visible throughout their block, so they can shadow an outer local
+    even before the line that declares them.
+    """
+    barriers: set[int] = set()
+    stack = [-1]
+    head = ""  # The token before the current path.
+    for i, word in enumerate(tokens[:-4]):
+        if _WORD.fullmatch(word) and tokens[i - 1] != "::":
+            head = tokens[i - 1]
+        if word in _ITEM_WORDS or (word == "!" and head in ("", "{", "}", ";", "]")):
+            barriers.add(stack[-1])
+        if word in _MATCH_CLOSE:
+            stack.append(i)
+        elif word in _CLOSERS:
+            stack.pop()
+    return barriers
+
+
+def _clock_stop(tokens: list[str], start: int, stops: tuple[str, ...]) -> int:
+    """First of ``stops`` at this nesting level, or where the statement or group ends."""
+    depth = 0
+    for j in range(start, len(tokens) - 4):
+        word = tokens[j]
+        if not depth and (word in stops or word == ";" or word in _CLOSERS):
+            return j
+        depth += (word in _MATCH_CLOSE) - (word in _CLOSERS)
+    return len(tokens) - 4
+
+
+def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], list[str]]:
+    """Resolve plain reads to simple ``let`` bindings by lexical scope.
+
+    Returns the local read at each token, the local whose initializer holds each
+    token, and the locals copied from a pattern binding of unknown value. A local
+    starts after its statement, so its initializer still sees the outer name. A
+    name that any pattern, parameter or macro in the file may also bind stays
+    unresolved, which keeps the stricter check by name.
+    """
+    reads: dict[int, str] = {}
+    flows: dict[int, str] = {}
+    visible: dict[str, int] = {}
+    ambiguous: set[str] = set()
+    in_macros: set[str] = set()
+    barriers = _clock_barriers(tokens)
+    scope = _LocalScope()
+    stack: list[_LocalScope] = []
+    for i, word in enumerate(tokens[:-4]):
+        prev, nxt = tokens[i - 1], tokens[i + 1]
+        if scope.flow:
+            flows[i] = scope.flow
+        if word == "let":
+            end = _clock_stop(tokens, i + 1, ("=", "let"))
+            at = i + 1 + (nxt == "mut")
+            if (
+                not scope.macro
+                and prev in ("{", "}", ";")  # Not conditional and not behind an attribute.
+                and tokens[end] == "="
+                and tokens[at + 1] in ("=", ":")
+                and (nxt != "mut" or _SCALAR_INIT.match("".join(tokens[end + 1 : end + 6])))
+            ):
+                scope.name, scope.declared, scope.flow = tokens[at], i, f"@{i}"
+            else:
+                ambiguous.update(tokens[i + 1 : end])
+        elif word == "for":
+            end = _clock_stop(tokens, i + 1, ("in", "for"))
+            if tokens[end] == "in":
+                ambiguous.update(tokens[i + 1 : end])
+        elif word == "|":
+            end = _clock_stop(tokens, i + 1, ("|",))
+            if tokens[end] == "|":
+                ambiguous.update(tokens[i + 1 : end])
+        elif word == "=" and nxt == ">":
+            arm = tokens[scope.arm : i]
+            ambiguous.update(arm[: arm.index("if")] if "if" in arm else arm)
+            scope.arm = i + 2
+        elif word == ",":
+            scope.arm = i + 1
+        elif word == ";":
+            if scope.name:
+                scope.saved.append((scope.name, visible.get(scope.name, -1)))
+                visible[scope.name] = scope.declared
+            scope.name, scope.flow, scope.floor = "", scope.outer, scope.base
+            scope.arm = i + 1
+        elif word in _ITEM_WORDS:
+            scope.floor = i
+        elif word in _MATCH_CLOSE:
+            macro = (prev == "!" and bool(_WORD.fullmatch(tokens[i - 2]))) or (
+                tokens[i - 2] == "!" and tokens[i - 3] == "macro_rules"
+            )
+            floor = i if i in barriers else scope.floor
+            stack.append(scope)
+            scope = _LocalScope(
+                floor, floor, scope.macro or macro, scope.flow, scope.flow, arm=i + 1
+            )
+        elif word in _CLOSERS:
+            for name, old in reversed(scope.saved):
+                visible[name] = old
+            scope = stack.pop()
+            if word == "}" and nxt not in ("=", "|", "if"):
+                scope.arm = i + 1
+        elif scope.macro:
+            in_macros.add(word)
+        elif (
+            visible.get(word, -1) > scope.floor
+            and prev not in (".", "::")
+            and nxt not in ("::", "!")
+        ):
+            reads[i] = f"@{visible[word]}"
+    names = {w for w in ambiguous if re.match(r"[^\W\d]", w)} - {"mut", "ref", "_"}
+    unknown = [
+        flow
+        for i, flow in flows.items()
+        if tokens[i] in names and tokens[i - 1] not in ("let", "mut", ".", "::", ":", "as")
+    ]
+    hidden = ambiguous | in_macros
+    return {i: at for i, at in reads.items() if tokens[i] not in hidden}, flows, unknown
+
+
 def _clock_references(view: _RustView) -> set[tuple[int, int]]:
     matches = list(re.finditer(r"::|\w+|\S", view.code))
     tokens = [m[0] for m in matches] + ["", "", "", ""]  # two sentinels on either side
@@ -2091,20 +2232,30 @@ def _clock_references(view: _RustView) -> set[tuple[int, int]]:
     clocks = {m.start() for m in _CLOCKS.finditer(view.code) if not m[0].startswith("options")}
     # Each reference points to its innermost owner. A closure also belongs
     # to its enclosing callable. Process each reverse edge at most once.
-    callers: dict[str, list[tuple[int, str]]] = {}
-    pending: list[str] = []
+    # A read of a local counts only if both its name and that local reach a clock.
+    callers: dict[str, list[tuple[int, str, str]]] = {}
+    reads, flows, pending = _clock_locals(tokens)
+
+    def link(key: str, index: int, caller: str, local: str = "") -> None:
+        callers.setdefault(key, []).append((index, caller, local))
+        if local:
+            callers.setdefault(local, []).append((index, caller, key))
+
     scope = _ClockScope()
     stack: list[_ClockScope] = []
     for i, m in enumerate(matches):
         word, nxt = tokens[i], tokens[i + 1]
         if binding := bindings.get(m.start()):
-            callers.setdefault(binding, []).append((-1, scope.owner))
+            link(binding, -1, scope.owner)
             scope.binding = binding
         owner = scope.binding or scope.owner
         if m.start() in clocks:
-            pending.append(owner)
+            pending += [owner, flows.get(i, "")]
         if word == "let":
             scope.pattern = True
+            # A local inside another initializer can become part of that value.
+            if (outer := flows.get(i)) and (inner := flows.get(i + 1, outer)) != outer:
+                link(inner, -1, outer)
         elif word == "=":
             scope.pattern = False
         elif word == ";":
@@ -2124,14 +2275,18 @@ def _clock_references(view: _RustView) -> set[tuple[int, int]]:
                 # A zero-argument pool.run() cannot invoke run(&self, client, ...).
                 # Unknown receiver types with compatible signatures stay protected.
                 prefix = ".0" if _CLOCK_NO_ARGS.match(view.code, m.start()) else ".+"
-                callers.setdefault(scope.definition, []).append((-1, prefix + scope.definition[2:]))
+                link(scope.definition, -1, prefix + scope.definition[2:])
             stack.append(scope)
             scope = _ClockScope(body or owner, body == "impl:", pattern=scope.pattern)
         elif word in _CLOSERS:
             scope = stack.pop()
         elif not scope.pattern and _WORD.fullmatch(word):
+            local = reads.get(i, "")
             for key in _clock_keys(tokens, i):
-                callers.setdefault(key, []).append((i, owner))
+                link(key, i, owner, local)
+                if flow := flows.get(i):
+                    # A value copied from a local depends on that local, not on its name.
+                    link(local or key, -1, flow)
 
     sites: set[tuple[int, int]] = set()
     seen = {""}
@@ -2140,7 +2295,9 @@ def _clock_references(view: _RustView) -> set[tuple[int, int]]:
         if key in seen:
             continue
         seen.add(key)
-        for index, caller in callers.get(key, ()):
+        for index, caller, other in callers.get(key, ()):
+            if other and other not in seen:
+                continue
             pending.append(caller)
             if index >= 0:
                 ref = matches[index]
