@@ -134,6 +134,7 @@ ZERO_TOKEN_POLICY_RULE: str = "include_in_group_norm_zero_objective_active_episo
 
 # Control / retry / evaluation protocol invariants.
 MAX_INFRA_RETRIES: int = 1
+DEFAULT_MAX_EPISODES: int = TOTAL_EPISODES * (1 + MAX_INFRA_RETRIES)
 EVALUATION_SHUFFLED: bool = False
 BEST_CHECKPOINT_SELECTION: bool = False
 SCHEDULE_VERSION: str = "v1"
@@ -685,7 +686,7 @@ def plan(
     parent_checkpoints: Mapping[int, ParentCheckpoint | Mapping[str, Any]],
     shuffle_seed: int,
     schedule_seed: int,
-    max_episodes: int = TOTAL_EPISODES,
+    max_episodes: int = DEFAULT_MAX_EPISODES,
     max_optimizer_steps: int = TOTAL_MAX_OPTIMIZER_STEPS,
     tasks: Sequence[str] | None = None,
     arms: Sequence[str] = ARMS,
@@ -1540,16 +1541,17 @@ def make_ledger_artifact_resolver(ledger_dir: Path) -> EpisodeArtifactResolver:
 
 
 def _extract_payload_cost_and_ms(
-    score_payload: Mapping[str, object] | None,
+    score_payload: object,
 ) -> tuple[int, int | None]:
     """Return ``(verifier_ms, cost_microusd)`` where missing/malformed cost is ``None``."""
-    if score_payload is None:
+    if not isinstance(score_payload, Mapping):
         return 0, None
-    raw_ms = score_payload.get("verifier_ms", 0)
+    payload = cast(Mapping[str, object], score_payload)
+    raw_ms = payload.get("verifier_ms", 0)
     verifier_ms = raw_ms if is_strict_int(raw_ms) and raw_ms >= 0 else 0
-    if "cost_microusd" not in score_payload:
+    if "cost_microusd" not in payload:
         return verifier_ms, None
-    raw_cost = score_payload["cost_microusd"]
+    raw_cost = payload["cost_microusd"]
     if is_strict_int(raw_cost) and raw_cost >= 0:
         return verifier_ms, raw_cost
     return verifier_ms, None
@@ -1810,7 +1812,11 @@ def make_gym_rollout_runner(
         verifier_ms, cost_microusd = _extract_payload_cost_and_ms(episode.score_payload)
         if episode.score_payload is None and _is_legitimate_zero_token_policy_failure(episode):
             cost_microusd = 0
-        elif not episode.score_payload or "verifier_ms" not in episode.score_payload:
+        elif (
+            not isinstance(episode.score_payload, Mapping)
+            or not episode.score_payload
+            or "verifier_ms" not in episode.score_payload
+        ):
             verifier_ms = measured_ms
 
         return EpisodeSample(
@@ -2667,12 +2673,15 @@ class TorchGRPOUpdater:
 
     def close(self) -> None:
         self._trainable.clear()
-        del self._model, self._optimizer
+        self._model = None
+        self._optimizer = None
 
     def _sequence_logprobs(self, token_ids: tuple[int, ...]) -> Any:
         return _causal_sequence_logprobs(self._torch, self._model, token_ids)
 
     def __call__(self, request: GroupUpdateRequest) -> GRPOLossMetrics:
+        if self._model is None or self._optimizer is None:
+            raise RuntimeError("TorchGRPOUpdater is closed")
         torch = self._torch
         if not is_finite_number(request.lr) or float(request.lr) <= 0.0:
             raise ValueError(f"request.lr must be finite and > 0, got {request.lr!r}")
@@ -2802,6 +2811,16 @@ class TorchGRPOUpdater:
         )
 
 
+def _is_chat_template_error(exc: Exception) -> bool:
+    try:
+        jinja2 = import_module("jinja2")
+    except ModuleNotFoundError:
+        jinja2 = None
+    if jinja2 is not None and isinstance(exc, jinja2.TemplateError):
+        return True
+    return any(cls.__name__.endswith("TemplateError") for cls in type(exc).__mro__)
+
+
 class _TorchRolloutPolicy:
     """On-policy multi-turn rollout generator recording exact raw temperature-1.0 logprobs."""
 
@@ -2823,16 +2842,83 @@ class _TorchRolloutPolicy:
         self._prefix: tuple[int, ...] = ()
         self._next_message = 0
         vocab = tokenizer.get_vocab()
-        self._end = vocab.get("<|im_end|>", vocab.get("<|eot_id|>", tokenizer.eos_token_id))
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+
+        def _resolve_stop_token(token: str) -> int | None:
+            tok_id: object = None
+            if callable(convert):
+                tok_id = convert(token)
+            if not is_strict_int(tok_id):
+                tok_id = vocab.get(token)
+            if not is_strict_int(tok_id) or tok_id < 0:
+                return None
+            if is_strict_int(unk_id) and tok_id == unk_id:
+                return None
+            return tok_id
+
+        im_end_id = _resolve_stop_token("<|im_end|>")
+        eot_id = _resolve_stop_token("<|eot_id|>")
+        endoftext_id = _resolve_stop_token("<|endoftext|>")
+        eos_id = tokenizer.eos_token_id
         self._stops = list(
-            dict.fromkeys(x for x in (tokenizer.eos_token_id, self._end) if isinstance(x, int))
+            dict.fromkeys(
+                x for x in (eos_id, im_end_id, eot_id, endoftext_id) if is_strict_int(x) and x >= 0
+            )
         )
         if not self._stops:
             raise ValueError("no tokenizer stop token")
+        self._end = (
+            im_end_id
+            if im_end_id is not None
+            else (eot_id if eot_id is not None else self._stops[0])
+        )
 
     @property
     def exhausted(self) -> bool:
         return self._remaining_tokens <= 0
+
+    def _render_template(
+        self,
+        messages: list[dict[str, object]],
+        *,
+        add_generation_prompt: bool,
+    ) -> tuple[int, ...]:
+        prompt_raw = self._tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=add_generation_prompt,
+        )
+        if isinstance(prompt_raw, Mapping):
+            prompt_raw = cast(Any, prompt_raw["input_ids"])
+        return tuple(int(tok) for tok in prompt_raw)
+
+    def _render_incremental_messages(
+        self, new_messages: list[dict[str, object]]
+    ) -> tuple[int, ...]:
+        try:
+            return self._render_template(new_messages, add_generation_prompt=True)
+        except Exception as exc:
+            if not self._prefix or not _is_chat_template_error(exc):
+                raise
+            anchor: list[dict[str, object]] = [
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": ""},
+            ]
+            anchor_prefix = self._render_template(anchor, add_generation_prompt=False)
+            anchored_full = self._render_template(
+                [*anchor, *new_messages], add_generation_prompt=True
+            )
+            if (
+                not anchor_prefix
+                or len(anchored_full) <= len(anchor_prefix)
+                or anchored_full[: len(anchor_prefix)] != anchor_prefix
+            ):
+                raise ValueError(
+                    "chat template anchor prefix mismatch while rendering incremental messages"
+                ) from exc
+            return anchored_full[len(anchor_prefix) :]
 
     def __call__(self, messages: Sequence[Mapping[str, object]], /) -> r.PolicyTurn:
         torch = self._torch
@@ -2843,21 +2929,15 @@ class _TorchRolloutPolicy:
                 finish_reason="length",
             )
 
-        prompt_raw = self._tokenizer.apply_chat_template(
-            [dict(m) for m in messages[self._next_message :]],
-            tokenize=True,
-            return_dict=False,
-            add_generation_prompt=True,
-        )
-        if isinstance(prompt_raw, Mapping):
-            prompt_raw = cast(Any, prompt_raw["input_ids"])
+        new_messages = [dict(m) for m in messages[self._next_message :]]
+        rendered_new = self._render_incremental_messages(new_messages)
         # Qwen drops old reasoning when rendering history. Keep sampled IDs verbatim.
         prefix = self._prefix
         if prefix:
             if prefix[-1] != self._end:
                 prefix += (self._end,)
             prefix += tuple(self._tokenizer.encode("\n", add_special_tokens=False))
-        prompt_ids = prefix + tuple(int(tok) for tok in prompt_raw)
+        prompt_ids = prefix + rendered_new
         if not prompt_ids:
             raise ValueError("chat template produced empty prompt_token_ids")
 
@@ -3019,8 +3099,13 @@ class _DefaultTorchLiveBackend:
             target_dir.mkdir(parents=True, exist_ok=False)
             policy_model.save_pretrained(str(target_dir))
 
+        closed = False
+
         def _close() -> None:
-            nonlocal base, policy_model, updater
+            nonlocal closed, base, policy_model, updater
+            if closed:
+                return
+            closed = True
             updater.close()
             del updater, policy_model, base
             gc.collect()
@@ -3190,7 +3275,11 @@ def train_live(
     parents = _verify_live_parent_adapters(config)
     schedule_seed = require_int(config["schedule_seed"], name="schedule_seed", low=0)
     shuffle_seed = require_int(config["shuffle_seed"], name="shuffle_seed", low=0)
-    max_episodes = require_int(config["max_episodes"], name="max_episodes", low=TOTAL_EPISODES)
+    max_episodes = require_int(
+        config.get("max_episodes", DEFAULT_MAX_EPISODES),
+        name="max_episodes",
+        low=TOTAL_EPISODES,
+    )
     max_optimizer_steps = require_int(
         config["max_optimizer_steps"], name="max_optimizer_steps", low=TOTAL_MAX_OPTIMIZER_STEPS
     )
@@ -3501,8 +3590,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-episodes",
         type=int,
-        default=TOTAL_EPISODES,
-        help=f"Aggregate episode cap across all 6 runs (minimum {TOTAL_EPISODES})",
+        default=DEFAULT_MAX_EPISODES,
+        help=(
+            f"Aggregate episode attempt cap across all 6 runs "
+            f"(default {DEFAULT_MAX_EPISODES} = {TOTAL_EPISODES} * (1 + MAX_INFRA_RETRIES), "
+            f"allowing up to MAX_INFRA_RETRIES={MAX_INFRA_RETRIES} retry per episode; "
+            f"minimum {TOTAL_EPISODES})"
+        ),
     )
     parser.add_argument(
         "--max-optimizer-steps",
@@ -3512,7 +3606,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-budget-usd", type=float, default=None)
     parser.add_argument("--usd-per-hour", type=float, default=None)
-    parser.add_argument("--max-cost-microusd", type=int, default=None)
+    parser.add_argument(
+        "--max-cost-microusd",
+        type=int,
+        default=None,
+        help=(
+            "Optional aggregate verifier cost cap in micro-USD. "
+            "Note: env_server.py does not emit cost_microusd, so setting "
+            "--max-cost-microusd fails closed unless the server/client supplies cost_microusd"
+        ),
+    )
     parser.add_argument("--student-tokenizer", type=Path, default=None)
     parser.add_argument("--student-tokenizer-sha256", metavar="HEX", default=None)
     parser.add_argument("--out", type=Path, default=None)

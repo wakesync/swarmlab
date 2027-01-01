@@ -555,6 +555,7 @@ def test_plan_is_cpu_only_deterministic_and_pairs_g_and_s() -> None:
     assert cfg["total_episodes"] == 3072
     assert cfg["min_informative_groups"] == 16
     assert cfg["max_infra_retries"] == 1
+    assert cfg["max_episodes"] == 6144 == t.DEFAULT_MAX_EPISODES
     assert cfg["evaluation_shuffled"] is False
     assert cfg["best_checkpoint_selection"] is False
     assert cfg["train_tasks"] == list(TRAIN_TASKS)
@@ -2891,7 +2892,7 @@ def test_offline_qwen_peft_rollout_and_release(
         length = kwargs["input_ids"].shape[1]
 
         def force(ids: Any, scores: Any) -> Any:
-            scores.fill_(-float("inf"))
+            scores = scores.clone().fill_(-float("inf"))
             scores[:, expected[ids.shape[1] - length]] = 0
             return scores
 
@@ -2967,8 +2968,10 @@ def test_offline_qwen_peft_rollout_and_release(
     with pytest.raises(RuntimeError, match="non-finite"):
         updater(replace(update, step_index=1))
     handle.close()
+    handle.close()
     assert g_model() is None
     shuffled = backend.fork_branch(arm="S", seed=1, parent_checkpoint=parent, reference_scorer=ref)
+    shuffled.close()
     shuffled.close()
     backend.release_reference(ref)
     assert d() is None
@@ -3326,6 +3329,7 @@ def test_cli_plan_only_in_process_and_subprocess(
     parsed = json.loads(written_text)
     assert parsed["total_runs"] == 6
     assert parsed["total_episodes"] == 3072
+    assert parsed["max_episodes"] == 6144
     assert parsed["optimizer"]["weight_decay"] == 0.0
     assert parsed["optimizer"]["logprob_convention"] == "raw_temperature_1"
 
@@ -3396,3 +3400,542 @@ def test_cli_plan_only_in_process_and_subprocess(
     )
     assert proc.stdout.strip() == written_text
     assert sub_out.read_text().strip() == written_text
+
+
+# R4 regression tests (P1, P3-1..P3-5) --------------------------------------
+
+
+def test_train_live_default_max_episodes_survives_transient_503_retry(
+    tmp_path: Path,
+) -> None:
+    adapter_dirs: dict[int, Path] = {}
+    for seed in (1, 2, 3):
+        adir = tmp_path / f"parent_D_{seed}"
+        adir.mkdir()
+        (adir / "adapter_config.json").write_text(json.dumps({"r": 16, "seed": seed}))
+        (adir / "weights.bin").write_bytes(f"parent-D-{seed}".encode())
+        adapter_dirs[seed] = adir
+
+    parents = _parent_checkpoints(adapter_dirs)
+    pubkeys_file = tmp_path / "witness_pubkeys.json"
+    pubkeys_file.write_text(json.dumps({WITNESS_DAEMON_ID: WITNESS_KEY.public_key_hex}))
+
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    store = LedgerStore(ledger_dir)
+    bindings = {tid: _make_binding(tid, tmp_path / "mirrors") for tid in TRAIN_TASKS}
+
+    def _make_transient_503_client() -> r.EnvClientProtocol:
+        active_env_map: dict[str, tuple[GymTaskBinding, int]] = {}
+        call_counter = [0]
+        injected_503 = [False]
+
+        class _Transient503Client:
+            def reset(self, task_id: str) -> Mapping[str, object]:
+                call_counter[0] += 1
+                idx = call_counter[0]
+                env_id = f"{idx:032x}"
+                binding = bindings[task_id]
+                active_env_map[env_id] = (binding, idx)
+                return {
+                    "env_id": env_id,
+                    "problem_id": binding.problem_id,
+                    "system_prompt": "frozen system",
+                    "observation": f"solve {task_id}",
+                    "max_turns": 8,
+                }
+
+            def step(self, env_id: str, action: object) -> Mapping[str, object]:
+                del env_id, action
+                return {
+                    "observation": "done",
+                    "done": True,
+                    "info": {"finished": True, "ok": True},
+                }
+
+            def score(self, env_id: str) -> Mapping[str, object]:
+                if not injected_503[0]:
+                    injected_503[0] = True
+                    raise RLVREnvError("HTTP 503 Service Unavailable")
+                binding, idx = active_env_map[env_id]
+                verdict = Verdict.PASS if (idx % 2 == 0) else Verdict.FAIL
+                attempt, _, receipt, score_payload = _make_signed_witness_bundle(
+                    binding,
+                    verdict=verdict,
+                    env_id=env_id,
+                    patch_tag=f"retry503_{idx}",
+                    cost_microusd=2,
+                    verifier_ms=10,
+                    hostile_commands=(),
+                )
+                store.save_attempt(attempt)
+                store.save_receipt(receipt)
+                return score_payload
+
+            def close(self, env_id: str) -> Mapping[str, object]:
+                active_env_map.pop(env_id, None)
+                return {"closed": True}
+
+        return _Transient503Client()
+
+    def _live_ref_fn(_toks: tuple[int, ...], mask: tuple[int, ...]) -> tuple[float, ...]:
+        return tuple(-0.65 if m else 0.0 for m in mask)
+
+    class _FakeLiveBackend:
+        def load_reference(self, parent_checkpoint: Any) -> Any:
+            return t.BoundReferenceScorer(
+                reference_sha256=parent_checkpoint.weights_sha256,
+                fn=_live_ref_fn,
+            )
+
+        def release_reference(self, reference_scorer: Any) -> None:
+            del reference_scorer
+
+        def fork_branch(
+            self,
+            *,
+            arm: str,
+            seed: int,
+            parent_checkpoint: Any,
+            reference_scorer: Any,
+        ) -> Any:
+            del parent_checkpoint
+            step_counter = [0]
+
+            def _policy_factory(_req: Any) -> r.RolloutPolicy:
+                def _pol(_msgs: Any) -> r.PolicyTurn:
+                    return r.PolicyTurn(
+                        message={"role": "assistant", "content": ""},
+                        action={"tool": "finish", "args": {}},
+                        prompt_token_ids=(1, 2, 3),
+                        action_token_ids=(10, 11),
+                        completion_logprobs=(-0.4, -0.5),
+                    )
+
+                return _pol
+
+            def _updater(upd: Any) -> Any:
+                step_counter[0] += 1
+                return _test_grpo_updater(upd)
+
+            def _save_adapter(target_dir: Path) -> None:
+                target_dir.mkdir(parents=True, exist_ok=False)
+                (target_dir / "adapter_config.json").write_text(
+                    json.dumps({"arm": arm, "seed": seed, "steps": step_counter[0]})
+                )
+                (target_dir / "weights.bin").write_bytes(
+                    f"trained-{arm}-{seed}-steps-{step_counter[0]}".encode()
+                )
+
+            return t.LiveBranchHandle(
+                policy_factory=_policy_factory,
+                reference_scorer=reference_scorer,
+                group_updater=_updater,
+                save_adapter=_save_adapter,
+            )
+
+    def _make_backend(_cfg: Any, _out: Path, _tok: Path | None) -> _FakeLiveBackend:
+        return _FakeLiveBackend()
+
+    # 1. Under DEFAULT max_episodes (6144), 1 transient 503 retry completes and publishes all 6 runs.
+    default_cfg = t.plan(
+        manifest_sha256=MANIFEST_SHA,
+        parent_checkpoints=parents,
+        shuffle_seed=SHUFFLE_SEED,
+        schedule_seed=SCHEDULE_SEED,
+        max_budget_usd=50.0,
+        usd_per_hour=5.0,
+    )
+    assert default_cfg["max_episodes"] == 6144 == t.DEFAULT_MAX_EPISODES
+    default_out = tmp_path / "live_default_503"
+    manifest = t.train_live(
+        default_cfg,
+        default_out,
+        session_host=SESSION_HOST,
+        witness_pubkeys_path=pubkeys_file,
+        ledger_dir=ledger_dir,
+        client=_make_transient_503_client(),
+        bindings=bindings,
+        live_backend_factory=_make_backend,
+    )
+    assert manifest["total_runs"] == 6
+    assert manifest["total_episodes"] == 3073
+    assert manifest["unique_witness_nonces"] == 3072
+    assert [cp["checkpoint_id"] for cp in manifest["checkpoints"]] == [
+        "G-1",
+        "S-1",
+        "G-2",
+        "S-2",
+        "G-3",
+        "S-3",
+    ]
+    assert manifest["checkpoints"][0]["infra_retries"] == 1
+    assert sum(int(cp["infra_retries"]) for cp in manifest["checkpoints"]) == 1
+    assert (default_out / "live_manifest.json").exists()
+    assert (default_out / "training_runs.json").exists()
+    for cid in ("G-1", "S-1", "G-2", "S-2", "G-3", "S-3"):
+        assert (default_out / cid / "training_run.json").exists()
+
+    # 2. Under an explicit tight max_episodes=3072, the same 1 transient 503 retry aborts cleanly.
+    tight_cfg = t.plan(
+        manifest_sha256=MANIFEST_SHA,
+        parent_checkpoints=parents,
+        shuffle_seed=SHUFFLE_SEED,
+        schedule_seed=SCHEDULE_SEED,
+        max_episodes=t.TOTAL_EPISODES,
+        max_budget_usd=50.0,
+        usd_per_hour=5.0,
+    )
+    tight_out = tmp_path / "live_tight_3072"
+    with pytest.raises(t.GRPOAbortError, match="max_episodes"):
+        t.train_live(
+            tight_cfg,
+            tight_out,
+            session_host=SESSION_HOST,
+            witness_pubkeys_path=pubkeys_file,
+            ledger_dir=ledger_dir,
+            client=_make_transient_503_client(),
+            bindings=bindings,
+            live_backend_factory=_make_backend,
+        )
+    assert not (tight_out / "live_manifest.json").exists()
+    assert not list(tight_out.rglob("training_run*.json"))
+
+
+def test_torch_rollout_policy_endoftext_stops_and_tool_response_template_fallback() -> None:
+    stub_torch, _ = _build_stub_torch()
+    cast(Any, stub_torch).cuda = types.SimpleNamespace(is_available=lambda: False)
+    cast(Any, stub_torch).manual_seed = int
+
+    def _ones_like(ids: Any) -> list[list[int]]:
+        return [[1] * len(ids._data[0])]
+
+    cast(Any, stub_torch).ones_like = _ones_like
+
+    class TemplateError(Exception):
+        pass
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.param = stub_torch._FakeTensor([0.1], requires_grad=True)
+            self.seen_eos_token_ids: list[Any] = []
+
+        def parameters(self) -> list[Any]:
+            return [self.param]
+
+        def eval(self) -> _FakeModel:
+            return self
+
+        def generate(self, **kwargs: Any) -> Any:
+            self.seen_eos_token_ids.append(kwargs["eos_token_id"])
+            tokens = list(kwargs["input_ids"]._data[0])
+            return stub_torch._FakeTensor([[*tokens, 0, 1]])
+
+        def __call__(
+            self, input_ids: Any, attention_mask: Any = None, use_cache: bool = False
+        ) -> Any:
+            del attention_mask, use_cache
+            seq_len = len(input_ids._data[0])
+            logits = [[0.0, 0.0, 0.0, 0.0] for _ in range(seq_len)]
+            return types.SimpleNamespace(logits=stub_torch._FakeTensor([logits]))
+
+    # Qwen3-like tokenizer: eos_token_id is <|im_end|> (1), <|endoftext|> is 0, unk is 99.
+    # Standalone <tool_response> without a preceding user query raises TemplateError.
+    class _QwenToolResponseTokenizer:
+        eos_token_id = 1
+        unk_token_id = 99
+
+        def __init__(self, *, corrupt_anchor_prefix: bool = False) -> None:
+            self._corrupt = corrupt_anchor_prefix
+            self.calls: list[tuple[list[dict[str, object]], bool]] = []
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|im_end|>": 1}
+
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return {
+                "<|im_end|>": 1,
+                "<|endoftext|>": 0,
+                "<|eot_id|>": 99,  # unk_token_id -> must be ignored
+            }.get(token, 99)
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, object]],
+            *,
+            tokenize: bool = True,
+            return_dict: bool = False,
+            add_generation_prompt: bool = False,
+        ) -> list[int]:
+            assert tokenize is True and return_dict is False
+            self.calls.append(([dict(m) for m in messages], add_generation_prompt))
+            has_non_tool_user = any(
+                m["role"] == "user"
+                and not (
+                    isinstance(m["content"], str)
+                    and m["content"].startswith("<tool_response>")
+                    and m["content"].endswith("</tool_response>")
+                )
+                for m in messages
+            )
+            if not has_non_tool_user:
+                raise TemplateError("No user query found in messages.")
+            tokens: list[int] = []
+            for m in messages:
+                if m["role"] == "user" and m["content"] == "":
+                    tokens.extend(
+                        [2, 0] if not self._corrupt or not add_generation_prompt else [3, 0]
+                    )
+                elif m["role"] == "assistant" and m["content"] == "":
+                    tokens.extend([2, 1])
+                elif m["role"] == "user" and str(m["content"]).startswith("<tool_response>"):
+                    tokens.extend([3, 2])
+                else:
+                    tokens.extend([0, 2])
+            if add_generation_prompt:
+                tokens.append(3)
+            return tokens
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            assert text == "\n" and not kwargs["add_special_tokens"]
+            return [2]
+
+        def decode(self, ids: Any, **kwargs: Any) -> str:
+            del ids, kwargs
+            return "tool_call"
+
+    # 1. Verify <|endoftext|> is included in _stops (and unk_token_id excluded) and
+    #    turn t > 0 <tool_response> falls back via anchor and strips the exact anchor prefix.
+    model = _FakeModel()
+    tok = _QwenToolResponseTokenizer()
+    policy = t._TorchRolloutPolicy(
+        torch=stub_torch,
+        model=model,
+        tokenizer=tok,
+        request=t.EpisodeRequest("G", 1, 0, 0, TRAIN_TASKS[0], 42),
+        max_generated_tokens=8,
+    )
+    assert policy._stops == [1, 0]
+    assert policy._end == 1
+
+    user_msg = {"role": "user", "content": "solve task"}
+    turn0 = policy([user_msg])
+    assert turn0.prompt_token_ids == (0, 2, 3)
+    assert model.seen_eos_token_ids == [[1, 0]]
+
+    tool_resp_msg = {"role": "user", "content": "<tool_response>ok</tool_response>"}
+    turn1 = policy([user_msg, turn0.message, tool_resp_msg])
+    # turn0 full_ids = (0, 2, 3, 0, 1); ends with _end=1; + "\n" (2) + rendered tool_resp (3, 2, 3)
+    assert turn1.prompt_token_ids == (0, 2, 3, 0, 1, 2, 3, 2, 3)
+    # Confirm anchor fallback actually ran after standalone TemplateError.
+    assert len(tok.calls) == 4
+    assert tok.calls[1] == ([tool_resp_msg], True)
+    assert tok.calls[2] == (
+        [{"role": "user", "content": ""}, {"role": "assistant", "content": ""}],
+        False,
+    )
+    assert tok.calls[3] == (
+        [{"role": "user", "content": ""}, {"role": "assistant", "content": ""}, tool_resp_msg],
+        True,
+    )
+
+    # 2. Anchor prefix mismatch MUST fail closed with ValueError.
+    bad_tok = _QwenToolResponseTokenizer(corrupt_anchor_prefix=True)
+    bad_policy = t._TorchRolloutPolicy(
+        torch=stub_torch,
+        model=_FakeModel(),
+        tokenizer=bad_tok,
+        request=t.EpisodeRequest("G", 1, 0, 0, TRAIN_TASKS[0], 42),
+        max_generated_tokens=8,
+    )
+    bad_t0 = bad_policy([user_msg])
+    with pytest.raises(ValueError, match="anchor prefix mismatch"):
+        bad_policy([user_msg, bad_t0.message, tool_resp_msg])
+
+    # 3. Turn 0 TemplateError (no prior prefix) MUST NOT be swallowed.
+    t0_fail_policy = t._TorchRolloutPolicy(
+        torch=stub_torch,
+        model=_FakeModel(),
+        tokenizer=_QwenToolResponseTokenizer(),
+        request=t.EpisodeRequest("G", 1, 0, 0, TRAIN_TASKS[0], 42),
+        max_generated_tokens=8,
+    )
+    with pytest.raises(TemplateError, match="No user query found"):
+        t0_fail_policy([tool_resp_msg])
+
+
+def test_extract_payload_cost_and_ms_guards_non_mapping_and_preserves_value_error(
+    tmp_path: Path,
+) -> None:
+    assert t._extract_payload_cost_and_ms(["not-a-mapping"]) == (0, None)
+    assert t._extract_payload_cost_and_ms("bad-payload") == (0, None)
+    assert t._extract_payload_cost_and_ms(42) == (0, None)
+    assert t._extract_payload_cost_and_ms(None) == (0, None)
+
+    task = TRAIN_TASKS[0]
+    binding = _make_binding(task, tmp_path / "mirrors")
+    ref_sha = g.digest("D-1")
+
+    def _ref_fn(_toks: tuple[int, ...], mask: tuple[int, ...]) -> tuple[float, ...]:
+        return tuple(-0.5 if m else 0.0 for m in mask)
+
+    ref_scorer = t.BoundReferenceScorer(reference_sha256=ref_sha, fn=_ref_fn)
+
+    class _NonMappingScoreClient:
+        def reset(self, task_id: str) -> Mapping[str, object]:
+            del task_id
+            return {
+                "env_id": "a" * 32,
+                "system_prompt": "sys",
+                "observation": "obs",
+                "max_turns": 8,
+            }
+
+        def step(self, env_id: str, action: object) -> Mapping[str, object]:
+            del env_id, action
+            return {"observation": "done", "done": True, "info": {"finished": True}}
+
+        def score(self, env_id: str) -> Any:
+            del env_id
+            return ["non", "mapping", "payload"]
+
+        def close(self, env_id: str) -> Mapping[str, object]:
+            del env_id
+            return {}
+
+    def _policy_factory(_req: Any) -> r.RolloutPolicy:
+        def _pol(_msgs: Any) -> r.PolicyTurn:
+            return r.PolicyTurn(
+                message={"role": "assistant", "content": ""},
+                action={"tool": "finish", "args": {}},
+                prompt_token_ids=(1, 2),
+                action_token_ids=(3, 4),
+                completion_logprobs=(-0.4, -0.5),
+            )
+
+        return _pol
+
+    def _empty_resolver(_req: Any, _ep: Any) -> tuple[None, None, None]:
+        return (None, None, None)
+
+    runner = t.make_gym_rollout_runner(
+        client=_NonMappingScoreClient(),
+        bindings={task: binding},
+        policy_factory=_policy_factory,
+        trusted_witness_pubkeys={WITNESS_DAEMON_ID: WITNESS_KEY.public_key_hex},
+        reference_sha256=ref_sha,
+        reference_scorer=ref_scorer,
+        artifact_resolver=_empty_resolver,
+        session_host=SESSION_HOST,
+        seen_nonces=set(),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        runner(t.EpisodeRequest("G", 1, 0, 0, task, 42))
+    charge: Any = getattr(exc_info.value, "rollout_charge", None)
+    assert isinstance(charge, t.EpisodeInfraError)
+    assert charge.generated_tokens == 2
+    assert charge.cost_microusd is None
+    assert charge.verifier_ms >= 0
+
+
+def test_torch_updater_and_backend_branch_close_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import weakref
+
+    stub_torch, _ = _build_stub_torch()
+    cast(Any, stub_torch).bfloat16 = "bfloat16"
+    cast(Any, stub_torch).cuda = types.SimpleNamespace(
+        is_available=lambda: False, empty_cache=lambda: None
+    )
+    monkeypatch.setitem(sys.modules, "torch", stub_torch)
+
+    class _StubModel:
+        def __init__(self) -> None:
+            self._param = stub_torch._FakeTensor([0.5], requires_grad=True)
+
+        def parameters(self) -> list[Any]:
+            return [self._param]
+
+        def to(self, _device: Any) -> _StubModel:
+            return self
+
+        def save_pretrained(self, _path: str) -> None:
+            return None
+
+    # 1. TorchGRPOUpdater.close() is idempotent and releases model ref.
+    m = _StubModel()
+    m_ref = weakref.ref(m)
+    updater = t.TorchGRPOUpdater(m, lr=1e-6, weight_decay=0.0)
+    del m
+    updater.close()
+    updater.close()
+    assert m_ref() is None
+    sample = _make_sample(task_id=TRAIN_TASKS[0], reward=1.0)
+    reward_group = t.assign_group_rewards(
+        "G",
+        (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        task_id=TRAIN_TASKS[0],
+        shuffle_seed=None,
+        seed=1,
+        group_index=0,
+    )
+    with pytest.raises(RuntimeError, match="closed"):
+        updater(t.GroupUpdateRequest("G", 1, 0, 0, reward_group, (1.0,), (sample,)))
+
+    # 2. _DefaultTorchLiveBackend.fork_branch().close() is idempotent and releases model ref.
+    adapter_dir = tmp_path / "adapter_d1"
+    adapter_dir.mkdir()
+    (adapter_dir / "weights.bin").write_bytes(b"d1")
+    parent = t.ParentCheckpoint(1, "D-1", t.hash_adapter_dir(adapter_dir), str(adapter_dir))
+
+    created_models: list[weakref.ref[Any]] = []
+
+    class _StubAutoModel:
+        @staticmethod
+        def from_pretrained(*_args: Any, **_kwargs: Any) -> _StubModel:
+            obj = _StubModel()
+            created_models.append(weakref.ref(obj))
+            return obj
+
+    class _StubPeftModel:
+        @staticmethod
+        def from_pretrained(_base: Any, *_args: Any, **_kwargs: Any) -> _StubModel:
+            obj = _StubModel()
+            created_models.append(weakref.ref(obj))
+            return obj
+
+    def _noop_seed(_seed: int) -> None:
+        return None
+
+    def _zero_ref(_toks: tuple[int, ...], mask: tuple[int, ...]) -> tuple[float, ...]:
+        return tuple(0.0 for _ in mask)
+
+    backend = t._DefaultTorchLiveBackend.__new__(t._DefaultTorchLiveBackend)
+    backend._torch = stub_torch
+    backend._hf = types.SimpleNamespace(set_seed=_noop_seed, AutoModelForCausalLM=_StubAutoModel)
+    backend._peft = types.SimpleNamespace(PeftModel=_StubPeftModel)
+    backend._device = "cpu"
+    backend._tokenizer = object()
+    backend._ref_models = {}
+
+    ref_scorer = t.BoundReferenceScorer(
+        reference_sha256=parent.weights_sha256,
+        fn=_zero_ref,
+    )
+    handle = backend.fork_branch(
+        arm="G", seed=1, parent_checkpoint=parent, reference_scorer=ref_scorer
+    )
+    handle.close()
+    handle.close()
+    assert len(created_models) == 2
+    assert all(ref() is None for ref in created_models)
+
+
+def test_cli_help_documents_default_max_episodes_and_max_cost_microusd() -> None:
+    help_text = t._build_parser().format_help()
+    assert "6144" in help_text
+    assert "MAX_INFRA_RETRIES" in help_text
+    assert "env_server.py" in help_text
+    assert "cost_microusd" in help_text
+    assert "fails closed" in help_text
