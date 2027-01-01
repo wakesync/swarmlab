@@ -4,6 +4,8 @@ With independent receipt pins and Witness keys, also validate each arm's private
 receipts.jsonl before upgrading a telemetry outcome. This does not authenticate
 experimental provenance. Without pins, if records agree and the tests below pass, telemetry_outcome says
 UNVERIFIED_WIN or UNVERIFIED_TIE. In this text a win or TIE means only that outcome.
+Receipt mode fails closed unless promotions follow leg completion order with
+strict improvement over the running incumbent (min_delta=0).
 A leg without a recorded evidence level or acceptance has no score.
 
 The external runner and write_report are not in this repository. The compact
@@ -1116,7 +1118,7 @@ def _compute(
                 episode=index,
                 elapsed_min=(Fraction(event["ts_ms"], 1000) - start) / 60,
                 cum_list_usd=spend,
-                metric=leg["metric"],
+                metric=leg["metric"] if signed is None else score,
                 promoted=leg["promoted"],
                 best_so_far=incumbent,
                 stop_reason=reason,
@@ -1824,7 +1826,7 @@ def _public(result: Row) -> Row:
     for block in result["blocks"]:
         for arm in block:
             for name, public in (
-                PUBLIC_NAMES.items() if result["score_evidence"] == SCORE_EVIDENCE else ()
+                PUBLIC_NAMES.items() if result["score_evidence"] != "verified_receipts" else ()
             ):
                 arm[public] = arm.pop(name)
             for point in arm["curve"]:
@@ -1946,9 +1948,13 @@ def audit(
             context = dict(file="receipt_pins")
             _require(len(receipt_pins) == len(signatures))
         if receipt_pins is not None and not errors:
+            if not signatures:
+                result["score_evidence"] = "no_receipts_checked"
+                result["scope"] = "No signed Witness receipts checked. " + COMMON_NOTE
+                return _public(result)
             result["score_evidence"] = "verified_receipts"
             result["scope"] = (
-                "Signed Witness scores pinned by one-based block index, arm, run and attempt. Strict improvements recomputed. Costs, model identity, "
+                "Signed Witness scores pinned by one-based block index, arm, run and attempt. Strict improvements recomputed in leg completion order (min_delta=0). Costs, model identity, "
                 "baseline and experimental conditions remain telemetry. Router deltas include other traffic. "
                 + COMMON_NOTE.replace("UNVERIFIED_", "VERIFIED_")
             )
@@ -1985,9 +1991,11 @@ def emit(out: Path, result: Row) -> None:
     """Publish both formats without replacing any existing file."""
     text = canonical(result)
     evidence = (
-        "unverified telemetry"
-        if result["score_evidence"] == SCORE_EVIDENCE
-        else "verified receipts"
+        "verified receipts"
+        if result["score_evidence"] == "verified_receipts"
+        else "no receipts checked"
+        if result["score_evidence"] == "no_receipts_checked"
+        else "unverified telemetry"
     )
     lines: list[str] = []
     for name in ARMS[:2]:
@@ -2006,6 +2014,8 @@ def emit(out: Path, result: Row) -> None:
         + (
             "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
             if result["score_evidence"] == SCORE_EVIDENCE
+            else "\n\n**No signed Witness receipts checked.** Outcome: "
+            if result["score_evidence"] == "no_receipts_checked"
             else "\n\n**Scores backed by signed Witness receipts.** Outcome: "
         )
         + (

@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from swarmlab.contracts import VerificationReceipt
-from swarmlab.rsi.ab_report_verifier import ARMS, MAX_BYTES, emit
-from test_ab_report_verifier import _events, _record_turns, _save, check, fixture, get, put
+from swarmlab.rsi.ab_report_verifier import ARMS, MAX_BYTES, audit, emit
+from test_ab_report_verifier import Row, _events, _record_turns, _save, check, fixture, get, put
 from test_p0_consumer_receipt_support import ATTEMPT, FAILED, KEY, PROBLEM, unsigned
 from witness_signing import seal, sign_receipt
 
@@ -59,6 +59,9 @@ def test_verified(tmp_path: Path, tie: bool) -> None:
     assert check(roots)["verdict"] == "INCONCLUSIVE"
     result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
     assert result["verdict"] == ("VERIFIED_TIE" if tie else "VERIFIED_WIN"), result.get("location")
+    rejected, passed = result["blocks"][0][0]["curve"]
+    assert rejected["metric"] is None
+    assert passed["metric"] == ("5" if tie else "8")
     emit(tmp_path / "out", result)
     assert "UNVERIFIED_" not in str(result)
     assert "signed Witness receipts" in (tmp_path / "out/audit.md").read_text()
@@ -106,6 +109,18 @@ def test_bad_receipts(tmp_path: Path) -> None:
     ledger = folder / "ledger.jsonl"
     rows = _events(ledger)
     for altered in (
+        sign_receipt(
+            unsigned(attempt_id=receipt.attempt_id, metric_value=8.0, problem_id="q"),
+            PROBLEM.model_copy(update={"problem_id": "q"}),
+            ATTEMPT.model_copy(update={"problem_id": "q"}),
+        ),
+        sign_receipt(
+            unsigned(
+                attempt_id=receipt.attempt_id, metric_value=8.0, replayed_from_base_sha="b" * 40
+            ),
+            PROBLEM.model_copy(update={"base_sha": "b" * 40}),
+            ATTEMPT.model_copy(update={"base_sha": "b" * 40}),
+        ),
         seal(receipt.model_copy(update={"signature_hex": "0" * 128})),
         sign_receipt(unsigned(attempt_id=receipt.attempt_id, metric_value=9.0), PROBLEM, ATTEMPT),
     ):
@@ -241,3 +256,127 @@ def test_pins_and_refusal(tmp_path: Path) -> None:
     result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
     assert result["verdict"] == "REFUSED" and result["score_evidence"] != "verified_receipts"
     assert "best_verified_s" not in str(result)
+
+
+def test_no_receipts_checked(tmp_path: Path) -> None:
+    roots = fixture(tmp_path)
+    for arm in ARMS:
+        folder = roots[0] / arm
+        first, _ = _events(folder / "ledger.jsonl")
+        _save(folder / "ledger.jsonl", [first])
+        (folder / "receipts.jsonl").touch()
+        status = get(folder / "status.json")
+        status["episodes_target"] = 1
+        status["budget"].update(spent_usd=0.1, remaining_usd=0.9)
+        summary = status["summary"]
+        summary["legs"].pop()
+        summary.update(episodes_finished=1, promoted=0, best={"p": 10}, cost_usd=0.1)
+        put(folder / "status.json", status)
+    _record_turns(roots)
+    result = check(roots, receipt_pins={}, trusted_pubkeys=set())
+    assert result["verdict"] == "INCONCLUSIVE", result.get("location")
+    assert result["score_evidence"] == "no_receipts_checked"
+    assert "best_verified_s" not in str(result)
+    assert result["blocks"][0][0]["curve"][0]["metric"] is None
+    emit(tmp_path / "out", result)
+    text = (tmp_path / "out/audit.md").read_text()
+    assert "No signed Witness receipts checked" in text
+    assert "Scores backed" not in text
+
+
+def test_signed_maximize(tmp_path: Path) -> None:
+    roots, pins = study(tmp_path, scores=(11, 12, 13))
+    result = audit(roots, direction="maximize", receipt_pins=pins, trusted_pubkeys={KEY})
+    assert result["verdict"] == "VERIFIED_WIN"
+    assert result["score_evidence"] == "verified_receipts"
+    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize(
+    "scores,flags", [((9, 8, 8.5, 7), (True, True, False, True)), ((8, 8), (True, False))]
+)
+def test_signed_progression(
+    tmp_path: Path, scores: tuple[float, ...], flags: tuple[bool, ...]
+) -> None:
+    roots, pins = study(tmp_path)
+    for block, root in enumerate(roots, 1):
+        for arm in ARMS:
+            folder = root / arm
+            status = get(folder / "status.json")
+            run = status["run_id"]
+            ledger = folder / "ledger.jsonl"
+            _, turn, _, oracle, leg = _events(ledger)
+            del pins[block, folder.name, run, leg["payload"]["attempt_id"]]
+            rows: list[Row] = []
+            receipts: list[str] = []
+            claims: list[Row] = []
+            for i, (score, promoted) in enumerate(zip(scores, flags, strict=True)):
+                aid = hashlib.sha256(f"{run}:{i}".encode()).hexdigest()
+                receipt = sign_receipt(
+                    unsigned(attempt_id=aid, metric_value=float(score)), PROBLEM, ATTEMPT
+                )
+                receipts.append(receipt.model_dump_json() + "\n")
+                pins[block, folder.name, run, aid] = receipt.receipt_id
+                ts = 1060000 + i * 10000
+                common = dict(attempt_id=aid, promoted=promoted)
+                claim = dict(**common, metric=score, spent_usd=0.2, stop_reason="submitted")
+                claims.append(claim)
+                rows.append(dict(turn, payload=dict(turn["payload"], rollout_id=str(i))))
+                proof = dict(
+                    oracle["payload"],
+                    **common,
+                    receipt_id=receipt.receipt_id,
+                    median=score,
+                    metric_value=score,
+                )
+                rows.append(dict(oracle, ts_ms=ts, payload=proof))
+                rows.append(
+                    dict(
+                        leg,
+                        ts_ms=ts,
+                        payload=dict(leg["payload"], **claim, leg_id=str(i), leg_best=score),
+                    )
+                )
+            _save(ledger, sorted(rows, key=lambda row: row["ts_ms"]))
+            (folder / "receipts.jsonl").write_text("".join(receipts))
+            cost = len(scores) / 5
+            status["episodes_target"] = len(scores)
+            status["budget"].update(spent_usd=cost, remaining_usd=1 - cost)
+            status["summary"].update(
+                legs=claims,
+                episodes_finished=len(scores),
+                cost_usd=cost,
+                promoted=sum(flags),
+                best={"p": min(scores)},
+            )
+            put(folder / "status.json", status)
+    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+    assert result["verdict"] == "VERIFIED_TIE", result.get("location", result.get("errors"))
+    assert result["score_evidence"] == "verified_receipts"
+    curve = result["blocks"][0][0]["curve"]
+    assert [point["best_so_far"] for point in curve] == [
+        str(min(scores[: i + 1])) for i in range(len(scores))
+    ]
+    assert [point["promoted"] for point in curve] == list(flags)
+    # Claiming promotion on a non-improving or tied leg must be refused.
+    bad_idx = flags.index(False)
+    folder = roots[0] / ARMS[0]
+    ledger = folder / "ledger.jsonl"
+    rows = _events(ledger)
+    leg_seen = -1
+    bad_aid = ""
+    for row in rows:
+        if row.get("kind", "leg.completed") == "leg.completed":
+            leg_seen += 1
+            if leg_seen == bad_idx:
+                row["payload"]["promoted"] = True
+                bad_aid = row["payload"]["attempt_id"]
+    for row in rows:
+        if row.get("kind") == "oracle.verdict" and row["payload"]["attempt_id"] == bad_aid:
+            row["payload"]["promoted"] = True
+    _save(ledger, rows)
+    status = get(folder / "status.json")
+    status["summary"]["legs"][bad_idx]["promoted"] = True
+    status["summary"]["promoted"] = sum(flags) + 1
+    put(folder / "status.json", status)
+    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
