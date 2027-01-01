@@ -2157,6 +2157,9 @@ class _LocalScope:
     declared: int = -1
     arm: int = 0  # Where the current match arm, or its body, starts.
     in_body: bool = False
+    angle: int = 0  # Possibly open `<` in the current arm body.
+    params: int = -1  # Where the latest closure parameter list ends.
+    grouped: bool = False  # Directly in `(` or `[`, where no statement can end.
     saved: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
 
 
@@ -2198,12 +2201,14 @@ def _clock_stop(
     return end
 
 
-def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int) -> bool:
+def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int, grouped: bool) -> bool:
     """Whether the ``|`` at ``i`` surely follows a value, so it cannot open a closure.
 
-    A block may end a statement and ``>`` may end ``=>``, so neither counts.
+    A block may end a statement unless ``grouped``, and ``>`` may end ``=>``.
     """
     prev = tokens[i - 1]
+    if prev == "}":
+        return grouped
     if prev == "]":
         open_b = pairs[i - 1]
         # Closures can follow outer or inner attributes.
@@ -2211,8 +2216,8 @@ def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int) -> bool
             tokens[open_b - 1] == "!" and tokens[open_b - 2] == "#"
         )
     if _WORD.fullmatch(prev):
-        # `break 'a |x| x` returns a closure.
-        return tokens[i - 2] != "'" and (
+        # `break 'a |x| x` returns a closure. Only raw labels (`'r#a`) keep their `#`.
+        return tokens[i - 2] not in ("'", "#") and (
             prev in ("await", "true", "false") or prev not in _RUST_KEYWORDS
         )
     return prev in (")", "?")
@@ -2304,19 +2309,30 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
         elif word == "|":
             end = i
             while end == i or tokens[end] == "||":  # In `|x||y| z`, `||` also opens a list.
-                if end == i and _clock_after_value(tokens, pairs, i):
+                if end == i and _clock_after_value(tokens, pairs, i, scope.grouped):
                     break
                 start, end = end + 1, _clock_stop(tokens, pairs, end + 1, ("|", "||"))
                 if tokens[end] in ("|", "||"):
                     ambiguous.update(tokens[start:end])
+                    scope.params = end
         elif word == "=" and nxt == ">":
             # If the previous body has no clear end, the pattern has no clear start.
             end = i if scope.in_body else _clock_guard(tokens, pairs, scope.arm, i)
             ambiguous.update(tokens[scope.arm : end])
-            scope.arm, scope.in_body = i + 2, True
+            scope.arm, scope.in_body, scope.angle = i + 2, True, 0
+        elif word == "<":
+            scope.angle += 1
+        elif word == ">":
+            if scope.angle and prev not in ("-", "="):
+                scope.angle -= 1
+        elif word == "else":
+            scope.angle = 0  # Type arguments cannot contain `else`, so any `<` was a comparison.
         elif word == ",":
-            # Elsewhere this comma separates type arguments, as in `if size::<A, B>() > 0`.
-            if scope.in_body and tokens[scope.arm] not in _BLOCK_BODIES:
+            # After a block body, this comma may instead separate type arguments or closure
+            # parameters of a later arm's guard, as in `if size::<A, B>() > 0`.
+            if scope.in_body and (
+                tokens[scope.arm] not in _BLOCK_BODIES or (not scope.angle and i > scope.params)
+            ):
                 scope.arm, scope.in_body = i + 1, False
         elif word == ";":
             if scope.name:
@@ -2335,7 +2351,13 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
             floor = i if i in barriers else scope.floor
             stack.append(scope)
             scope = _LocalScope(
-                floor, floor, scope.macro or macro, scope.flow, scope.flow, arm=i + 1
+                floor,
+                floor,
+                scope.macro or macro,
+                scope.flow,
+                scope.flow,
+                arm=i + 1,
+                grouped=word != "{" and not (scope.macro or macro),
             )
         elif word in _CLOSERS:
             for name, old in reversed(scope.saved):
