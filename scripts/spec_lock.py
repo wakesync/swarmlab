@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from swarmlab.adapters import turn_endpoint
+from swarmlab.adapters import oss_ticket_pack, turn_endpoint
 from swarmlab.adapters.asr_turn_taking_pack import verify_asr_turn_taking_pack
 from swarmlab.adapters.flashprove import (
     FlashProveAdapterError,
@@ -63,7 +63,9 @@ def _ensure_safe_file(path: Path, *, root_bound: Path | None, label: str) -> Non
             raise ValueError(f"{label} escapes problems root: {path}")
 
 
-def _load_json_dict(path: Path, label: str, *, root_bound: Path | None = None) -> dict[str, object]:
+def _load_json_dict(
+    path: Path, label: str, *, root_bound: Path | None = None, expected_sha256: str | None = None
+) -> dict[str, object]:
     _ensure_safe_file(path, root_bound=root_bound, label=label)
     try:
         raw = path.read_bytes()
@@ -71,6 +73,8 @@ def _load_json_dict(path: Path, label: str, *, root_bound: Path | None = None) -
         raise ValueError(f"cannot read {label} {path}: {exc}") from exc
     if len(raw) > MAX_JSON_BYTES:
         raise ValueError(f"{label} exceeds {MAX_JSON_BYTES} bytes: {path}")
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError(f"{label} drift")
     try:
         parsed: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -287,7 +291,12 @@ def _verify_turn_pack(pack_dir: Path, _lock_path: Path) -> None:
 
 
 def _verify_oss_ticket_pack(pack_dir: Path, lock_path: Path) -> None:
-    lock = _load_json_dict(lock_path, "OSS ticket lock", root_bound=pack_dir)
+    lock = _load_json_dict(
+        lock_path,
+        "OSS ticket lock",
+        root_bound=pack_dir,
+        expected_sha256=oss_ticket_pack.LOCK_SHA256,
+    )
     files: dict[str, str] = {}
     for path in pack_dir.rglob("*"):
         if path == lock_path or (not path.is_symlink() and path.is_dir()):

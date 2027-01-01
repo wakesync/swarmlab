@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import traceback
@@ -297,12 +298,10 @@ def test_noble(receipt: PublicWitnessReceipt) -> None:
     # Noble's cofactored verification equations can differ on torsion inputs.
     if shutil.which("node") is None:
         pytest.skip("Node.js not installed")
-    module = (
-        Path.home()
-        / ".moltbot/projects/swarmlab-orch/web-mc-v1/node_modules/@noble/curves/ed25519.js"
-    )
-    if not module.is_file():
-        pytest.skip("optional local noble curves not installed")
+    configured = os.environ.get("SWARMLAB_NOBLE_ED25519_JS")
+    if not configured:
+        pytest.skip("SWARMLAB_NOBLE_ED25519_JS not set to an @noble/curves ed25519.js file")
+    module = Path(configured).resolve(strict=True)
     script = r"""
     import assert from 'node:assert/strict';
     import {readFileSync} from 'node:fs';

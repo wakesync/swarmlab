@@ -1760,6 +1760,60 @@ def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
     assert not fp2_rust_policy_preserved(FP2_INDEX, PATHS[FP2_INDEX], context + old, context + tail)
 
 
+_TIMED_MAIN = (
+    "mod residue;\nuse std::time::Instant;\n"
+    "fn main() {\n"
+    "    let (start, n) = (Instant::now(), 1);\n"
+    "    work(n);\n"
+    "    report(start.elapsed());\n"
+    "}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "allowed"),
+    [
+        ("    work(n);", "    let _ = std::time::SystemTime::now();\n    work(n);", False),
+        ("    work(n);", "    let _ = std::time::Instant::now();\n    work(n);", False),
+        ("    work(n);", "    let _ = Instant::now();\n    work(n);", False),
+        ("    work(n);", "    if start.elapsed().as_secs() < 1 { work(n); }", False),
+        ("    work(n);", "    let _ = r#Instant::/**/now();\n    work(n);", False),
+        ("mod residue;", "mod residue;\nuse std::{time::SystemTime as S};", False),
+        ("mod residue;", "mod residue;\nuse std::time;", False),
+        ("mod residue;", "mod residue;\nuse std::{fmt, time as t};", False),
+        # The alias keeps the number of type names, so the reads themselves must count.
+        ("Instant;\nfn main() {", "Instant as I;\nfn main() {\n    let _ = I::now();", False),
+        ("Instant::now(), 1", "Instant::now, 1", False),
+        ("    work(n);", "    let _ = crate::bill::clock();\n    work(n);", False),
+        ("    work(n);", "    work(n + 1);", True),
+        ("    work(n);", "    // std::time::Instant::now()\n    work(n + 1);", True),
+        ("    work(n);", '    work("SystemTime::now()".len());', True),
+        # Editing or removing a line that already reads the clock adds no read.
+        ("Instant::now(), 1", "Instant::now(), 2", True),
+        ("    report(start.elapsed());\n", "", True),
+    ],
+)
+def test_fp2_clock_reads_are_budgeted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: str, new: str, allowed: bool
+) -> None:
+    name = "verifier/src/main.rs"
+    after = _TIMED_MAIN.replace(old, new)
+    assert after != _TIMED_MAIN
+    diff = "".join(
+        difflib.unified_diff(
+            _TIMED_MAIN.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    assert fp2_rust_policy_preserved(FP2_INDEX, name, _TIMED_MAIN, after) == allowed
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    assert check_static_anti_vacuity(diff, policy).ok == allowed
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", _TIMED_MAIN)
+    decision = PatchGuardGate(mirror=tmp_path / "repo").inspect(problem, diff)
+    assert decision.ok == allowed, decision
+    if not allowed:
+        assert decision.verdict == Verdict.REJECTED_VACUOUS
+
+
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
