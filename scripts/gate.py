@@ -979,33 +979,62 @@ def _merge_shards(parts: list[GateResult]) -> GateResult:
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_PYTEST_TOTALS_RE = re.compile(
-    r"^(?:=+ )?(no tests ran|[0-9]+ [a-z]+(?:, [0-9]+ [a-z]+)*) in [0-9.]+s\b", re.MULTILINE
+_PYTEST_STATUS_TOKEN = r"passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|reruns?"
+_PYTEST_COUNT_EXPR = rf"[0-9]+ (?:{_PYTEST_STATUS_TOKEN})"
+_PYTEST_DURATION_EXPR = (
+    r"(?:[0-9]+h )?(?:[0-9]+m )?[0-9]+(?:\.[0-9]+)?s"
+    r"(?: \((?:[0-9]+ days?, )?[0-9]+:[0-9]{2}:[0-9]{2}\))?"
+)
+_PYTEST_TOTALS_LINE_RE = re.compile(
+    rf"^(?:(?P<bar>=+) )?(?P<counts>no tests ran|{_PYTEST_COUNT_EXPR}(?:, {_PYTEST_COUNT_EXPR})*)"
+    rf" in {_PYTEST_DURATION_EXPR}(?(bar) =+)$"
 )
 _SKIPPED_LINE_RE = re.compile(r"^SKIPPED \[([0-9]+)\] (.+)$", re.MULTILINE)
 
 
+def _is_str_list(raw: object) -> bool:
+    return isinstance(raw, list) and all(isinstance(part, str) for part in cast(list[object], raw))
+
+
+def _valid_commands(raw: object) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for entry in cast(list[object], raw):
+        if not isinstance(entry, dict):
+            return False
+        cmd_dict = cast(dict[str, object], entry)
+        if (
+            not _is_str_list(cmd_dict.get("cmd"))
+            or not isinstance(cmd_dict.get("stdout"), str)
+            or not isinstance(cmd_dict.get("stderr", ""), str)
+        ):
+            return False
+    return True
+
+
 def _parse_pytest_skips(stdout: str) -> tuple[int, list[str]] | None:
-    """Skip count and ``[n] path:line: reason`` entries, or None without a pytest totals line.
+    """Skip count and ``[n] path:line: reason`` entries, or None without a terminal totals line.
 
     This reads the output and not the JUnit file, which an unsharded run does not write and a
     cached run does not refresh. Pytest folds skips that share a location and a reason.
     """
-    text = _ANSI_RE.sub("", stdout)
-    totals = list(_PYTEST_TOTALS_RE.finditer(text))
-    if not totals:
+    # Captured output may contain earlier totals. Only trust the final nonblank line.
+    prefix, _, last_line = _ANSI_RE.sub("", stdout).rstrip().rpartition("\n")
+    totals = _PYTEST_TOTALS_LINE_RE.fullmatch(last_line.strip())
+    if totals is None:
         return None
-    # Only the last totals line is pytest's own. Captured test output may contain others.
-    match = re.search(r"\b([0-9]+) skipped\b", totals[-1][1])
+    match = re.search(r"\b([0-9]+) skipped\b", totals["counts"])
     if match is None:
         return 0, []
-    _, sep, report = text[: totals[-1].start()].rpartition(" short test summary info ")
+    _, sep, report = prefix.rpartition(" short test summary info ")
     entries = [f"[{n}] {where}" for n, where in _SKIPPED_LINE_RE.findall(report)] if sep else []
     return int(match[1]), entries
 
 
 def _record_skips(result: GateResult) -> None:
     """Add the skip fields to a gate that ran pytest. Never changes the verdict."""
+    if not _valid_commands(result.get("commands")):
+        return
     outputs = [
         c.get("stdout", "") for c in result.get("commands", []) if "pytest" in c.get("cmd", [])
     ]
@@ -1024,7 +1053,7 @@ def _skip_summary(result: GateResult) -> str | None:
         return None
     per_file: dict[str, int] = {}
     for entry in result.get("skipped_tests", []):
-        if (match := re.match(r"\[([0-9]+)\] (.+?):[0-9]+(?::|$)", entry)) is not None:
+        if (match := re.match(r"\[([0-9]+)\] (.+?)(?::[0-9]+)?(?:: |:$|$)", entry)) is not None:
             per_file[match[2]] = per_file.get(match[2], 0) + int(match[1])
     files = ", ".join(f"{name} ({n})" for name, n in sorted(per_file.items()))
     return f"  skipped: {count}" + (f" in {files}" if files else "")
@@ -1171,6 +1200,7 @@ def _parse_runner_gates(stdout: str, targets: list[str]) -> list[GateResult] | N
             or gate.get("ok") != (verdict == "PASSED")
             or not isinstance(gate.get("cache_hit"), bool)
             or not isinstance(gate.get("input_digest"), str)
+            or not _valid_commands(gate.get("commands"))
         ):
             return None
         result = cast(GateResult, gate)
@@ -1392,6 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"  tree mutated or bytecode left behind: violations={result.get('artifact_violations')}"
                 )
+            if not _valid_commands(result.get("commands")):
+                continue
             for c in result.get("commands", []):
                 if c.get("returncode", 1) != 0:
                     print(f"  cmd failed ({c.get('returncode')}): {' '.join(c.get('cmd', []))}")

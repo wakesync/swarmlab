@@ -158,13 +158,27 @@ _SKIP_CASES: list[tuple[str, tuple[int, list[str]] | None]] = [
     ("===== 1 passed, 2 skipped in 0.10s =====\n", (2, [])),
     ("\x1b[32m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m\x1b[32m in 0.1s\x1b[0m\n", (1, [])),
     ("no tests ran in 0.01s\n", (0, [])),
+    ("1 passed in 1m 2s\n", (0, [])),
+    ("1 passed, 2 skipped, 1 warning, 1 deselected, 1 rerun in 1m 2.5s\n", (2, [])),
+    ("===== 1 passed, 1 error in 0.12s =====\n", (0, [])),
+    (
+        "=========================== short test summary info ============================\n"
+        "SKIPPED [1] tests/conftest.py: needs env\n"
+        "1 passed, 1 skipped in 0.12s\n",
+        (1, ["[1] tests/conftest.py: needs env"]),
+    ),
     # Text printed by a failing test is not the report.
     ("SKIPPED [9] x.py:1: fake\n9 skipped in 1.0s\n1 failed in 0.10s\n", (0, [])),
     ("SKIPPED [9] x.py:1: fake\n1 passed, 1 skipped in 0.10s\n", (1, [])),
     ("SKIPPED [9] x.py:1: fake\n" + _SKIP_OUTPUT, (3, _SKIP_ENTRIES)),
-    # A killed or truncated run has no totals, which must not read as zero skips.
+    # Corrupt, truncated, or non-terminal output must read as unknown, not zero skips.
     ("", None),
     ("..s.", None),
+    ("1 garbage in ..s", None),
+    ("2 passed in 0.1s\n..s.", None),
+    ("2 passed in ..s\n", None),
+    ("1 passed, 1 garbage in 0.10s\n", None),
+    ("===== 1 passed in 0.10s\n", None),
 ]
 
 
@@ -173,7 +187,7 @@ def test_pytest_skips_are_parsed(stdout: str, expected: tuple[int, list[str]] | 
     assert gate._parse_pytest_skips(stdout) == expected
 
 
-def test_skips_match_a_real_pytest_run(tmp_path: Path) -> None:
+def test_skips_match_a_real_pytest_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "test_real.py").write_text(
         "import pytest\n\n"
         "@pytest.mark.parametrize('n', [1, 2])\n"
@@ -183,16 +197,22 @@ def test_skips_match_a_real_pytest_run(tmp_path: Path) -> None:
         "def test_xfail(): assert False\n\n"
         "def test_ok(): pass\n"
     )
+    # Developer PYTEST_ADDOPTS (for example -q doubled into -qq) must not perturb the run.
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-q")
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "pytest", "-q", "-ra", "-p", "no:cacheprovider", "."],
         cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
     assert proc.returncode == 0, proc.stdout
-    count, entries = gate._parse_pytest_skips(proc.stdout)
+    parsed = gate._parse_pytest_skips(proc.stdout)
+    assert parsed is not None
+    count, entries = parsed
     assert count == 2
     (entry,) = entries
     assert entry.startswith("[2] test_real.py:") and entry.endswith(": no tool")
@@ -211,6 +231,112 @@ def test_skips_are_summed_over_shards_or_left_unknown() -> None:
         gate._record_skips(partial)
         assert "skipped_count" not in partial
         assert gate._skip_summary(partial) is None
+
+
+def test_skip_summary_counts_conftest_skips_without_line_numbers() -> None:
+    output = (
+        "=========================== short test summary info ============================\n"
+        "SKIPPED [2] tests/conftest.py: needs KVM\n"
+        "SKIPPED [1] tests/test_a.py:12: tool: not installed\n"
+        "SKIPPED [3] tests/test_a.py: conftest hook skip\n"
+        "1 passed, 6 skipped in 0.45s\n"
+    )
+    result: dict[str, Any] = {
+        "gate": "test",
+        "verdict": "PASSED",
+        "ok": True,
+        "commands": [{"cmd": ["uv", "run", "pytest"], "stdout": output}],
+    }
+    gate._record_skips(result)
+    assert result["skipped_count"] == 6
+    assert result["skipped_tests"] == [
+        "[2] tests/conftest.py: needs KVM",
+        "[1] tests/test_a.py:12: tool: not installed",
+        "[3] tests/test_a.py: conftest hook skip",
+    ]
+    assert gate._skip_summary(result) == (
+        "  skipped: 6 in tests/conftest.py (2), tests/test_a.py (4)"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_commands",
+    [
+        None,
+        "not-a-list",
+        [None],
+        [{"cmd": None, "stdout": "1 passed in 0.10s\n"}],
+        [{"cmd": ["pytest", 123], "stdout": "1 passed in 0.10s\n"}],
+        [{"cmd": ["pytest"], "stdout": None}],
+    ],
+)
+def test_malformed_sidecar_and_command_payloads_do_not_crash_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_commands: Any,
+) -> None:
+    sidecar_gate: dict[str, Any] = {
+        "gate": "test",
+        "verdict": "PASSED",
+        "ok": True,
+        "cache_hit": False,
+        "input_digest": "a" * 64,
+        "commands": bad_commands,
+    }
+    sidecar_payload = json.dumps({"expected_targets": ["test"], "gates": [sidecar_gate]})
+    assert gate._parse_runner_gates(sidecar_payload, ["test"]) is None
+
+    # Direct _record_skips must also stay defensive and leave skips unknown.
+    direct = dict(sidecar_gate)
+    gate._record_skips(direct)
+    assert "skipped_count" not in direct
+    assert gate._skip_summary(direct) is None
+
+    # Sidecar rejection falls back to Python, writes a receipt, and preserves exit code.
+    def fake_sidecar(*_args: object, **_kwargs: object) -> tuple[int, str, str, bool]:
+        return 0, sidecar_payload, "", False
+
+    def fake_run(name: str, cmds: list[list[str]], _timeout: float) -> dict[str, object]:
+        return {
+            "gate": name,
+            "verdict": "PASSED",
+            "ok": True,
+            "commands": [
+                {"cmd": cmd, "returncode": 0, "stdout": "2 passed in 0.10s\n"} for cmd in cmds
+            ],
+        }
+
+    sidecar_root = tmp_path / "sidecar"
+    sidecar_root.mkdir()
+    monkeypatch.setattr(gate, "ROOT", sidecar_root)
+    monkeypatch.setattr(gate, "_smithers_available", lambda: True)
+    monkeypatch.setattr(gate, "_run_with_process_group_timeout", fake_sidecar)
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    assert gate.main(["test"]) == 0
+    (sidecar_receipt_path,) = (sidecar_root / ".runs/gates").glob("receipt-*.json")
+    sidecar_receipt = json.loads(sidecar_receipt_path.read_text("utf-8"))
+    assert sidecar_receipt["ok"] is True
+    assert sidecar_receipt["orchestrator"] == "python-fallback"
+    assert "unexpected response" in sidecar_receipt["smithers_error"]
+
+    # Even if a malformed GateResult reaches main directly, receipt creation and exit code hold.
+    def fake_malformed_run(name: str, _cmds: list[list[str]], _timeout: float) -> dict[str, Any]:
+        return {
+            "gate": name,
+            "verdict": "FAILED",
+            "ok": False,
+            "commands": bad_commands,
+        }
+
+    direct_root = tmp_path / "direct"
+    direct_root.mkdir()
+    monkeypatch.setattr(gate, "ROOT", direct_root)
+    monkeypatch.setattr(gate, "_run_gate", fake_malformed_run)
+    assert gate.main(["test", "--no-smithers"]) == 1
+    (direct_receipt_path,) = (direct_root / ".runs/gates").glob("receipt-*.json")
+    direct_receipt = json.loads(direct_receipt_path.read_text("utf-8"))
+    assert direct_receipt["ok"] is False
+    assert "skipped_count" not in direct_receipt["gates"][0]
 
 
 @pytest.mark.parametrize("skipping", [False, True])
