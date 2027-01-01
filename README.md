@@ -126,6 +126,12 @@ uv run python scripts/verify_public_receipts.py legacy
 
 The command checks privacy, digests, the paired verdicts and both FP2 speedups. It does not check the Witness signatures, because the signed bytes contain private host details that are not published.
 
+For a signed V1 exhibit, obtain the expected requests and public key pins independently. Keep both files outside the bundle. The verifier checks sealed pass receipts, not performance claims.
+
+```bash
+uv run python scripts/verify_public_receipts.py v1 --root bundle --manifest policy.json --pins pins.json
+```
+
 ### What SwarmLab is not
 
 - **Not a replacement for OpenSwarm's single-node Firecracker jailer.** Where hardened single-host multi-agent confinement and cryptographic world replay are needed, SwarmLab is designed to delegate to `dmarzzz/OpenSwarm` rather than rebuild its kernel probes from scratch.

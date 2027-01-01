@@ -8,9 +8,18 @@ verify_cmd_sha256, patch_sha256, attempt_public_id, dvr_manifest_sha256 (nullabl
 min_distinct_signers and requests (an exact object mapping scheduled nonce to key_id).
 Only sealed passes count. This does not authenticate performance metrics.
 
-legacy checks docs/receipts/2026-12-31.
+Example: uv run python scripts/verify_public_receipts.py v1 --root bundle --manifest policy.json --pins pins.json
+Sample policy.json (replace example values with independently trusted expectations):
+{
+  "fact_id": "fact-01", "attempt_public_id": "60f7f2e0b526",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verify_cmd_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "patch_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "dvr_manifest_sha256": null, "min_distinct_signers": 1,
+  "requests": {"rerun-01": "witness-01"}
+}
 
-Without options, this checks what a reader can check: the privacy scan of every file, and that
+Without --identity-file, legacy checks docs/receipts/2026-12-31 for privacy and verifies that
 each redacted envelope agrees with itself, with its pinned patch and with the paired results. It
 also recomputes the speedups that the FP2 report states, and checks its LIMITED evidence tier.
 
@@ -19,7 +28,7 @@ name, and the privacy scan refuses those, so the public copies lack them. The pu
 pass them with --identity-file. That checks both Ed25519 signatures of every envelope against
 the pinned keys, and that four kinds of altered copies are refused.
 
-Exit codes: 0 all requested checks passed, 1 a check failed.
+Exit codes: 0 all requested checks passed, 1 a check failed, 2 invalid CLI arguments.
 """
 
 from __future__ import annotations
@@ -450,7 +459,7 @@ def verify(root: Path, identity_file: Path | None = None) -> Report:
 
 
 class Expectations(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
     fact_id: str
     base_sha: str
@@ -472,9 +481,13 @@ def verify_v1(root: Path, manifest: Path, pins: Path) -> int:
     policy = Expectations.model_validate(loads_strict(_policy_file(manifest, root)))
     wire = _policy_file(pins, root)
     data = loads_strict(wire)
-    if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+    if not isinstance(data, dict):
         raise ReceiptError("invalid public pins")
-    ring = PinnedKeyring.model_validate({**data, "keys": tuple(data["keys"])})
+    pins_data = cast(Json, data)
+    raw_keys: object = pins_data.get("keys")
+    if not isinstance(raw_keys, list):
+        raise ReceiptError("invalid public pins")
+    ring = PinnedKeyring.model_validate({**pins_data, "keys": tuple(cast(list[object], raw_keys))})
     _need(all(k.node_alias for k in ring.keys if k.status == "active"), "missing alias")
     bundle = load_public_exhibit(
         root,
