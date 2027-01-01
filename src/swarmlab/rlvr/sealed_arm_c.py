@@ -202,6 +202,18 @@ def _check_reserve(task: str, rows: list[Row], n: int, minimum: int) -> None:
         raise ValueError(f"inconsistent problem_family: {task}")
 
 
+def _shallow_ids(part: Row) -> Row:
+    ids: Row = {}
+    fields = (*am._LINEAGE, *am._OTHER_IDS, "request_id", "request_ids", "ancestor_attempt_ids")
+    for field in (*fields, "lineage_attempt_ids"):
+        value = part.get(field)
+        if isinstance(value, str):
+            ids[field] = value
+        elif isinstance(value, list):
+            ids[field] = [v for v in cast(list[object], value) if isinstance(v, str)]
+    return ids
+
+
 def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> dict[str, str]:
     am._check_held_out(held, events)
     external = held["repo"] + held["harness"]
@@ -646,14 +658,30 @@ def match_arms_against_sealed_c(
         for kind, key in am._id_links(row)
         if kind == "request"
     )
+
+    def unique_requests(row: Row) -> bool:
+        request = row.get("request_id")
+        return (
+            isinstance(request, str)
+            and bool(request.strip())
+            and claims[am._key(request)] == 1
+            and all(claims[key] == 1 for kind, key in am._id_links(row) if kind == "request")
+        )
+
     bridges: list[Row] = []
     for candidate in raw:
         try:
             canonical(candidate)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             # Keep readable links but never export a repaired copy.
-            payload = json.dumps(candidate, default=lambda _: None)
-            bridges.append(json.loads(payload, parse_constant=lambda _: None))
+            try:
+                payload = json.dumps(candidate, default=lambda _: None, skipkeys=True)
+                bridges.append(json.loads(payload, parse_constant=lambda _: None))
+            except (TypeError, ValueError, RecursionError):
+                bridge = _shallow_ids(candidate)
+                if isinstance(candidate.get("metadata"), dict):
+                    bridge["metadata"] = _shallow_ids(candidate["metadata"])
+                bridges.append(bridge)
             continue
         bridges.append(candidate)
         try:
@@ -668,10 +696,11 @@ def match_arms_against_sealed_c(
         except (AttributeError, KeyError, ValueError, TypeError):
             continue
     blocked = _blocked([*reserves, *bridges], held, router_events)
-    if any(claims[am._key(row["request_id"])] > 1 for row in c):
-        raise ValueError("request_id_reused: sealed C")
-    if any(row["request_id"] in blocked for row in c):
-        raise ValueError("held-out link to sealed C")
+    for row in c:
+        if not unique_requests(row):
+            raise ValueError("request_id_reused: sealed C")
+        if reason := blocked.get(row["request_id"]):
+            raise ValueError(f"sealed C blocked ({reason}): {row['request_id']}")
     for arm, pool in ((B, flat), (D, passed)):
         enriched = distill.enrich_provenance_from_router_events(pool, router_events)
         for row, attested in zip(pool, enriched, strict=True):
@@ -680,8 +709,8 @@ def match_arms_against_sealed_c(
                     row.get("problem_id") in families
                     and row.get("problem_family") == families[row["problem_id"]]
                     and not _reason(row, arm, attested)
+                    and unique_requests(row)
                     and row["request_id"] not in blocked
-                    and claims[am._key(row["request_id"])] == 1
                     and not fixed.intersection(_keys(row))
                 ):
                     pools[arm].append(row)

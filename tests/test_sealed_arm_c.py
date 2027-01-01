@@ -234,6 +234,9 @@ def test_decode_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     spare["root_attempt_id"] = b[0]["attempt_id"]
     with pytest.raises(ValueError, match="infeasible"):
         match(m, [*b, spare], d)
+    spare["root_attempt_id"] = m.arm_c[0]["attempt_id"]
+    with pytest.raises(ValueError, match="decode_limit_link"):
+        match(m, [*b, spare], d)
     spare["root_attempt_id"] = REPO[0]["attempt_id"]
     with pytest.raises(ValueError, match="decode_limit: a row linked"):
         match(m, [*b, spare], d)
@@ -245,6 +248,43 @@ def test_nonfinite_bridge() -> None:
     spare["messages"][-1]["content"] = {"bad": float("nan")}
     assert match(m, [*b, spare], d) == match(m, b, d)
     spare.update(root_attempt_id=b[0]["attempt_id"], parent_attempt_id=REPO[0]["attempt_id"])
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, [*b, spare], d)
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+@pytest.mark.parametrize("source", ["spare", "c_reserve", "d_reserve"])
+def test_multiturn_claim(metadata: bool, source: str) -> None:
+    m = seal([draw(i) for i in range(12)], reserve=6)
+    d = [grade(r) for r in m.records["d_reserve"]]
+    b = [draw(i, model="deepseek-r1") for i in range(30, 35)]
+    if source == "spare":
+        b.append(dict(draw(40, model="deepseek-r1"), token_count=None))
+        other = b[-1]
+    else:
+        other = m.records[source][-1]
+        if source == "d_reserve":
+            d[-1].update(verdict="fail", evidence_level=0, witness_verified=False)
+    part = b[0].setdefault("metadata", {}) if metadata else b[0]
+    part["request_ids"] = [b[0]["request_id"], other["request_id"]]
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, b, d)
+
+
+def test_missing_scalar_request() -> None:
+    m, b, d = inputs()
+    b[0].update(request_id=None, request_ids=[b[0]["request_id"]])
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, b, d)
+
+
+def test_circular_bridge() -> None:
+    m, b, d = inputs()
+    spare = draw(40, model="deepseek-r1")
+    spare["cycle"] = spare
+    assert match(m, [*b, spare], d) == match(m, b, d)
+    spare["metadata"] = {"parent_attempt_id": REPO[0]["attempt_id"]}
+    spare["root_attempt_id"] = b[0]["attempt_id"]
     with pytest.raises(ValueError, match="infeasible"):
         match(m, [*b, spare], d)
 
