@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Check the public receipts in docs/receipts/2026-12-31.
+
+Without options, this checks what a reader can check: the privacy scan of every file, and that
+each redacted envelope agrees with itself, with its pinned patch and with the paired results.
+
+It does not check signatures then. The Witness signed the host name, worker instance and run
+name, and the privacy scan refuses those, so the public copies lack them. The publisher can
+pass them with --identity-file. That checks both Ed25519 signatures of every envelope against
+the pinned keys, and that four kinds of altered copies are refused.
+
+Exit codes: 0 all requested checks passed, 1 a check failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from collections.abc import Mapping
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Final, NamedTuple, cast
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from swarmlab.contracts.mission_control import scan_public_payload
+from swarmlab.contracts.witness_output import observe_verifier_output
+from swarmlab.dashboard.public_exhibit import WitnessEvidence, check_witness_evidence
+from swarmlab.dashboard.static_export import StaticExportError
+from swarmlab.harness._secret_guard import detect_credential
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+RECEIPTS: Final = ROOT / "docs" / "receipts" / "2026-12-31"
+SCHEMA: Final = "swarmlab.redacted-witness-envelope.v1"
+METRIC: Final = "verify_wall_s"
+PROBLEM: Final = "fp2-verifier-indexer-cpu"
+BASE_SHA: Final = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
+MIRROR_TREE: Final = "5d716d7a59e76651cfa4c9307e8718ecfee34b7706e7948c3ffa89cdb8d274a4"
+COMMAND: Final = (
+    "python3 -B scripts/bench_fp2_verifier.py --profile verifier-indexer --reps 5 --warmup 1 --json"
+)
+# Each worker restart made a new key. Nobody pinned these keys before the runs.
+WITNESS_KEYS: Final[Mapping[str, str]] = {
+    "node-03-a": "56cce8d145758c7fe8b5f328333895ce8daa9debb06fd474b932d661b9cb5614",
+    "node-03-b": "a0dad4269821938a02c6d3b37a72648d051b7abd598899f7600106e4e0b2dbfb",
+    "node-03-c": "6e3b2c7e30d055453994f5aa1218388e6b33e145e0c18aff29b9237882a7fb34",
+}
+PATCHES: Final[Mapping[str, str]] = {
+    "baseline": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "60f7f2e0": "9a5cccc632d1480d9d6457c2ed758cf1a34b99bc0767b303f7265364233c9806",
+    "daefee3c": "aaabc15c0bb9fafb63474a0c7d035c071aaf2acf855646918c714e2e2c3933e1",
+    "09fb09f6": "223a5899766a0ea775d3c47917afb5c26226ba488a04b31232c51be953c5c3d6",
+    "b255c293": "c9820b2af8661ba3fe33f868cfb4b7fae140911acefb6163fcaa8e9187870f8b",
+    "2b6e55cd": "db6cc2558a5f80812564a0e584af1a1c40f766e96ee29b5ba3b66b2396bbec99",
+    "4af26721": "10580125e3ef4e6ac4885c7070a75ba5640e529b1d9e0b5a67050e820f8af3ae",
+    "39026cea": "46423573f623f37565167c0c74d2baad3742badd992061bec7ed1371226afa78",
+    "3b99d116": "18b1ccd5b4811a7083c103879580157779f4e5ca526760c3446bed8c88032b21",
+    "a9740a9c": "80c1502e89b3a3932b2ef66731d39f389913c55ec8b41f991f9b8752be8cd2ec",
+}
+
+
+class Pair(NamedTuple):
+    wave: str
+    control: str
+    candidate: str
+    confirmed: bool
+    key_id: str
+
+
+PAIRS: Final = (
+    Pair("01", "60f7f2e0", "daefee3c", True, "node-03-b"),
+    Pair("02", "daefee3c", "09fb09f6", True, "node-03-b"),
+    Pair("03", "09fb09f6", "b255c293", True, "node-03-b"),
+    Pair("03b", "b255c293", "2b6e55cd", True, "node-03-b"),
+    Pair("04", "2b6e55cd", "4af26721", True, "node-03-b"),
+    Pair("05", "4af26721", "39026cea", True, "node-03-c"),
+    Pair("06", "39026cea", "3b99d116", True, "node-03-c"),
+    Pair("06b", "3b99d116", "a9740a9c", False, "node-03-c"),
+)
+
+
+class ReceiptError(ValueError):
+    """A receipt check failed."""
+
+
+class Report(NamedTuple):
+    files_scanned: int
+    envelopes: int
+    signatures: int
+    tampers_refused: int
+
+
+Json = dict[str, Any]
+
+
+def expected_envelopes() -> dict[str, tuple[str, str]]:
+    """Map every envelope file to its candidate and key ID."""
+    expected = {"00-baseline.json": ("baseline", "node-03-a")}
+    for pair in PAIRS:
+        expected[f"{pair.wave}-control-{pair.control}.json"] = (pair.control, pair.key_id)
+        expected[f"{pair.wave}-candidate-{pair.candidate}.json"] = (pair.candidate, pair.key_id)
+    return expected
+
+
+def _need(condition: bool, message: str) -> None:
+    if not condition:
+        raise ReceiptError(message)
+
+
+def _load(path: Path) -> Json:
+    value: object = json.loads(path.read_text(encoding="utf-8"))
+    _need(isinstance(value, dict), f"{path.name}: expected a JSON object")
+    return cast(Json, value)
+
+
+def scan_tree(root: Path) -> int:
+    """Scan every file name and content for private data. Return the number of files."""
+    count = 0
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        _need(not path.is_symlink(), f"{name}: symlinks are not allowed")
+        if path.is_dir():
+            continue
+        text = path.read_text(encoding="utf-8")
+        findings = [*scan_public_payload(name), *scan_public_payload(text)]
+        if path.suffix == ".json":
+            findings.extend(scan_public_payload(json.loads(text)))
+        rules = sorted({finding.rule for finding in findings})
+        _need(not rules, f"{name}: privacy scan found {', '.join(rules)}")
+        _need(detect_credential(text) is None, f"{name}: possible credential")
+        count += 1
+    _need(count > 0, "no receipts found")
+    return count
+
+
+def check_content(name: str, document: Json, candidate: str, key_id: str) -> Json:
+    """Check one redacted envelope without its signatures. Return its benchmark output."""
+    envelope = cast(Json, document["envelope"])
+    run = cast(Json, envelope["runner"])
+    _need(document["schema"] == SCHEMA, f"{name}: unknown schema")
+    _need(
+        (document["candidate"], document["key_id"], document["node_alias"])
+        == (candidate, key_id, "node-03"),
+        f"{name}: wrong candidate, key or node",
+    )
+    _need(envelope["patch_sha256"] == PATCHES[candidate], f"{name}: wrong patch")
+    _need(
+        document["command"] == COMMAND
+        and envelope["verify_cmd_sha256"] == hashlib.sha256(COMMAND.encode()).hexdigest(),
+        f"{name}: wrong command",
+    )
+    _need(
+        (envelope["base_sha"], envelope["mirror_tree_sha256"], envelope["problem_id"])
+        == (BASE_SHA, MIRROR_TREE, PROBLEM),
+        f"{name}: wrong source or problem",
+    )
+    _need(
+        envelope["security_acceptance"] is True
+        and run["network_mode"] == "none"
+        and run["network_interfaces"] == 0
+        and run["rootfs_read_only"] is True
+        and run["guest_uid"] > 0
+        and run["firecracker_rc"] == 0,
+        f"{name}: not a sealed run",
+    )
+    observed = observe_verifier_output(
+        run["stdout"],
+        exit_code=run["exit_code"],
+        timed_out=run["timed_out"],
+        command=COMMAND,
+        problem_id=PROBLEM,
+        metric_key=METRIC,
+        parse_mode="json_stdout",
+        stderr=run["stderr"],
+        firecracker_rc=run["firecracker_rc"],
+    )
+    _need(observed.outcome == "pass", f"{name}: the run did not pass")
+    bench = cast(Json, json.loads(run["stdout"]))
+    _need(
+        envelope["signed_metric_value"] == observed.metric_value == bench[METRIC],
+        f"{name}: the score does not match the output",
+    )
+    _need(
+        bench["honest_verified"] == 3
+        and bench["differential_identical"] == 3
+        and bench["altered_rejected"] >= 300,
+        f"{name}: benchmark checks are incomplete",
+    )
+    return bench
+
+
+def check_pairs(benches: Mapping[str, Json]) -> None:
+    """A win needs its slowest rep to beat the fastest rep of its control."""
+    for pair in PAIRS:
+        control = benches[f"{pair.wave}-control-{pair.control}.json"]
+        candidate = benches[f"{pair.wave}-candidate-{pair.candidate}.json"]
+        separated = candidate["verify_wall_max_s"] < control["verify_wall_min_s"]
+        _need(separated is pair.confirmed, f"wave {pair.wave}: the stated verdict is wrong")
+
+
+def _flip(signature: str) -> str:
+    return ("0" if signature[0] != "0" else "1") + signature[1:]
+
+
+def altered_copies(envelope: Json) -> dict[str, Json]:
+    """Return four copies that no valid signature may cover."""
+    copies = {
+        name: deepcopy(envelope)
+        for name in ("receipt signature", "envelope signature", "metric", "output byte")
+    }
+    copies["receipt signature"]["signature_hex"] = _flip(envelope["signature_hex"])
+    copies["envelope signature"]["envelope_signature_hex"] = _flip(
+        envelope["envelope_signature_hex"]
+    )
+    copies["metric"]["signed_metric_value"] = envelope["signed_metric_value"] / 2
+    # The trailing newline is the only byte that can change without changing the parsed output.
+    stdout = envelope["runner"]["stdout"]
+    copies["output byte"]["runner"]["stdout"] = stdout[:-1] + " "
+    return copies
+
+
+def check_signatures(name: str, envelope: Json, public_key_hex: str) -> tuple[int, int]:
+    """Check both signatures of a complete envelope, then that altered copies are refused."""
+
+    def check(candidate: Json) -> str:
+        evidence = WitnessEvidence(
+            envelope=candidate,
+            public_key_hex=public_key_hex,
+            command=COMMAND,
+            metric_key=METRIC,
+            parse_mode="json_stdout",
+        )
+        return check_witness_evidence(evidence, envelope["patch_sha256"])
+
+    _need(envelope["runner"]["stdout"].endswith("\n"), f"{name}: unexpected output ending")
+    try:
+        outcome = check(envelope)
+    except StaticExportError as exc:
+        raise ReceiptError(f"{name}: {exc}") from None
+    _need(outcome == "pass", f"{name}: the signed run did not pass")
+    copies = altered_copies(envelope)
+    for kind, copy in copies.items():
+        try:
+            check(copy)
+        except StaticExportError as exc:
+            # Any other refusal would not show that the signature covers this field.
+            _need("no valid signature" in str(exc), f"{name}: {kind}: refused for another reason")
+        else:
+            raise ReceiptError(f"{name}: an altered {kind} was accepted")
+    return 2, len(copies)
+
+
+def complete(document: Json, identity: Json, public_key_hex: str) -> Json:
+    """Put the withheld names back. They may not replace a published value."""
+    public = cast(Json, document["envelope"])
+    extra = cast(Json, identity["envelope"])
+    extra_run = cast(Json, identity["runner"])
+    _need(
+        not (extra.keys() & public.keys() or extra_run.keys() & public["runner"].keys()),
+        "the identity file replaces a published value",
+    )
+    signer = {"signer_pubkey_hex": public_key_hex}
+    return {**public, **extra, **signer, "runner": {**public["runner"], **extra_run}}
+
+
+def verify(root: Path, identity_file: Path | None = None) -> Report:
+    """Run every check on the receipts under ``root``."""
+    files = scan_tree(root)
+    expected = expected_envelopes()
+    folder = root / "fp2-envelopes"
+    _need({path.name for path in folder.iterdir()} == expected.keys(), "unexpected envelope files")
+    documents = {name: _load(folder / name) for name in expected}
+    benches = {name: check_content(name, documents[name], *expected[name]) for name in expected}
+    nonces = {document["envelope"]["request_nonce"] for document in documents.values()}
+    _need(len(nonces) == len(documents), "two envelopes share one request nonce")
+    check_pairs(benches)
+    signatures = refused = 0
+    if identity_file is not None:
+        identities = _load(identity_file)
+        _need(identities.keys() == expected.keys(), "the identity file does not match")
+        for name, (_, key_id) in expected.items():
+            key = WITNESS_KEYS[key_id]
+            counts = check_signatures(name, complete(documents[name], identities[name], key), key)
+            signatures += counts[0]
+            refused += counts[1]
+    return Report(files, len(documents), signatures, refused)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
+    parser.add_argument("--root", type=Path, default=RECEIPTS)
+    parser.add_argument(
+        "--identity-file", type=Path, help="Publisher only: the withheld names, for signatures"
+    )
+    args = parser.parse_args(argv)
+    try:
+        report = verify(args.root, args.identity_file)
+    except ReceiptError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"FAILED: unreadable receipts ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print(f"Privacy scan: {report.files_scanned} files, 0 findings")
+    print(f"Envelope content: {report.envelopes} consistent, {len(PAIRS)} paired verdicts match")
+    if args.identity_file is None:
+        print("Signatures: NOT CHECKED. The public copies lack names that the Witness signed.")
+    else:
+        print(f"Signatures: {report.signatures} valid, {report.tampers_refused} altered refused")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
