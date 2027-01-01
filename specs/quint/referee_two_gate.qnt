@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/referee.py, tests/test_itf_referee.py
-// last_checked_digest: fef7fbc9c2fa5ffb30191992b3d9bb3c71945549ebee4493466e6a10c35765bd
+// last_checked_digest: ef2def8057fa7aba290573094d883c18758c2f17a86d46bf9845bede660a8a18
 // One independent pure call per step. Cross all on/only/advisory flags and
 // 11 verdicts with 93 scenarios: edits 2..4 x (empty bench or completed
 // two-regression streak at every combination of turns 4..6
