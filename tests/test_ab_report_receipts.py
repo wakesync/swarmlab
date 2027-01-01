@@ -57,7 +57,7 @@ def study(
 def test_verified(tmp_path: Path, tie: bool) -> None:
     roots, pins = study(tmp_path, tie)
     assert check(roots)["verdict"] == "INCONCLUSIVE"
-    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+    result = check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
     assert result["verdict"] == ("VERIFIED_TIE" if tie else "VERIFIED_WIN"), result.get("location")
     rejected, passed = result["blocks"][0][0]["curve"]
     assert rejected["metric"] is None
@@ -65,7 +65,12 @@ def test_verified(tmp_path: Path, tie: bool) -> None:
     emit(tmp_path / "out", result)
     assert "UNVERIFIED_" not in str(result)
     assert "signed Witness receipts" in (tmp_path / "out/audit.md").read_text()
-    assert check(roots, receipt_pins=pins, trusted_pubkeys={"0" * 64})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={"0" * 64})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
     assert check(roots, receipt_pins=pins)["verdict"] == "REFUSED"
 
 
@@ -78,7 +83,7 @@ def test_bad_receipts(tmp_path: Path) -> None:
     receipt = VerificationReceipt.model_validate_json(raw)
 
     def refused() -> None:
-        result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+        result = check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
         assert result["verdict"] == "REFUSED" and result["location"]["file"] == path.name
 
     path.unlink()
@@ -135,7 +140,12 @@ def test_bad_receipts(tmp_path: Path) -> None:
 
 def test_arm_and_block_binding(tmp_path: Path) -> None:
     roots, pins = study(tmp_path, scores=(5, 7, 8))
-    assert check(roots[::-1], receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots[::-1], receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
     for root in roots:
         a, c = root / ARMS[0], root / ARMS[2]
         a.rename(root / "temp")
@@ -144,7 +154,12 @@ def test_arm_and_block_binding(tmp_path: Path) -> None:
         for folder in (a, c):
             path = folder / "meta.json"
             put(path, {**get(path), "arm": folder.name})
-    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
 
 
 def test_clear_controls(tmp_path: Path) -> None:
@@ -162,7 +177,12 @@ def test_clear_controls(tmp_path: Path) -> None:
             status["summary"].update(promoted=0, best={"p": 10})
             status["summary"]["legs"][1].update(promoted=False, improved=False)
             put(path, status)
-    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
 
 
 @pytest.mark.parametrize(
@@ -233,7 +253,7 @@ def test_submission(tmp_path: Path, case: str) -> None:
         path.write_text(receipt.model_dump_json() + "\n")
     _save(ledger, rows)
     put(folder / "status.json", status)
-    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+    result = check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
     if case in ("failure", "empty"):
         assert result["verdict"] == "INCONCLUSIVE", result.get("location", result.get("errors"))
         assert result["blocks"][0][1]["verified"] == 0
@@ -244,16 +264,21 @@ def test_submission(tmp_path: Path, case: str) -> None:
 def test_pins_and_refusal(tmp_path: Path) -> None:
     roots, pins = study(tmp_path)
     extra = {**pins, (1, ARMS[0], "extra", "extra"): "0" * 64}
-    result = check(roots, receipt_pins=extra, trusted_pubkeys={KEY})
+    result = check(roots, receipt_pins=extra, expected_baseline_metric=10, trusted_pubkeys={KEY})
     assert result["verdict"] == "REFUSED" and result["location"] == {"file": "receipt_pins"}
     missing = pins.copy()
     missing.popitem()
-    assert check(roots, receipt_pins=missing, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=missing, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
     path = roots[0] / ARMS[0] / "status.json"
     status = get(path)
     status["summary"]["promoted"] = 0
     put(path, status)
-    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+    result = check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
     assert result["verdict"] == "REFUSED" and result["score_evidence"] != "verified_receipts"
     assert "best_verified_s" not in str(result)
 
@@ -273,7 +298,7 @@ def test_no_receipts_checked(tmp_path: Path) -> None:
         summary.update(episodes_finished=1, promoted=0, best={"p": 10}, cost_usd=0.1)
         put(folder / "status.json", status)
     _record_turns(roots)
-    result = check(roots, receipt_pins={}, trusted_pubkeys=set())
+    result = check(roots, receipt_pins={}, expected_baseline_metric=10, trusted_pubkeys=set())
     assert result["verdict"] == "INCONCLUSIVE", result.get("location")
     assert result["score_evidence"] == "no_receipts_checked"
     assert "best_verified_s" not in str(result)
@@ -281,15 +306,29 @@ def test_no_receipts_checked(tmp_path: Path) -> None:
     emit(tmp_path / "out", result)
     text = (tmp_path / "out/audit.md").read_text()
     assert "No signed Witness receipts checked" in text
-    assert "Scores backed" not in text
+    assert "Scores backed" not in text and "verified receipts" not in text
+    arm = result["blocks"][0][0]
+    assert not {"verified", "verified_pass_rate", "best_verified_s"} & arm.keys()
+    assert {"unverified_passes", "unverified_pass_rate", "best_unverified_s"} <= arm.keys()
 
 
 def test_signed_maximize(tmp_path: Path) -> None:
     roots, pins = study(tmp_path, scores=(11, 12, 13))
-    result = audit(roots, direction="maximize", receipt_pins=pins, trusted_pubkeys={KEY})
+    result = audit(
+        roots,
+        direction="maximize",
+        receipt_pins=pins,
+        expected_baseline_metric=10,
+        trusted_pubkeys={KEY},
+    )
     assert result["verdict"] == "VERIFIED_WIN"
     assert result["score_evidence"] == "verified_receipts"
-    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
 
 
 @pytest.mark.parametrize(
@@ -350,7 +389,7 @@ def test_signed_progression(
                 best={"p": min(scores)},
             )
             put(folder / "status.json", status)
-    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY})
+    result = check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})
     assert result["verdict"] == "VERIFIED_TIE", result.get("location", result.get("errors"))
     assert result["score_evidence"] == "verified_receipts"
     curve = result["blocks"][0][0]["curve"]
@@ -379,4 +418,77 @@ def test_signed_progression(
     status["summary"]["legs"][bad_idx]["promoted"] = True
     status["summary"]["promoted"] = sum(flags) + 1
     put(folder / "status.json", status)
-    assert check(roots, receipt_pins=pins, trusted_pubkeys={KEY})["verdict"] == "REFUSED"
+    assert (
+        check(roots, receipt_pins=pins, expected_baseline_metric=10, trusted_pubkeys={KEY})[
+            "verdict"
+        ]
+        == "REFUSED"
+    )
+
+
+def test_baseline_pin(tmp_path: Path) -> None:
+    roots, pins = study(tmp_path, scores=(5, 7, 8))
+    options: Row = dict(receipt_pins=pins, trusted_pubkeys={KEY})
+    assert check(roots, **options)["verdict"] == "REFUSED"
+    result = check(roots, expected_baseline_metric=11, **options)
+    assert (
+        result["verdict"] == "REFUSED" and result["location"]["file"] == "expected_baseline_metric"
+    )
+    for root in roots:
+        for arm in ARMS:
+            folder = root / arm
+            status = get(folder / "status.json")
+            status["baseline_metric"] = 4.0
+            status["summary"].update(promoted=0, best={"p": 4})
+            status["summary"]["legs"][-1]["promoted"] = False
+            put(folder / "status.json", status)
+            ledger = folder / "ledger.jsonl"
+            rows = _events(ledger)
+            for row in rows[-2:]:
+                row["payload"]["promoted"] = False
+            _save(ledger, rows)
+    for pin in (None, 4.0, 10):
+        assert check(roots, expected_baseline_metric=pin, **options)["verdict"] == "REFUSED"
+
+
+@pytest.mark.parametrize("field", ["command_sha256", "environment_digest", "hostile_set_sha256"])
+def test_study_bindings(tmp_path: Path, field: str) -> None:
+    roots, pins = study(tmp_path)
+    folder = roots[-1] / ARMS[2]
+    path = folder / "receipts.jsonl"
+    old = VerificationReceipt.model_validate_json(path.read_bytes())
+    problem = PROBLEM
+    if field == "command_sha256":
+        verifier = PROBLEM.verifier.model_copy(update={"command": ("other",)})
+        problem = PROBLEM.model_copy(update={"verifier": verifier})
+    receipt = sign_receipt(
+        unsigned(
+            attempt_id=old.attempt_id,
+            metric_value=5.0,
+            environment_digest="d" * 64
+            if field == "environment_digest"
+            else old.environment_digest,
+        ),
+        problem,
+        ATTEMPT,
+        hostile=("other",) if field == "hostile_set_sha256" else ("false",),
+    )
+    assert getattr(receipt, field) != getattr(old, field)
+    path.write_text(receipt.model_dump_json() + "\n")
+    pins[len(roots), folder.name, get(folder / "status.json")["run_id"], old.attempt_id] = (
+        receipt.receipt_id
+    )
+    ledger = folder / "ledger.jsonl"
+    rows = _events(ledger)
+    rows[-2]["payload"]["receipt_id"] = receipt.receipt_id
+    _save(ledger, rows)
+    result = check(roots, receipt_pins=pins, trusted_pubkeys={KEY}, expected_baseline_metric=10)
+    assert result["verdict"] == "REFUSED" and result["location"]["file"] == path.name
+
+
+@pytest.mark.parametrize("pins", [list[object](), set[object]()])
+def test_non_mapping_pins(tmp_path: Path, pins: object) -> None:
+    result = check(
+        [tmp_path], receipt_pins=pins, trusted_pubkeys={KEY}, expected_baseline_metric=10
+    )
+    assert result["verdict"] == "REFUSED" and result["location"] == {"file": "receipt_pins"}

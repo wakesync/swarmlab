@@ -1,6 +1,6 @@
 """Audit closed Phase 1 directories. By default scores are unverified telemetry.
 
-With independent receipt pins and Witness keys, also validate each arm's private
+With independent baseline and receipt pins and Witness keys, also validate each arm's private
 receipts.jsonl before upgrading a telemetry outcome. This does not authenticate
 experimental provenance. Without pins, if records agree and the tests below pass, telemetry_outcome says
 UNVERIFIED_WIN or UNVERIFIED_TIE. In this text a win or TIE means only that outcome.
@@ -29,7 +29,7 @@ Evidence contract for a win:
   present. Only promoted scores move the incumbent or hit the target.
   Summary best, promoted count and total cost must agree. Rates, failure
   counts, areas and tests are computed, not read. A verified run without a
-  promotion retains the baseline. Early budget stops need the finished count,
+  promotion retains the baseline only in telemetry mode. Early budget stops need the finished count,
   leg spend and budget spend at cap. Caps, totals and cumulative report costs
   allow 1e-7 USD float error; curve costs may round to four decimals (0.00005)
   only with independent exact per-leg spend in status. Area ends at the cap.
@@ -1128,6 +1128,7 @@ def _compute(
     if oracles or not legs:
         flags.add("incomplete_telemetry")
     if best is None and passes:
+        _require(signed is None)
         best = baseline
     if best is None:
         flags.add("no_score")
@@ -1456,6 +1457,7 @@ def _verify_scores(
     arm: str,
     pins: ReceiptPins,
     keys: TrustedPubkeys,
+    bindings: Row,
     seen: set[str],
 ) -> dict[str, Fraction]:
     """Require one independently pinned primary per submitted Fleet attempt.
@@ -1486,6 +1488,11 @@ def _verify_scores(
             )
             _require(_number(wire["metric_value"]) == Fraction(str(receipt.metric_value)))
         _require(receipt_evidence_supported(receipt, trusted_pubkeys=keys, require_signed=True))
+        for field in ("command_sha256", "environment_digest", "hostile_set_sha256"):
+            if field == "hostile_set_sha256" and receipt.verdict is not Verdict.PASS:
+                continue
+            digest = getattr(receipt, field)
+            _require(digest and bindings.setdefault(field, digest) == digest)
         token = "signature:" + _text(receipt.signature_hex)
         _require(token not in seen)
         seen.add(token)
@@ -1542,6 +1549,7 @@ def _block(
     disagreements: set[str],
     untracked: set[str],
     signatures: set[str],
+    bindings: Row,
     receipt_pins: ReceiptPins | None,
     trusted_pubkeys: TrustedPubkeys | None,
 ) -> list[Row]:
@@ -1619,6 +1627,7 @@ def _block(
                 name,
                 receipt_pins,
                 trusted_pubkeys,
+                bindings,
                 signatures,
             )
         configs.append(config)
@@ -1842,8 +1851,9 @@ def audit(
     allow_unmatched: bool = False,
     receipt_pins: ReceiptPins | None = None,
     trusted_pubkeys: TrustedPubkeys | None = None,
+    expected_baseline_metric: str | float | None = None,
 ) -> Row:
-    """Supply both trusted Witness keys and independent
+    """Supply an independent expected_baseline_metric, trusted Witness keys and
     (one-based root index, arm, fleet run, attempt) to
     receipt ID pins for verified verdicts. Never derive pins from the audit input.
     Each arm needs receipts.jsonl with one VerificationReceipt per submitted leg.
@@ -1858,8 +1868,13 @@ def audit(
         _require(1 <= len(roots) <= 24 and direction in ("minimize", "maximize"))
         _require((receipt_pins is None) == (trusted_pubkeys is None))
         _require(not isinstance(trusted_pubkeys, str))
+        _require((receipt_pins is None) == (expected_baseline_metric is None))
+        baseline_pin: Fraction | None = None
         if receipt_pins is not None:
             context = dict(file="receipt_pins")
+            _require(isinstance(receipt_pins, Mapping))  # pyright: ignore[reportUnnecessaryIsInstance]
+            _require(type(expected_baseline_metric) in (str, int, float))
+            baseline_pin = _decimal(str(expected_baseline_metric))
             _require(
                 all(
                     type(k) is tuple
@@ -1880,6 +1895,7 @@ def audit(
         blocks: list[list[Row]] = []
         episodes = 0
         signatures: set[str] = set()
+        bindings: Row = {}
         for i, root in enumerate(roots, 1):
             block = _block(
                 root,
@@ -1894,12 +1910,16 @@ def audit(
                 disagreements,
                 untracked,
                 signatures,
+                bindings,
                 receipt_pins,
                 trusted_pubkeys,
             )
             episodes += sum(arm["episodes_completed"] for arm in block)
             _require(episodes <= MAX_ROWS)
             blocks.append(block)
+        if receipt_pins is not None:
+            context = dict(file="expected_baseline_metric")
+            _require(all(c.get("baseline_metric") == baseline_pin for c in configs))
         matching: dict[str, str] = {}
         for k in REQUIRED + EXTRA:
             values = [c[k] for c in configs if k in c]
@@ -1954,8 +1974,8 @@ def audit(
                 return _public(result)
             result["score_evidence"] = "verified_receipts"
             result["scope"] = (
-                "Signed Witness scores pinned by one-based block index, arm, run and attempt. Strict improvements recomputed in leg completion order (min_delta=0). Costs, model identity, "
-                "baseline and experimental conditions remain telemetry. Router deltas include other traffic. "
+                "Signed Witness scores pinned by one-based block index, arm, run and attempt. Caller-pinned baseline. Strict improvements recomputed in leg completion order (min_delta=0). Costs, model identity "
+                "and experimental conditions remain telemetry. Router deltas include other traffic. "
                 + COMMON_NOTE.replace("UNVERIFIED_", "VERIFIED_")
             )
             result["rule"] = RULE.replace("UNVERIFIED_", "VERIFIED_")
@@ -2013,10 +2033,10 @@ def emit(out: Path, result: Row) -> None:
         + result["verdict"]
         + (
             "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
-            if result["score_evidence"] == SCORE_EVIDENCE
-            else "\n\n**No signed Witness receipts checked.** Outcome: "
-            if result["score_evidence"] == "no_receipts_checked"
+            if result["score_evidence"] not in ("verified_receipts", "no_receipts_checked")
             else "\n\n**Scores backed by signed Witness receipts.** Outcome: "
+            if result["score_evidence"] == "verified_receipts"
+            else "\n\n**No signed Witness receipts checked.** Outcome: "
         )
         + (
             (result["telemetry_outcome"] or "none")
