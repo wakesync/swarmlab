@@ -1,7 +1,12 @@
 // covered_files: src/swarmlab/rlvr/env_server.py, src/swarmlab/core/rlvr_session.py
-// last_checked_digest: d2ba2e9baaac510405b71fa383b1af9b2371044d8472fc1a2b26dded6df4d0cb
+// last_checked_digest: 77bce2268f251f964f2fb6968aec3e852baeb4926b51e6de695e4f4b3b066ccd
 // PR #35 R1: independent grading on two one-slot daemons. An environment
 // is keyed by its work daemon_id; 0 denotes no witness or no lock owner.
+// Scope in env_server.py: one reservation, whose work is always node 1 and witness node 2.
+// NodePool alone decides which daemons these are, whether they are free, how many
+// reservations share them, and when a witness is really booked: at reset for a pair, at
+// score for a dedicated host, never for a same-node fallback. The server takes the slots
+// here before it asks the pool and returns them after the pool has released its own.
 module rlvr_session_lifecycle {
   pure val nodes = Set(1, 2)
   pure def peer(n: int): int = 3 - n
@@ -100,6 +105,43 @@ module rlvr_session_lifecycle {
   }
   action step = stepWith(false)
   action buggyStep = stepWith(true)
+
+  // Each control below adds one faulty action to the fixed step.
+  // Stop is complete although a reset is still creating its session.
+  action buggyStopStep = any {
+    step,
+    all { registryFree, s.status == "stopping", s.closing == Set(),
+          s' = s.with("status", "stopped") }
+  }
+  // Cleanup returns the work slot and forgets the witness slot.
+  action buggyLeakStep = {
+    nondet n = nodes.oneOf()
+    any {
+      step,
+      all { registryFree, s.closing.contains(n), not(busy(n)),
+            s' = { ...drop(n), slots: adjust(s.slots, n, -1) } }
+    }
+  }
+  // Reset does not look at the slots that the other environment holds.
+  action buggyOverbookStep = {
+    nondet n = nodes.oneOf()
+    any {
+      step,
+      all { registryFree, s.status == "serving", s.env.get(n).phase == "idle",
+            s' = { ...s, env: s.env.set(n, { phase: "creating", witness: peer(n) }),
+                   slots: adjust(adjust(s.slots, n, 1), peer(n), 1) } }
+    }
+  }
+  // Score gives its witness back and grades on the daemon that did the work.
+  action buggySelfGradeStep = {
+    nondet n = nodes.oneOf()
+    any {
+      step,
+      all { registryFree, active.contains(n), not(busy(n)),
+            s' = { ...s, env: s.env.set(n, { phase: "scoring", witness: 0 }),
+                   slots: adjust(s.slots, s.env.get(n).witness, -1) } }
+    }
+  }
 
   // Require two published owners, not temporary pending contention.
   val inv_no_slot_deadlock = s.status != "serving" or active != nodes or active.exists(n => canGrade(n))
