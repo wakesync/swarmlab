@@ -28,6 +28,7 @@ SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
 REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "portfolio_allocation",
     "gpu_slot_pool_lifecycle",
     "referee_two_gate",
     "map_elites_archive",
@@ -100,6 +101,17 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample portfolio_allocation inv_worker_room step=overbook seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_hill_max step=overfill seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_inference step=crossTier seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_eligible step=wakePaused seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_eligible step=useDrained seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_totals step=miscount seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_minimums step=lowFirst seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_exhausted step=oneRound seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_proportional step=strict seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_placement step=firstFit seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_capped_flag step=flagFull seed=35 exit=1",
         "PASS counterexample gpu_slot_pool_lifecycle inv_reserve step=reuseDirty seed=35 exit=1",
         "PASS counterexample gpu_slot_pool_lifecycle inv_refusal step=partial seed=35 exit=1",
         "PASS counterexample gpu_slot_pool_lifecycle inv_release step=splitLease seed=35 exit=1",
