@@ -202,7 +202,7 @@ def _check_reserve(task: str, rows: list[Row], n: int, minimum: int) -> None:
         raise ValueError(f"inconsistent problem_family: {task}")
 
 
-def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> set[int]:
+def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> dict[str, str]:
     am._check_held_out(held, events)
     external = held["repo"] + held["harness"]
     links = am._firewall_groups(rows + external)
@@ -213,7 +213,19 @@ def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> 
     for i, row in enumerate(rows):
         if am._mark(row) or firewall.overlap(row) or internal.overlap(row):
             sources.add(links.full[i])
-    return {id(r) for i, r in enumerate(rows) if links.full[i] in sources or i in links.unread}
+    unread_groups = {links.full[i] for i in links.unread}
+    if unread_groups & sources:
+        raise ValueError("decode_limit: a row linked to held-out data cannot be read in full")
+    blocked: dict[str, str] = {}
+    for i, row in enumerate(rows):
+        request = row.get("request_id")
+        if not isinstance(request, str):
+            continue
+        if links.full[i] in sources:
+            blocked[request] = "held_out_firewall_link"
+        elif links.full[i] in unread_groups:
+            blocked[request] = "decode_limit" if i in links.unread else "decode_limit_link"
+    return blocked
 
 
 def _schema(raw: str) -> Row:
@@ -380,10 +392,8 @@ def partition_and_seal_arm_c(
         ):
             keys: Keys = set()
             try:
-                reason = (
-                    "held_out_firewall_link"
-                    if id(row) in blocked
-                    else _reason(row, C, attested[row["request_id"]])
+                reason = blocked.get(row["request_id"]) or _reason(
+                    row, C, attested[row["request_id"]]
                 )
                 if not reason:
                     keys = _keys(row)
@@ -626,7 +636,26 @@ def match_arms_against_sealed_c(
         "harness_id",
         "rights_class",
     }
-    for candidate in b_rows:
+    # Excluded draws leave only audit reasons, not bridge payloads. Keep every
+    # retained reserve in the graph, including failed D and unselected C.
+    raw = [r for r in b_rows if isinstance(cast(object, r), dict)]
+    reserves = [*data["c_reserve"], *reserve]
+    claims = Counter(
+        key
+        for row in (*raw, *reserves, *held_out_repo, *held_out_harness)
+        for kind, key in am._id_links(row)
+        if kind == "request"
+    )
+    bridges: list[Row] = []
+    for candidate in raw:
+        try:
+            canonical(candidate)
+        except (TypeError, ValueError):
+            # Keep readable links but never export a repaired copy.
+            payload = json.dumps(candidate, default=lambda _: None)
+            bridges.append(json.loads(payload, parse_constant=lambda _: None))
+            continue
+        bridges.append(candidate)
         try:
             if (
                 not isinstance(candidate.get("metadata", {}), dict)
@@ -638,10 +667,10 @@ def match_arms_against_sealed_c(
                 flat.append(candidate)
         except (AttributeError, KeyError, ValueError, TypeError):
             continue
-    # Even rejected rows can bridge an otherwise clean candidate to held-out data.
-    bridges = [r for r in b_rows if isinstance(cast(object, r), dict)]
-    blocked = _blocked([*c, *bridges, *passed], held, router_events)
-    if any(id(row) in blocked for row in c):
+    blocked = _blocked([*reserves, *bridges], held, router_events)
+    if any(claims[am._key(row["request_id"])] > 1 for row in c):
+        raise ValueError("request_id_reused: sealed C")
+    if any(row["request_id"] in blocked for row in c):
         raise ValueError("held-out link to sealed C")
     for arm, pool in ((B, flat), (D, passed)):
         enriched = distill.enrich_provenance_from_router_events(pool, router_events)
@@ -651,7 +680,8 @@ def match_arms_against_sealed_c(
                     row.get("problem_id") in families
                     and row.get("problem_family") == families[row["problem_id"]]
                     and not _reason(row, arm, attested)
-                    and id(row) not in blocked
+                    and row["request_id"] not in blocked
+                    and claims[am._key(row["request_id"])] == 1
                     and not fixed.intersection(_keys(row))
                 ):
                     pools[arm].append(row)

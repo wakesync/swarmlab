@@ -49,7 +49,7 @@ def events(rows: list[Row]) -> list[Row]:
     return [dict(http=200, **{k: r[k] for k in keys}) for r in rows + REPO + HARNESS]
 
 
-def seal(rows: list[Row]) -> s.SealedArmCManifest:
+def seal(rows: list[Row], reserve: int = 5) -> s.SealedArmCManifest:
     return s.partition_and_seal_arm_c(
         42,
         [TASK],
@@ -57,7 +57,7 @@ def seal(rows: list[Row]) -> s.SealedArmCManifest:
         REPO,
         HARNESS,
         events(rows),
-        c_reserve_per_task=5,
+        c_reserve_per_task=reserve,
         c_selected_per_task=5,
         min_families=1,
     )
@@ -201,6 +201,62 @@ def test_firewall_before_selection(edit: bool, monkeypatch: pytest.MonkeyPatch) 
     result = match(m, b, [grade(r) for r in reserve])
     assert b[0] not in result.arms[s.B]
     assert reserve[0]["request_id"] not in {r["request_id"] for r in result.arms[s.D]}
+
+
+@pytest.mark.parametrize("failed_d", [False, True])
+def test_reserve_bridge(failed_d: bool) -> None:
+    m = seal([draw(i) for i in range(12)], reserve=6)
+    d = [grade(r) for r in m.records["d_reserve"]]
+    bridge = m.records["c_reserve"][-1]
+    if failed_d:
+        bridge = m.records["d_reserve"][-1]
+        d[-1].update(verdict="fail", evidence_level=0, witness_verified=False)
+    b = [draw(i, model="deepseek-r1") for i in range(30, 36)]
+    b[0]["root_attempt_id"] = bridge["attempt_id"]
+    spare = draw(40, model="deepseek-r1")
+    spare.update(root_attempt_id=REPO[0]["attempt_id"], token_count=None)
+    spare["messages"][-1]["content"] = bridge["diff"]
+    assert match(m, [*b, spare], d).arms[s.B] == match(m, b[1:], d).arms[s.B]
+
+
+def test_decode_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.rlvr import arm_matcher
+
+    monkeypatch.setattr(arm_matcher, "_MAX_DECODED_CHARS", 4096)
+    rows = [draw(i) for i in range(12)]
+    rows[0]["messages"][-1]["content"] = "x" * 8192
+    rows[1]["root_attempt_id"] = rows[0]["attempt_id"]
+    reasons = {r["attempt_index"]: r["reason"] for r in seal(rows).records["exclusions"]}
+    assert reasons == {0: "decode_limit", 1: "decode_limit_link"}
+    m, b, d = inputs()
+    spare = draw(40, model="deepseek-r1")
+    spare["messages"][-1]["content"] = "x" * 8192
+    spare["root_attempt_id"] = b[0]["attempt_id"]
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, [*b, spare], d)
+    spare["root_attempt_id"] = REPO[0]["attempt_id"]
+    with pytest.raises(ValueError, match="decode_limit: a row linked"):
+        match(m, [*b, spare], d)
+
+
+def test_nonfinite_bridge() -> None:
+    m, b, d = inputs()
+    spare = draw(40, model="deepseek-r1")
+    spare["messages"][-1]["content"] = {"bad": float("nan")}
+    assert match(m, [*b, spare], d) == match(m, b, d)
+    spare.update(root_attempt_id=b[0]["attempt_id"], parent_attempt_id=REPO[0]["attempt_id"])
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, [*b, spare], d)
+
+
+def test_rejected_request_claim() -> None:
+    m, b, d = inputs()
+    spare = dict(draw(40, model="deepseek-r1"), token_count=None, request_id=b[0]["request_id"])
+    router = events(b + m.records["c_reserve"] + m.records["d_reserve"])
+    with pytest.raises(ValueError, match="infeasible"):
+        s.match_arms_against_sealed_c(
+            m, m.manifest_digest, [*b, spare], d, REPO, HARNESS, router, min_families=1
+        )
 
 
 def test_malformed_spares() -> None:
