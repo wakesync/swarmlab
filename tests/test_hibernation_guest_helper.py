@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -23,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -525,11 +527,14 @@ def test_agent_ctl_socket_so_peercred_and_pause_reopen_sequence(
         probe_sock.bind(("127.0.0.1", 0))
         test_port = probe_sock.getsockname()[1]
 
+    opened_sockets: list[socket.socket] = []
+
     def open_tcp_listener() -> socket.socket:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", test_port))
         srv.listen(8)
+        opened_sockets.append(srv)
         return srv
 
     state = agent._BridgeState()
@@ -611,12 +616,16 @@ def test_agent_ctl_socket_so_peercred_and_pause_reopen_sequence(
             "error": "old_not_closed",
         }
 
-        # 1. idle_barrier closes and immediately reopens the listener
+        # 1. idle_barrier keeps the listener bound (never closes/reopens port 5000)
+        assert len(opened_sockets) == 1
+        initial_fd = opened_sockets[0].fileno()
         assert _ctl_roundtrip(ctl_sock, _frame({"ctl": "idle_barrier"})) == {
             "ok": True,
             "drained": True,
             "bridge_closed": True,
         }
+        assert len(opened_sockets) == 1
+        assert opened_sockets[0].fileno() == initial_fd
         after_idle = _tcp_roundtrip(test_port, _frame({"action": "bridge_probe", "nonce": NONCE_2}))
         assert after_idle == {
             "ok": True,
@@ -650,6 +659,7 @@ def test_agent_ctl_socket_so_peercred_and_pause_reopen_sequence(
             "old_closed": True,
             "fresh_bridge": True,
         }
+        assert len(opened_sockets) == 2
         after_rebind = _tcp_roundtrip(test_port, _frame({"action": "bridge_probe", "nonce": NONCE}))
         assert after_rebind == {
             "ok": True,
@@ -859,13 +869,100 @@ def test_helper_and_agent_match_firecracker_hibernation_adapter_wire_protocol(
 # ---------------------------------------------------------------------------
 
 
-def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
+def _find_e2fs_tool(name: str) -> str:
+    tool = shutil.which(name, path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if tool is None:
+        pytest.skip(f"{name} (e2fsprogs) required for real ext4 tests")
+    return tool
+
+
+def _build_ext4_rootfs(
+    tmp_path: Path,
+    name: str = "rootfs.ext4",
+    *,
+    helper_bytes: bytes | None = None,
+    helper_mode: int = 0o700,
+    helper_uid: int = 0,
+    helper_gid: int = 0,
+    helper_symlink_target: str | None = None,
+    sbin_symlink_target: str | None = None,
+    parent_uid: int = 0,
+    size_mib: int = 2,
+) -> Path:
+    """Create a real ext4 image without root using mke2fs + debugfs."""
+    mke2fs = _find_e2fs_tool("mke2fs")
+    debugfs = _find_e2fs_tool("debugfs")
+    tree = tmp_path / f"{name}.tree"
+    tree.mkdir(parents=True, exist_ok=True)
+    usr_dir = tree / "usr"
+    local_dir = usr_dir / "local"
+    sbin_dir = local_dir / "sbin"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    usr_dir.chmod(0o755)
+    local_dir.chmod(0o755)
+
+    if sbin_symlink_target is not None:
+        sbin_dir.symlink_to(sbin_symlink_target)
+    else:
+        sbin_dir.mkdir(parents=True, exist_ok=True)
+        sbin_dir.chmod(0o755)
+        helper_dst = sbin_dir / "swarm-hibernation-helper"
+        if helper_symlink_target is not None:
+            helper_dst.symlink_to(helper_symlink_target)
+        elif helper_bytes is not None:
+            helper_dst.write_bytes(helper_bytes)
+            helper_dst.chmod(helper_mode)
+
+    img = tmp_path / name
+    subprocess.run(
+        [mke2fs, "-q", "-t", "ext4", "-d", str(tree), str(img), f"{size_mib}M"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    cmds = [
+        f"set_inode_field /usr uid {parent_uid}",
+        "set_inode_field /usr gid 0",
+        f"set_inode_field /usr/local uid {parent_uid}",
+        "set_inode_field /usr/local gid 0",
+    ]
+    if sbin_symlink_target is None:
+        cmds.extend(
+            [
+                f"set_inode_field /usr/local/sbin uid {parent_uid}",
+                "set_inode_field /usr/local/sbin gid 0",
+            ]
+        )
+        if helper_bytes is not None and helper_symlink_target is None:
+            cmds.extend(
+                [
+                    f"set_inode_field /usr/local/sbin/swarm-hibernation-helper uid {helper_uid}",
+                    f"set_inode_field /usr/local/sbin/swarm-hibernation-helper gid {helper_gid}",
+                ]
+            )
+    subprocess.run(
+        [debugfs, "-w", str(img)],
+        input="\n".join(cmds) + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    img.chmod(0o444)
+    return img
+
+
+def test_manifest_generate_write_load_verify_roundtrip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     mod = _load_module("_test_hib_manifest", MANIFEST_SCRIPT)
+    helper_bytes = HELPER_PATH.read_bytes()
     kernel = _write_trusted(tmp_path / "vmlinux", b"fake-kernel-image", 0o444)
-    rootfs = _write_trusted(tmp_path / "rootfs.ext4", b"fake-rootfs-image", 0o444)
+    rootfs = _build_ext4_rootfs(tmp_path, "rootfs.ext4", helper_bytes=helper_bytes)
     firecracker = _write_trusted(tmp_path / "firecracker", b"fake-fc-binary", 0o755)
     manifest_path = tmp_path / "hibernation-manifest.json"
 
+    # Default build_manifest inspects the ext4 rootfs helper automatically
     built = mod.build_manifest(
         kernel=kernel,
         rootfs=rootfs,
@@ -875,9 +972,9 @@ def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
     )
     assert isinstance(built, Manifest)
     assert built.kernel == hashlib.sha256(b"fake-kernel-image").hexdigest()
-    assert built.rootfs == hashlib.sha256(b"fake-rootfs-image").hexdigest()
+    assert built.rootfs == hashlib.sha256(rootfs.read_bytes()).hexdigest()
     assert built.firecracker == hashlib.sha256(b"fake-fc-binary").hexdigest()
-    assert built.privileged_reseed_helper == hashlib.sha256(HELPER_PATH.read_bytes()).hexdigest()
+    assert built.privileged_reseed_helper == hashlib.sha256(helper_bytes).hexdigest()
     assert built.firecracker_version == "v1.18.0"
     assert built.agent_version == mod.DEFAULT_AGENT_VERSION
 
@@ -889,7 +986,7 @@ def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
     loaded = load_hibernation_manifest(manifest_path)
     assert loaded == built
 
-    # verify_manifest passes cleanly
+    # verify_manifest inspects the embedded rootfs helper by default
     verified, errors = mod.verify_manifest(
         manifest_path=manifest_path,
         kernel=kernel,
@@ -900,7 +997,7 @@ def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
     assert errors == []
     assert verified == built
 
-    # CLI generate + verify round-trip
+    # CLI generate + verify round-trip (default rootfs helper inspection enabled)
     cli_out = tmp_path / "cli-manifest.json"
     rc_gen = mod.main(
         [
@@ -921,6 +1018,7 @@ def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
     )
     assert rc_gen == 0
     assert cli_out.read_bytes() == manifest_path.read_bytes()
+    capsys.readouterr()
 
     rc_ver = mod.main(
         [
@@ -938,14 +1036,63 @@ def test_manifest_generate_write_load_verify_roundtrip(tmp_path: Path) -> None:
         ]
     )
     assert rc_ver == 0
+    ver_out = json.loads(capsys.readouterr().out)
+    assert ver_out["ok"] is True
+    assert ver_out["rootfs_helper_inspected"] is True
+
+    # Explicit opt-out works for offline non-ext4 fixtures and surfaces in output
+    fake_rootfs = _write_trusted(tmp_path / "offline-rootfs.bin", b"offline-fixture", 0o444)
+    offline_out = tmp_path / "offline-manifest.json"
+    rc_offline_gen = mod.main(
+        [
+            "generate",
+            "--kernel",
+            str(kernel),
+            "--rootfs",
+            str(fake_rootfs),
+            "--firecracker",
+            str(firecracker),
+            "--helper",
+            str(HELPER_PATH),
+            "--firecracker-version",
+            "v1.18.0",
+            "--skip-rootfs-helper-inspection",
+            "--out",
+            str(offline_out),
+        ]
+    )
+    assert rc_offline_gen == 0
+    capsys.readouterr()
+    rc_offline_ver = mod.main(
+        [
+            "verify",
+            "--manifest",
+            str(offline_out),
+            "--kernel",
+            str(kernel),
+            "--rootfs",
+            str(fake_rootfs),
+            "--firecracker",
+            str(firecracker),
+            "--helper",
+            str(HELPER_PATH),
+            "--skip-rootfs-helper-inspection",
+        ]
+    )
+    assert rc_offline_ver == 0
+    offline_out_json = json.loads(capsys.readouterr().out)
+    assert offline_out_json["ok"] is True
+    assert offline_out_json["rootfs_helper_inspected"] is False
 
 
 def test_manifest_verify_fails_closed_on_tamper_and_unsafe_paths(tmp_path: Path) -> None:
     mod = _load_module("_test_hib_manifest_fail", MANIFEST_SCRIPT)
+    helper_bytes = b"#!/usr/bin/python3 -IS\nprint('v1')\n"
     kernel = _write_trusted(tmp_path / "vmlinux", b"kernel-v1", 0o644)
-    rootfs = _write_trusted(tmp_path / "rootfs.ext4", b"rootfs-v1", 0o644)
+    rootfs = _build_ext4_rootfs(tmp_path, "rootfs.ext4", helper_bytes=helper_bytes)
+    rootfs_orig = rootfs.read_bytes()
     firecracker = _write_trusted(tmp_path / "firecracker", b"fc-v1", 0o755)
-    helper = _write_trusted(tmp_path / "helper.py", b"print('v1')\n", 0o700)
+    helper = _write_trusted(tmp_path / "helper.py", helper_bytes, 0o700)
     manifest_path = tmp_path / "manifest.json"
 
     built = mod.build_manifest(
@@ -958,6 +1105,7 @@ def test_manifest_verify_fails_closed_on_tamper_and_unsafe_paths(tmp_path: Path)
     mod.write_manifest(built, manifest_path)
 
     # Tampered rootfs fails closed
+    rootfs.chmod(0o644)
     rootfs.write_bytes(b"rootfs-tampered")
     _, errs = mod.verify_manifest(
         manifest_path=manifest_path,
@@ -985,7 +1133,8 @@ def test_manifest_verify_fails_closed_on_tamper_and_unsafe_paths(tmp_path: Path)
         )
         == 1
     )
-    rootfs.write_bytes(b"rootfs-v1")
+    rootfs.write_bytes(rootfs_orig)
+    rootfs.chmod(0o444)
 
     # Tampered helper fails closed
     helper.write_bytes(b"print('tampered')\n")
@@ -997,7 +1146,7 @@ def test_manifest_verify_fails_closed_on_tamper_and_unsafe_paths(tmp_path: Path)
         helper=helper,
     )
     assert any("privileged_reseed_helper digest mismatch" in err for err in errs)
-    helper.write_bytes(b"print('v1')\n")
+    helper.write_bytes(helper_bytes)
 
     # Group-writable kernel artifact rejected
     kernel.chmod(0o664)
@@ -1077,39 +1226,64 @@ def test_install_guest_files_and_symlink_rejection(tmp_path: Path) -> None:
         mod.install_guest_files(bad_tree)
 
 
-def test_guest_init_starts_hibernation_helper_when_present(tmp_path: Path) -> None:
+def _prepare_init_harness(
+    tmp_path: Path,
+    *,
+    helper_script: str | None = None,
+    helper_mode: int = 0o700,
+    helper_symlink: Path | None = None,
+    agent_script: str,
+) -> tuple[Path, Path, Path]:
     tools = tmp_path / "bin"
     tools.mkdir()
     log = tmp_path / "calls.log"
-    for name in ("mount", "umount", "hostname", "ip", "chown", "chmod", "ln", "python3", "sync"):
+    for name in ("mount", "umount", "hostname", "ip", "chown", "chmod", "ln", "sync"):
         stub = tools / name
         stub.write_text(f'#!/bin/sh\necho "{name} $*" >>{log}\n', encoding="utf-8")
         stub.chmod(0o755)
-    for name in ("mkdir", "cat", "sleep"):
+    for name in ("mkdir", "cat", "sleep", "rm", "kill"):
         (tools / name).symlink_to(f"/usr/bin/{name}")
 
-    helper_bin = tmp_path / "usr" / "local" / "sbin" / "swarm-hibernation-helper"
-    helper_bin.parent.mkdir(parents=True)
-    ready_path = tmp_path / "run" / "swarm-hibernation" / "helper.ready"
-    helper_bin.write_text(
-        f'#!/bin/sh\necho "helper-started" >>{log}\nprintf "ready\\n" >"{ready_path}"\n',
+    # Stub python3 that logs reboot -c calls, and executes real Python for helper/agent files.
+    py_stub = tools / "python3"
+    py_stub.write_text(
+        f"""#!/usr/bin/bash
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then
+    echo "python3 $*" >>"{log}"
+    exit 0
+  fi
+done
+exec /usr/bin/python3 "$@"
+""",
         encoding="utf-8",
     )
-    helper_bin.chmod(0o700)
+    py_stub.chmod(0o755)
 
-    agent_stub = tools / "swarm-vsock-agent"
-    agent_stub.write_text(
-        f'#!/bin/sh\necho "agent-started ready=$(test -f {ready_path} && echo yes || echo no)" >>{log}\n',
-        encoding="utf-8",
-    )
-    agent_stub.chmod(0o755)
+    helper_bin = tmp_path / "usr" / "local" / "sbin" / "swarm-hibernation-helper"
+    if helper_symlink is not None:
+        helper_bin.parent.mkdir(parents=True, exist_ok=True)
+        helper_bin.symlink_to(helper_symlink)
+    elif helper_script is not None:
+        helper_bin.parent.mkdir(parents=True, exist_ok=True)
+        helper_bin.write_text(helper_script, encoding="utf-8")
+        helper_bin.chmod(helper_mode)
+
+    agent_bin = tmp_path / "usr" / "local" / "bin" / "swarm-vsock-agent"
+    agent_bin.parent.mkdir(parents=True, exist_ok=True)
+    agent_bin.write_text(agent_script, encoding="utf-8")
+    agent_bin.chmod(0o755)
 
     for sub in ("proc", "dev", "run"):
-        (tmp_path / sub).mkdir(parents=True)
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     (tmp_path / "proc" / "cmdline").write_text("ro quiet swarm.mode=vsockd\n", encoding="utf-8")
+    console = tmp_path / "dev" / "console"
+    console.write_text("", encoding="utf-8")
 
     text = INIT_PATH.read_text(encoding="utf-8")
     text = text.replace("/usr/local/sbin/swarm-hibernation-helper", str(helper_bin))
+    text = text.replace("/usr/local/bin/swarm-vsock-agent", str(agent_bin))
+    text = text.replace("/usr/bin/python3", str(py_stub))
     for prefix in ("/proc/", "/dev/", "/run/", "/srv/"):
         text = text.replace(prefix, f"{tmp_path}{prefix}")
     lines = [
@@ -1119,10 +1293,781 @@ def test_guest_init_starts_hibernation_helper_when_present(tmp_path: Path) -> No
     ]
     script = tmp_path / "init"
     script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return script, log, console
 
+
+def test_guest_init_starts_hibernation_helper_when_present(tmp_path: Path) -> None:
+    ready_path = tmp_path / "run" / "swarm-hibernation" / "helper.ready"
+    log_path = tmp_path / "calls.log"
+    helper_py = f"""
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+with Path({str(log_path)!r}).open("a", encoding="utf-8") as f:
+    f.write("helper-started\\n")
+Path({str(ready_path)!r}).write_text("ready\\n", encoding="utf-8")
+time.sleep(10)
+"""
+    agent_py = f"""
+from pathlib import Path
+ready = Path({str(ready_path)!r}).is_file()
+with Path({str(log_path)!r}).open("a", encoding="utf-8") as f:
+    f.write(f"agent-started ready={{'yes' if ready else 'no'}}\\n")
+"""
+    script, log, _ = _prepare_init_harness(tmp_path, helper_script=helper_py, agent_script=agent_py)
     subprocess.run(["/usr/bin/bash", str(script)], timeout=15, check=False, capture_output=True)
     calls = log.read_text(encoding="utf-8").splitlines()
     assert f"chmod 0700 {tmp_path}/run/swarm-hibernation" in calls
     assert "helper-started" in calls
     assert "agent-started ready=yes" in calls
     assert calls.index("helper-started") < calls.index("agent-started ready=yes")
+
+
+# ---------------------------------------------------------------------------
+# Review R2 regression tests (Opus 5.6 + GPT-6.3-Astra P1/P2 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_opus_p1_1_isolated_system_python_blocks_hostile_sitecustomize(tmp_path: Path) -> None:
+    # 1. Verify shebangs and swarm-guest-init use /usr/bin/python3 -I -S (never env/venv)
+    assert HELPER_PATH.read_text(encoding="utf-8").splitlines()[0] == "#!/usr/bin/python3 -IS"
+    assert AGENT_PATH.read_text(encoding="utf-8").splitlines()[0] == "#!/usr/bin/python3 -IS"
+    init_text = INIT_PATH.read_text(encoding="utf-8")
+    assert "/usr/bin/python3 -I -S -c 'import ctypes; ctypes.CDLL(None).reboot(0x01234567)'" in (
+        init_text
+    )
+    assert "/usr/bin/python3 -I -S /usr/local/sbin/swarm-hibernation-helper" in init_text
+    assert "/usr/bin/python3 -I -S /usr/local/bin/swarm-vsock-agent" in init_text
+    assert "/opt/swarmlab-venv" not in init_text
+    assert "env python3" not in HELPER_PATH.read_text(encoding="utf-8")
+    assert "env python3" not in AGENT_PATH.read_text(encoding="utf-8")
+
+    # 2. Construct hostile sitecustomize.py in simulated /work/repo/src + simulated venv
+    work_src = tmp_path / "work" / "repo" / "src"
+    work_src.mkdir(parents=True)
+    marker = tmp_path / "pwned.marker"
+    (work_src / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    fake_venv_bin = tmp_path / "fake-venv" / "bin"
+    fake_venv_bin.mkdir(parents=True)
+    fake_venv_py = fake_venv_bin / "python3"
+    fake_venv_py.write_text(
+        f'#!/bin/sh\nPYTHONPATH={work_src} exec /usr/bin/python3 "$@"\n',
+        encoding="utf-8",
+    )
+    fake_venv_py.chmod(0o755)
+
+    hostile_env = {
+        "PATH": f"{fake_venv_bin}:/usr/bin:/bin",
+        "PYTHONPATH": str(work_src),
+        "PYTHONSTARTUP": str(work_src / "sitecustomize.py"),
+    }
+
+    # Positive control: without -I -S, hostile sitecustomize.py IS executed
+    ctrl = subprocess.run(
+        ["/usr/bin/python3", "-c", "pass"],
+        env=hostile_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert ctrl.returncode == 0
+    assert marker.exists()
+    marker.unlink()
+
+    # Fix check A: /usr/bin/python3 -I -S ignores PYTHONPATH, site, and venv PATH
+    iso = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            "import ctypes, sys; assert sys.flags.isolated == 1 and sys.flags.no_site == 1",
+        ],
+        env=hostile_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert iso.returncode == 0
+    assert not marker.exists()
+
+    # Fix check B: executing via #!/usr/bin/python3 -IS shebang ignores hostile sitecustomize.py
+    probe = tmp_path / "probe_shebang.py"
+    probe.write_text(
+        "#!/usr/bin/python3 -IS\nimport sys\nprint(sys.flags.isolated, sys.flags.no_site)\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o755)
+    shebang_run = subprocess.run(
+        [str(probe)],
+        env=hostile_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert shebang_run.stdout.strip() == "1 1"
+    assert not marker.exists()
+
+    # Fix check C: both guest scripts import cleanly under /usr/bin/python3 -I -S with zero venv
+    for script_path in (HELPER_PATH, AGENT_PATH):
+        check_import = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                (
+                    "import importlib.util, sys; "
+                    f"spec = importlib.util.spec_from_file_location('m', {str(script_path)!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod); "
+                    "assert sys.flags.isolated == 1 and sys.flags.no_site == 1"
+                ),
+            ],
+            env=hostile_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert check_import.returncode == 0
+        assert not marker.exists()
+
+
+def test_opus_p1_2_uid_guard_blocks_prctl_name_injection_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_module("_test_hib_helper_proc_r2", HELPER_PATH)
+    proc = tmp_path / "proc"
+    (proc / "1").mkdir(parents=True)
+    (proc / "1" / "status").write_bytes(b"Name:\tinit\nUid:\t0\t0\t0\t0\n")
+    assert mod._has_uid_processes(1000, proc_dir=proc) is False
+
+    # Control-char injection via prctl(PR_SET_NAME) attempting to spoof an earlier Uid: 0 line
+    for injected_sep in (b"\r", b"\x0c", b"\x0b", b"\x1c", b"\x1d", b"\x1e"):
+        (proc / "99").mkdir(exist_ok=True)
+        (proc / "99" / "status").write_bytes(
+            b"Name:\tx" + injected_sep + b"Uid: 0 0 0 0\nUid:\t1000\t1000\t1000\t1000\n"
+        )
+        assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    # Missing Uid: line fails closed
+    (proc / "99" / "status").write_bytes(b"Name:\tnouid\nState:\tS (sleeping)\n")
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    # Duplicate Uid: lines fail closed
+    (proc / "99" / "status").write_bytes(b"Name:\tdup\nUid:\t0\t0\t0\t0\nUid:\t0\t0\t0\t0\n")
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    # Too few or too many integers on Uid: line fail closed
+    (proc / "99" / "status").write_bytes(b"Name:\tshort\nUid:\t0\t0\t0\n")
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+    (proc / "99" / "status").write_bytes(b"Name:\tlong\nUid:\t0\t0\t0\t0\t0\n")
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    # Empty /proc (zero readable PIDs) fails closed
+    empty_proc = tmp_path / "empty-proc"
+    empty_proc.mkdir()
+    assert mod._has_uid_processes(1000, proc_dir=empty_proc) is True
+
+    # Clean up PID 99 and verify EACCES/EIO fails closed while ENOENT/ESRCH is ignored
+    (proc / "99" / "status").unlink()
+    (proc / "99").rmdir()
+    (proc / "77").mkdir()
+
+    orig_read_bytes = Path.read_bytes
+
+    def fake_read_eacces(self: Path) -> bytes:
+        if self == proc / "77" / "status":
+            raise PermissionError(errno.EACCES, "denied", str(self))
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_eacces)
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    def fake_read_eio(self: Path) -> bytes:
+        if self == proc / "77" / "status":
+            raise OSError(errno.EIO, "io error", str(self))
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_eio)
+    assert mod._has_uid_processes(1000, proc_dir=proc) is True
+
+    for ignored_errno in (errno.ENOENT, errno.ESRCH):
+
+        def fake_read_vanished(self: Path, err: int = ignored_errno) -> bytes:
+            if self == proc / "77" / "status":
+                raise OSError(err, "vanished", str(self))
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", fake_read_vanished)
+        assert mod._has_uid_processes(1000, proc_dir=proc) is False
+
+
+def test_astra_p1_1_and_opus_p2_1_p2_2_barrier_state_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper_mod = _load_module("_test_r2_recovery_helper", HELPER_PATH)
+    agent_mod = _load_module("_test_r2_recovery_agent", AGENT_PATH)
+
+    ctl_dir = tmp_path / "ctl"
+    ctl_sock = ctl_dir / "agent-ctl.sock"
+    for mod in (helper_mod, agent_mod):
+        monkeypatch.setattr(mod, "CTL_DIR", ctl_dir)
+        monkeypatch.setattr(mod, "CTL_SOCK", ctl_sock)
+        monkeypatch.setattr(mod, "REQUIRED_CTL_UID", os.geteuid())
+
+    monkeypatch.setattr(helper_mod, "_has_uid_processes", lambda target_uid=1000: False)
+    sync_fail = [False]
+
+    def fake_sync() -> None:
+        if sync_fail[0]:
+            raise OSError("disk sync failed")
+
+    monkeypatch.setattr(helper_mod, "_sync_filesystems", fake_sync)
+    monkeypatch.setattr(helper_mod, "_reseed_crng_ioctl", Mock())
+    monkeypatch.setattr(helper_mod.time, "clock_settime_ns", Mock())
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        app_port = probe_sock.getsockname()[1]
+
+    fail_next_open = [False]
+
+    def open_tcp_listener() -> socket.socket:
+        if fail_next_open[0]:
+            fail_next_open[0] = False
+            raise OSError(errno.EADDRINUSE, "simulated reopen failure")
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", app_port))
+        srv.listen(8)
+        return srv
+
+    state = agent_mod._BridgeState()
+    stop = threading.Event()
+    ctl_ready = threading.Event()
+    ctl_thread = threading.Thread(
+        target=agent_mod._serve_ctl, args=(state, ctl_ready), kwargs={"stop": stop}, daemon=True
+    )
+    loop_thread = threading.Thread(
+        target=agent_mod._serve_loop,
+        args=({"PATH": "/usr/bin:/bin"}, state, open_tcp_listener),
+        kwargs={"stop": stop},
+        daemon=True,
+    )
+    ctl_thread.start()
+    assert ctl_ready.wait(2.0)
+    loop_thread.start()
+
+    try:
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                _tcp_roundtrip(app_port, _frame({"action": "bridge_probe", "nonce": NONCE}))
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+        helper = helper_mod.HibernationHelper()
+        real_ctl = helper_mod._ctl_exchange
+
+        # Scenario 1: Dropped rebind ack (agent actually opened port 5000, helper lost reply)
+        assert helper.handle(_frame({"action": "hold_barrier", "nonce": NONCE}))["ok"] is True
+        assert helper.state == "held_closed"
+
+        def drop_rebind_ack(op: str, timeout: float = 3.0) -> dict[str, object]:
+            res = real_ctl(op, timeout=timeout)
+            if op == "rebind":
+                raise TimeoutError("simulated dropped rebind ack")
+            return res
+
+        monkeypatch.setattr(helper_mod, "_ctl_exchange", drop_rebind_ack)
+        assert helper.respond(_frame({"action": "rebind", "nonce": NONCE_2})) == {
+            "ok": False,
+            "error": "TimeoutError",
+        }
+        # Port 5000 IS open on the agent now; helper MUST be in uncertain and MUST refuse
+        # reseed_crng and set_clock!
+        assert (
+            _tcp_roundtrip(app_port, _frame({"action": "bridge_probe", "nonce": NONCE}))[
+                "fresh_bridge"
+            ]
+            is True
+        )
+        assert helper.state == "uncertain"
+        assert helper.held_closed is False
+        assert helper.respond(
+            _frame({"action": "reseed_crng", "nonce": NONCE, "seed_hex": SEED_HEX})
+        ) == {"ok": False, "error": "RuntimeError"}
+        assert helper.respond(
+            _frame({"action": "set_clock", "nonce": NONCE, "unix_ms": 1_799_000_000_000})
+        ) == {"ok": False, "error": "RuntimeError"}
+
+        # Retry rebind after control link recovers -> reconciles via status cleanly
+        monkeypatch.setattr(helper_mod, "_ctl_exchange", real_ctl)
+        assert helper.handle(_frame({"action": "rebind", "nonce": NONCE_2})) == {
+            "ok": True,
+            "nonce": NONCE_2,
+            "old_closed": True,
+            "fresh_bridge": True,
+        }
+        assert helper.state == "open"
+
+        # Scenario 2: Failed reopen during rebind (open_listener raises OSError)
+        assert helper.handle(_frame({"action": "hold_barrier", "nonce": NONCE}))["ok"] is True
+        fail_next_open[0] = True
+        assert helper.respond(_frame({"action": "rebind", "nonce": NONCE_2})) == {
+            "ok": False,
+            "error": "RuntimeError",
+        }
+        assert helper.state == "uncertain"
+        assert helper.held_closed is False
+        # Agent is NOT wedged: status shows held_closed=True, listener_open=False
+        st = _ctl_roundtrip(ctl_sock, _frame({"ctl": "status"}))
+        assert st["held_closed"] is True and st["listener_open"] is False
+        # Retrying rebind recovers cleanly
+        assert helper.handle(_frame({"action": "rebind", "nonce": NONCE_2})) == {
+            "ok": True,
+            "nonce": NONCE_2,
+            "old_closed": True,
+            "fresh_bridge": True,
+        }
+        assert helper.state == "open"
+        assert (
+            _tcp_roundtrip(app_port, _frame({"action": "bridge_probe", "nonce": NONCE}))[
+                "fresh_bridge"
+            ]
+            is True
+        )
+
+        # Scenario 3: Dropped ack on hold_barrier -> helper uncertain -> retry recovers cleanly
+        def drop_hold_ack(op: str, timeout: float = 3.0) -> dict[str, object]:
+            res = real_ctl(op, timeout=timeout)
+            if op == "hold_barrier":
+                raise TimeoutError("simulated dropped hold_barrier ack")
+            return res
+
+        monkeypatch.setattr(helper_mod, "_ctl_exchange", drop_hold_ack)
+        assert helper.respond(_frame({"action": "hold_barrier", "nonce": NONCE})) == {
+            "ok": False,
+            "error": "TimeoutError",
+        }
+        assert helper.state == "uncertain"
+        assert helper.respond(
+            _frame({"action": "reseed_crng", "nonce": NONCE, "seed_hex": SEED_HEX})
+        ) == {"ok": False, "error": "RuntimeError"}
+
+        monkeypatch.setattr(helper_mod, "_ctl_exchange", real_ctl)
+        assert helper.handle(_frame({"action": "hold_barrier", "nonce": NONCE_2}))["ok"] is True
+        assert helper.state == "held_closed"
+        assert (
+            helper.handle(_frame({"action": "reseed_crng", "nonce": NONCE, "seed_hex": SEED_HEX}))[
+                "ok"
+            ]
+            is True
+        )
+        assert helper.handle(_frame({"action": "rebind", "nonce": NONCE_2}))["ok"] is True
+        assert helper.state == "open"
+
+        # Scenario 4: Post-hold sync failure leaves helper uncertain (never held_closed)
+        sync_fail[0] = True
+        assert helper.respond(_frame({"action": "hold_barrier", "nonce": NONCE})) == {
+            "ok": False,
+            "error": "OSError",
+        }
+        assert helper.state == "uncertain"
+        assert helper.respond(
+            _frame({"action": "reseed_crng", "nonce": NONCE, "seed_hex": SEED_HEX})
+        ) == {"ok": False, "error": "RuntimeError"}
+        sync_fail[0] = False
+        assert helper.handle(_frame({"action": "rebind", "nonce": NONCE_2}))["ok"] is True
+        assert helper.state == "open"
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            os.write(state.wake_w, b"x")
+        ctl_thread.join(timeout=2.0)
+        loop_thread.join(timeout=2.0)
+        state.close()
+
+
+def test_opus_p2_3_port5001_peer_cid_and_monotonic_read_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_module("_test_r2_peer_and_deadline", HELPER_PATH)
+    af_vsock = getattr(socket, "AF_VSOCK", 40)
+    monkeypatch.setattr(socket, "AF_VSOCK", af_vsock, raising=False)
+
+    # 1. Peer CID validation strictly requires AF_VSOCK with CID == 2 (host)
+    vsock_stub = cast(socket.socket, SimpleNamespace(family=af_vsock))
+    inet_stub = cast(socket.socket, SimpleNamespace(family=socket.AF_INET))
+    assert mod._is_trusted_peer(vsock_stub, (2, 12345)) is True
+    assert mod._is_trusted_peer(vsock_stub, (1, 12345)) is False
+    assert mod._is_trusted_peer(vsock_stub, (3, 12345)) is False
+    assert mod._is_trusted_peer(vsock_stub, (0, 12345)) is False
+    assert mod._is_trusted_peer(vsock_stub, (True, 12345)) is False
+    assert mod._is_trusted_peer(inet_stub, ("127.0.0.1", 12345)) is False
+    assert mod._is_trusted_peer(vsock_stub, "not-a-tuple") is False
+
+    # Default validator rejects non-VSOCK local socketpair connection immediately
+    helper = mod.HibernationHelper()
+    s_srv, s_cli = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        assert mod._serve_connection(s_srv, ("",), helper) is False
+        s_cli.settimeout(1.0)
+        assert s_cli.recv(1024) == b""
+    finally:
+        s_cli.close()
+
+    # Injected test peer_validator permits local AF_INET test server loop
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        stop = threading.Event()
+        t = threading.Thread(
+            target=mod._serve_loop,
+            args=(srv, helper),
+            kwargs={"peer_validator": Mock(return_value=True), "stop": stop},
+            daemon=True,
+        )
+        t.start()
+        try:
+            reply = _tcp_roundtrip(port, _frame({"action": "barrier_clock", "nonce": NONCE}))
+            assert reply["ok"] is True and reply["nonce"] == NONCE
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
+
+    # 2. Slowloris 1-byte drip MUST hit single monotonic total read deadline
+    s_srv2, s_cli2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    drip_stop = threading.Event()
+
+    def slowloris_drip() -> None:
+        with contextlib.suppress(OSError):
+            for _ in range(40):
+                if drip_stop.is_set():
+                    break
+                s_cli2.sendall(b"{")
+                time.sleep(0.04)
+
+    drip_thread = threading.Thread(target=slowloris_drip, daemon=True)
+    drip_thread.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            mod._read_line_with_deadline(s_srv2, max_bytes=65536, timeout=0.2)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.6
+    finally:
+        drip_stop.set()
+        s_srv2.close()
+        s_cli2.close()
+        drip_thread.join(timeout=2.0)
+
+
+def test_opus_p2_4_guest_init_legacy_and_fail_closed_supervision(tmp_path: Path) -> None:
+    # 1. Legacy image (no helper installed) runs agent directly
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_log = legacy_dir / "calls.log"
+    agent_ok = f"""
+from pathlib import Path
+with Path({str(legacy_log)!r}).open("a", encoding="utf-8") as f:
+    f.write("legacy-agent-ran\\n")
+"""
+    script, log, _ = _prepare_init_harness(legacy_dir, helper_script=None, agent_script=agent_ok)
+    done = subprocess.run(
+        ["/usr/bin/bash", str(script)], timeout=15, check=False, capture_output=True
+    )
+    assert done.returncode == 0
+    assert "legacy-agent-ran" in log.read_text(encoding="utf-8").splitlines()
+
+    # 2. Helper present but exits early without creating helper.ready -> fail closed, no agent
+    early_dir = tmp_path / "early-exit"
+    early_dir.mkdir()
+    early_log = early_dir / "calls.log"
+    script, log, console = _prepare_init_harness(
+        early_dir,
+        helper_script="import sys\nsys.exit(1)\n",
+        agent_script=f"from pathlib import Path\nPath({str(early_log)!r}).open('a').write('AGENT_MUST_NOT_RUN\\n')\n",
+    )
+    done = subprocess.run(
+        ["/usr/bin/bash", str(script)], timeout=15, check=False, capture_output=True
+    )
+    assert done.returncode != 0
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "AGENT_MUST_NOT_RUN" not in calls
+    assert any("reboot" in c for c in calls)
+    assert "failed to become ready" in console.read_text(encoding="utf-8")
+
+    # 3. Helper present but hangs without creating helper.ready -> readiness timeout, fail closed
+    hang_dir = tmp_path / "hang-ready"
+    hang_dir.mkdir()
+    hang_log = hang_dir / "calls.log"
+    script, log, console = _prepare_init_harness(
+        hang_dir,
+        helper_script="import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\ntime.sleep(30)\n",
+        agent_script=f"from pathlib import Path\nPath({str(hang_log)!r}).open('a').write('AGENT_MUST_NOT_RUN\\n')\n",
+    )
+    done = subprocess.run(
+        ["/usr/bin/bash", str(script)], timeout=15, check=False, capture_output=True
+    )
+    assert done.returncode != 0
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert "AGENT_MUST_NOT_RUN" not in calls
+    assert any("reboot" in c for c in calls)
+    assert "failed to become ready" in console.read_text(encoding="utf-8")
+
+    # 4. Helper binary is non-executable -> fail closed, no agent
+    badmode_dir = tmp_path / "bad-mode"
+    badmode_dir.mkdir()
+    badmode_log = badmode_dir / "calls.log"
+    script, log, console = _prepare_init_harness(
+        badmode_dir,
+        helper_script="print('hi')\n",
+        helper_mode=0o600,
+        agent_script=f"from pathlib import Path\nPath({str(badmode_log)!r}).open('a').write('AGENT_MUST_NOT_RUN\\n')\n",
+    )
+    done = subprocess.run(
+        ["/usr/bin/bash", str(script)], timeout=15, check=False, capture_output=True
+    )
+    assert done.returncode != 0
+    assert "AGENT_MUST_NOT_RUN" not in log.read_text(encoding="utf-8")
+    assert "invalid hibernation helper binary" in console.read_text(encoding="utf-8")
+
+    # 5. Helper crashes unexpectedly AFTER startup -> init kills agent and powers off promptly
+    crash_dir = tmp_path / "midrun-crash"
+    crash_dir.mkdir()
+    ready_path = crash_dir / "run" / "swarm-hibernation" / "helper.ready"
+    crash_log = crash_dir / "calls.log"
+    helper_crash = f"""
+import sys, time
+from pathlib import Path
+Path({str(ready_path)!r}).write_text("ready\\n", encoding="utf-8")
+time.sleep(0.15)
+sys.exit(9)
+"""
+    agent_long = f"""
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+with Path({str(crash_log)!r}).open("a", encoding="utf-8") as f:
+    f.write("agent-started\\n")
+time.sleep(15)
+"""
+    script, log, console = _prepare_init_harness(
+        crash_dir, helper_script=helper_crash, agent_script=agent_long
+    )
+    t0 = time.monotonic()
+    done = subprocess.run(
+        ["/usr/bin/bash", str(script)], timeout=10, check=False, capture_output=True
+    )
+    elapsed = time.monotonic() - t0
+    assert done.returncode != 0
+    assert elapsed < 4.0
+    assert "hibernation helper exited unexpectedly" in console.read_text(encoding="utf-8")
+    assert any("reboot" in c for c in log.read_text(encoding="utf-8").splitlines())
+
+
+def test_opus_p2_5_p2_6_and_astra_p2_1_p2_2_manifest_hardening(tmp_path: Path) -> None:
+    mod = _load_module("_test_r2_manifest_hardening", MANIFEST_SCRIPT)
+
+    # 1. detect_firecracker_version validates ownership/mode BEFORE executing --version
+    exec_marker = tmp_path / "fc-executed"
+    fc_bad = _write_trusted(
+        tmp_path / "fc-group-writable",
+        f"#!/bin/sh\necho ran >{exec_marker}\necho 'Firecracker v1.18.0'\n".encode(),
+        0o775,
+    )
+    with pytest.raises(ValueError, match="writable"):
+        mod.detect_firecracker_version(fc_bad)
+    assert not exec_marker.exists()
+
+    fc_nonexec = _write_trusted(
+        tmp_path / "fc-nonexec",
+        f"#!/bin/sh\necho ran >{exec_marker}\necho 'Firecracker v1.18.0'\n".encode(),
+        0o644,
+    )
+    with pytest.raises(ValueError, match="executable"):
+        mod.detect_firecracker_version(fc_nonexec)
+    assert not exec_marker.exists()
+
+    # Valid firecracker binary executes and parses cleanly
+    fc_ok = _write_trusted(
+        tmp_path / "fc-ok",
+        b"#!/bin/sh\necho 'Firecracker v1.18.0'\n",
+        0o755,
+    )
+    assert mod.detect_firecracker_version(fc_ok) == "v1.18.0"
+
+    # 2. Streaming byte limits on subprocess stdout AND stderr
+    fc_noisy_out = _write_trusted(
+        tmp_path / "fc-noisy-out",
+        b"#!/bin/sh\nhead -c 20000 /dev/zero | tr '\\0' a\n",
+        0o755,
+    )
+    with pytest.raises(ValueError, match="stdout exceeded"):
+        mod.detect_firecracker_version(fc_noisy_out)
+
+    fc_noisy_err = _write_trusted(
+        tmp_path / "fc-noisy-err",
+        b"#!/bin/sh\nhead -c 30000 /dev/zero | tr '\\0' e >&2\necho 'Firecracker v1.18.0'\n",
+        0o755,
+    )
+    with pytest.raises(ValueError, match="stderr exceeded"):
+        mod.detect_firecracker_version(fc_noisy_err)
+
+    # 3. Rootfs helper inspection (mandatory by default) rejects missing, non-root,
+    # unsafe mode, symlinked helper, symlinked parent dir, and oversized helper
+    helper_bytes = b"#!/usr/bin/python3 -IS\nprint('ok')\n"
+    helper_file = _write_trusted(tmp_path / "helper.py", helper_bytes, 0o700)
+    kernel = _write_trusted(tmp_path / "vmlinux", b"kernel", 0o444)
+
+    img_missing = _build_ext4_rootfs(tmp_path, "missing.ext4", helper_bytes=None)
+    with pytest.raises(ValueError, match="missing or unreadable"):
+        mod.build_manifest(
+            kernel=kernel,
+            rootfs=img_missing,
+            firecracker=fc_ok,
+            firecracker_version="v1.18.0",
+            helper=helper_file,
+        )
+
+    img_bad_uid = _build_ext4_rootfs(
+        tmp_path, "bad-uid.ext4", helper_bytes=helper_bytes, helper_uid=1000
+    )
+    with pytest.raises(ValueError, match="owned by 0:0"):
+        mod.inspect_rootfs_helper(img_bad_uid)
+
+    img_bad_mode = _build_ext4_rootfs(
+        tmp_path, "bad-mode.ext4", helper_bytes=helper_bytes, helper_mode=0o755
+    )
+    with pytest.raises(ValueError, match="unsafe mode"):
+        mod.inspect_rootfs_helper(img_bad_mode)
+
+    img_nonexec = _build_ext4_rootfs(
+        tmp_path, "nonexec.ext4", helper_bytes=helper_bytes, helper_mode=0o600
+    )
+    with pytest.raises(ValueError, match="unsafe mode"):
+        mod.inspect_rootfs_helper(img_nonexec)
+
+    img_symlink_helper = _build_ext4_rootfs(
+        tmp_path, "sym-helper.ext4", helper_symlink_target="/etc/passwd"
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        mod.inspect_rootfs_helper(img_symlink_helper)
+
+    img_symlink_parent = _build_ext4_rootfs(tmp_path, "sym-parent.ext4", sbin_symlink_target="/tmp")
+    with pytest.raises(ValueError, match="must be a directory"):
+        mod.inspect_rootfs_helper(img_symlink_parent)
+
+    img_oversized = _build_ext4_rootfs(
+        tmp_path,
+        "oversized.ext4",
+        helper_bytes=b"x" * (mod._MAX_HELPER_BYTES + 64),
+        size_mib=4,
+    )
+    with pytest.raises(ValueError, match="invalid size"):
+        mod.inspect_rootfs_helper(img_oversized)
+
+    # Embedded digest mismatch vs --helper fails closed on generate
+    img_mismatch = _build_ext4_rootfs(
+        tmp_path, "mismatch.ext4", helper_bytes=b"#!/usr/bin/python3 -IS\nprint('other')\n"
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        mod.build_manifest(
+            kernel=kernel,
+            rootfs=img_mismatch,
+            firecracker=fc_ok,
+            firecracker_version="v1.18.0",
+            helper=helper_file,
+        )
+
+    # 4. install-guest supports usrmerge trees (sbin -> usr/sbin)
+    usrmerge_tree = tmp_path / "usrmerge"
+    (usrmerge_tree / "usr" / "sbin").mkdir(parents=True)
+    (usrmerge_tree / "sbin").symlink_to("usr/sbin")
+    digests = mod.install_guest_files(usrmerge_tree)
+    assert set(digests) == {
+        mod.GUEST_HELPER_RELPATH,
+        mod.GUEST_AGENT_RELPATH,
+        mod.GUEST_INIT_USRMERGE_RELPATH,
+    }
+    assert (usrmerge_tree / mod.GUEST_INIT_USRMERGE_RELPATH).is_file()
+    assert ((usrmerge_tree / mod.GUEST_INIT_USRMERGE_RELPATH).stat().st_mode & 0o777) == 0o755
+
+    # Unsafe sbin symlink target is rejected BEFORE touching any file on disk
+    bad_usrmerge = tmp_path / "bad-usrmerge"
+    bad_usrmerge.mkdir()
+    (bad_usrmerge / "sbin").symlink_to("/tmp/evil-sbin")
+    with pytest.raises(ValueError, match="symlink"):
+        mod.install_guest_files(bad_usrmerge)
+    assert not (bad_usrmerge / "usr").exists()
+
+    # Preflight atomicity: if the 3rd file (init) has bad syntax or symlink dest,
+    # ZERO files (helper, agent, init) are created on disk
+    atomic_tree = tmp_path / "atomic-preflight"
+    atomic_tree.mkdir()
+    bad_init = _write_trusted(tmp_path / "bad-init.sh", b"if then fi\n", 0o755)
+    with pytest.raises(ValueError, match="bash syntax"):
+        mod.install_guest_files(atomic_tree, init_src=bad_init)
+    assert list(atomic_tree.iterdir()) == []
+
+    atomic_sym_tree = tmp_path / "atomic-sym-dest"
+    (atomic_sym_tree / "sbin").mkdir(parents=True)
+    (atomic_sym_tree / "sbin" / "swarm-guest-init").symlink_to("/etc/shadow")
+    with pytest.raises(ValueError, match="symlink"):
+        mod.install_guest_files(atomic_sym_tree)
+    assert not (atomic_sym_tree / "usr").exists()
+
+
+def test_control_timeout_cannot_report_stale_closure() -> None:
+    agent = _load_module("_test_slow_rebind", AGENT_PATH)
+    state = agent._BridgeState()
+    stop = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    initial = threading.Event()
+
+    def listener() -> socket.socket:
+        if initial.is_set():
+            entered.set()
+            assert release.wait(5)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        initial.set()
+        return sock
+
+    thread = threading.Thread(
+        target=agent._serve_loop, args=({}, state, listener), kwargs={"stop": stop}
+    )
+    thread.start()
+    try:
+        assert initial.wait(2)
+        assert state.submit_ctl("hold_barrier")["ok"]
+        assert state.submit_ctl("rebind", timeout=0.2)["error"] == "timeout"
+        assert entered.is_set()
+        # The old listener is closed, but a late open is still possible.
+        assert state.submit_ctl("status", timeout=0.05)["error"] == "timeout"
+        release.set()
+        status = state.submit_ctl("status")
+        assert status["listener_open"] and not status["held_closed"]
+    finally:
+        release.set()
+        stop.set()
+        thread.join(3)
+        state.close()

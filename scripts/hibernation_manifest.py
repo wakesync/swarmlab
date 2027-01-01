@@ -19,18 +19,23 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import errno
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import asdict
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -47,10 +52,30 @@ DEFAULT_INIT_SOURCE = ROOT / "scripts" / "ticket_rootfs" / "swarm-guest-init"
 GUEST_HELPER_RELPATH = "usr/local/sbin/swarm-hibernation-helper"
 GUEST_AGENT_RELPATH = "usr/local/bin/swarm-vsock-agent"
 GUEST_INIT_RELPATH = "sbin/swarm-guest-init"
+GUEST_INIT_USRMERGE_RELPATH = "usr/sbin/swarm-guest-init"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_DEBUGFS_TYPE_MODE_RE = re.compile(r"\bType:\s*(\S+)\s+Mode:\s*0?([0-7]+)\b")
+_DEBUGFS_OWNER_SIZE_RE = re.compile(r"\bUser:\s*(\d+)\s+Group:\s*(\d+)\b.*?\bSize:\s*(\d+)\b")
 _CHUNK_BYTES = 1 << 20
 _MAX_VERSION_BYTES = 4096
+_MAX_STAT_BYTES = 16384
+_MAX_HELPER_BYTES = 1 << 20
+_MAX_STDERR_BYTES = 16384
+_EXT4_MAGIC_OFFSET = 1080
+_EXT4_MAGIC = b"\x53\xef"
+_USRMERGE_TARGETS = frozenset({"usr/sbin", "/usr/sbin", "./usr/sbin"})
+
+
+@dataclass(frozen=True)
+class RootfsHelperInfo:
+    """Validated metadata and digest of the helper embedded inside an ext4 rootfs."""
+
+    sha256: str
+    uid: int
+    gid: int
+    mode: int
+    size: int
 
 
 def _require_canonical_no_symlink(path: Path, label: str) -> Path:
@@ -67,8 +92,13 @@ def _require_canonical_no_symlink(path: Path, label: str) -> Path:
     return resolved
 
 
-def sha256_trusted_file(path: Path, label: str, *, allow_group_write: bool = False) -> str:
-    """Hash a regular, canonical, non-symlink file with strict ownership/mode checks."""
+def _open_trusted_regular_fd(
+    path: Path,
+    label: str,
+    *,
+    allow_group_write: bool = False,
+    require_executable: bool = False,
+) -> tuple[Path, int, os.stat_result]:
     canonical = _require_canonical_no_symlink(path, label)
     try:
         fd = os.open(canonical, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -83,6 +113,29 @@ def sha256_trusted_file(path: Path, label: str, *, allow_group_write: bool = Fal
         forbidden_mode = 0o002 if allow_group_write else 0o022
         if bool(st.st_mode & forbidden_mode):
             raise ValueError(f"hibernation {label} must not be group- or world-writable")
+        if require_executable and not bool(st.st_mode & 0o111):
+            raise ValueError(f"hibernation {label} must be executable")
+        return canonical, fd, st
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def sha256_trusted_file(
+    path: Path,
+    label: str,
+    *,
+    allow_group_write: bool = False,
+    require_executable: bool = False,
+) -> str:
+    """Hash a regular, canonical, non-symlink file with strict ownership/mode checks."""
+    _, fd, _ = _open_trusted_regular_fd(
+        path,
+        label,
+        allow_group_write=allow_group_write,
+        require_executable=require_executable,
+    )
+    try:
         digest = hashlib.sha256()
         with os.fdopen(fd, "rb") as stream:
             fd = -1
@@ -94,6 +147,99 @@ def sha256_trusted_file(path: Path, label: str, *, allow_group_write: bool = Fal
             os.close(fd)
 
 
+def _read_trusted_file_bytes(
+    path: Path,
+    label: str,
+    *,
+    max_bytes: int,
+    allow_group_write: bool = False,
+) -> tuple[Path, bytes, str]:
+    """Read and hash a trusted regular file atomically from one file descriptor."""
+    canonical, fd, st = _open_trusted_regular_fd(
+        path,
+        label,
+        allow_group_write=allow_group_write,
+    )
+    try:
+        if st.st_size > max_bytes:
+            raise ValueError(f"hibernation {label} exceeds maximum size ({max_bytes} bytes)")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"hibernation {label} exceeds maximum size ({max_bytes} bytes)")
+        return canonical, data, hashlib.sha256(data).hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _run_bounded(
+    argv: list[str],
+    *,
+    max_stdout: int,
+    max_stderr: int,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> tuple[int, bytes, bytes]:
+    """Run a subprocess with strict streaming stdout/stderr byte limits and total timeout."""
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        pass_fds=pass_fds,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, ("stdout", out_buf, max_stdout))
+        sel.register(proc.stderr, selectors.EVENT_READ, ("stderr", err_buf, max_stderr))
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            for key, _ in events:
+                stream_name, buf, limit = cast(tuple[str, bytearray, int], key.data)
+                try:
+                    chunk = os.read(key.fd, min(65536, limit + 1 - len(buf)))
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        continue
+                    raise
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise ValueError(f"subprocess {stream_name} exceeded {limit} bytes")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        rc = proc.wait(timeout=remaining)
+        return rc, bytes(out_buf), bytes(err_buf)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(OSError):
+            proc.wait(timeout=5.0)
+        raise
+    finally:
+        sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 def _validate_version_token(value: str, label: str) -> str:
     if not value or value != value.strip() or not value.isprintable():
         raise ValueError(f"hibernation manifest requires valid {label}")
@@ -101,20 +247,147 @@ def _validate_version_token(value: str, label: str) -> str:
 
 
 def detect_firecracker_version(firecracker: Path) -> str:
-    """Read the version token printed by ``firecracker --version``."""
-    canonical = _require_canonical_no_symlink(firecracker, "firecracker")
-    done = subprocess.run(
-        [str(canonical), "--version"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
-    )
-    first_line = done.stdout[:_MAX_VERSION_BYTES].splitlines()[0] if done.stdout else ""
+    """Validate the Firecracker binary before running ``firecracker --version``."""
+    _, fd, _ = _open_trusted_regular_fd(firecracker, "firecracker", require_executable=True)
+    try:
+        # Execute the checked inode, not a second lookup of a replaceable path.
+        rc, stdout_bytes, _ = _run_bounded(
+            [f"/proc/self/fd/{fd}", "--version"],
+            pass_fds=(fd,),
+            max_stdout=_MAX_VERSION_BYTES,
+            max_stderr=_MAX_STDERR_BYTES,
+            timeout=10.0,
+        )
+    finally:
+        os.close(fd)
+    if rc != 0:
+        raise ValueError(f"firecracker --version exited with status {rc}")
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    first_line = stdout.splitlines()[0] if stdout else ""
     parts = first_line.split()
     if len(parts) < 2:
         raise ValueError("unable to parse firecracker --version output")
     return _validate_version_token(parts[1], "firecracker_version")
+
+
+def _find_debugfs() -> str:
+    search_path = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
+    tool = shutil.which("debugfs", path=search_path)
+    if tool is None:
+        raise RuntimeError("debugfs (e2fsprogs) is required to inspect ext4 rootfs")
+    return tool
+
+
+def _parse_debugfs_stat(text: str, guest_path: str) -> tuple[str, int, int, int, int]:
+    type_match = _DEBUGFS_TYPE_MODE_RE.search(text)
+    owner_match = _DEBUGFS_OWNER_SIZE_RE.search(text)
+    if type_match is None or owner_match is None:
+        raise ValueError(f"{guest_path} missing or unreadable inside rootfs")
+    inode_type = type_match.group(1)
+    mode = int(type_match.group(2), 8)
+    uid = int(owner_match.group(1))
+    gid = int(owner_match.group(2))
+    size = int(owner_match.group(3))
+    return inode_type, mode, uid, gid, size
+
+
+def _debugfs_env() -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "") + ":/usr/sbin:/sbin",
+        "LC_ALL": "C.UTF-8",
+        "PAGER": "cat",
+    }
+
+
+def inspect_rootfs_helper(rootfs: Path) -> RootfsHelperInfo:
+    """Validate existence, regular-file type, root ownership, strict mode, and digest."""
+    debugfs = _find_debugfs()
+    canonical, fd, st = _open_trusted_regular_fd(rootfs, "rootfs")
+    try:
+        if st.st_size < _EXT4_MAGIC_OFFSET + 2:
+            raise ValueError("rootfs image is not a valid ext4 filesystem")
+        magic = os.pread(fd, 2, _EXT4_MAGIC_OFFSET)
+        if magic != _EXT4_MAGIC:
+            raise ValueError("rootfs image is not a valid ext4 filesystem")
+    finally:
+        os.close(fd)
+
+    env = _debugfs_env()
+    # Verify every parent directory along /usr/local/sbin is a real root-owned
+    # non-group/world-writable directory (never a symlink).
+    for parent_dir in ("/usr", "/usr/local", "/usr/local/sbin"):
+        rc, out_bytes, _ = _run_bounded(
+            [debugfs, "-R", f"stat {parent_dir}", str(canonical)],
+            max_stdout=_MAX_STAT_BYTES,
+            max_stderr=_MAX_STDERR_BYTES,
+            timeout=30.0,
+            env=env,
+        )
+        if rc != 0:
+            raise ValueError(f"debugfs stat failed for {parent_dir}")
+        inode_type, mode, uid, _, _ = _parse_debugfs_stat(
+            out_bytes.decode("utf-8", errors="replace"), parent_dir
+        )
+        if inode_type != "directory":
+            raise ValueError(f"{parent_dir} inside rootfs must be a directory, got {inode_type}")
+        if uid != 0:
+            raise ValueError(f"{parent_dir} inside rootfs must be owned by uid 0, got {uid}")
+        if mode & 0o022:
+            raise ValueError(f"{parent_dir} inside rootfs must not be group- or world-writable")
+
+    helper_guest_path = f"/{GUEST_HELPER_RELPATH}"
+    rc, stat_out, _ = _run_bounded(
+        [debugfs, "-R", f"stat {helper_guest_path}", str(canonical)],
+        max_stdout=_MAX_STAT_BYTES,
+        max_stderr=_MAX_STDERR_BYTES,
+        timeout=30.0,
+        env=env,
+    )
+    if rc != 0:
+        raise ValueError(f"debugfs stat failed for {helper_guest_path}")
+    inode_type, mode, uid, gid, size = _parse_debugfs_stat(
+        stat_out.decode("utf-8", errors="replace"), helper_guest_path
+    )
+    if inode_type != "regular":
+        raise ValueError(
+            f"{helper_guest_path} inside rootfs must be a regular file, got {inode_type}"
+        )
+    if uid != 0 or gid != 0:
+        raise ValueError(f"{helper_guest_path} inside rootfs must be owned by 0:0, got {uid}:{gid}")
+    if (mode & 0o7077) != 0 or (mode & 0o500) != 0o500:
+        raise ValueError(
+            f"{helper_guest_path} inside rootfs has unsafe mode {oct(mode)} (require 0700/0500)"
+        )
+    if size <= 0 or size > _MAX_HELPER_BYTES:
+        raise ValueError(
+            f"{helper_guest_path} inside rootfs has invalid size {size} (limit {_MAX_HELPER_BYTES})"
+        )
+
+    rc, helper_bytes, _ = _run_bounded(
+        [debugfs, "-R", f"cat {helper_guest_path}", str(canonical)],
+        max_stdout=_MAX_HELPER_BYTES,
+        max_stderr=_MAX_STDERR_BYTES,
+        timeout=30.0,
+        env=env,
+    )
+    if rc != 0:
+        raise ValueError(f"debugfs cat failed for {helper_guest_path}")
+    if len(helper_bytes) != size:
+        raise ValueError(
+            f"{helper_guest_path} extracted byte count ({len(helper_bytes)}) != inode size ({size})"
+        )
+    return RootfsHelperInfo(
+        sha256=hashlib.sha256(helper_bytes).hexdigest(),
+        uid=uid,
+        gid=gid,
+        mode=mode,
+        size=size,
+    )
+
+
+def extract_rootfs_helper_sha256(rootfs: Path) -> str:
+    """Inspect and hash ``/usr/local/sbin/swarm-hibernation-helper`` inside an ext4 rootfs."""
+    return inspect_rootfs_helper(rootfs).sha256
 
 
 def build_manifest(
@@ -123,21 +396,44 @@ def build_manifest(
     rootfs: Path,
     firecracker: Path,
     firecracker_version: str,
-    helper: Path = DEFAULT_HELPER_SOURCE,
+    helper: Path | None = DEFAULT_HELPER_SOURCE,
     agent_version: str = DEFAULT_AGENT_VERSION,
+    inspect_rootfs_helper_flag: bool = True,
 ) -> Manifest:
     """Compute a pinned ``Manifest`` from canonical host artifacts and guest helper."""
     fc_ver = _validate_version_token(firecracker_version, "firecracker_version")
     ag_ver = _validate_version_token(agent_version, "agent_version")
+    kernel_sha = sha256_trusted_file(kernel, "kernel")
+    rootfs_sha = sha256_trusted_file(rootfs, "rootfs")
+    firecracker_sha = sha256_trusted_file(firecracker, "firecracker", require_executable=True)
+
+    source_helper_sha: str | None = None
+    if helper is not None:
+        source_helper_sha = sha256_trusted_file(
+            helper, "privileged_reseed_helper", allow_group_write=True
+        )
+
+    if inspect_rootfs_helper_flag:
+        embedded_sha = extract_rootfs_helper_sha256(rootfs)
+        if source_helper_sha is not None and not hmac.compare_digest(
+            embedded_sha, source_helper_sha
+        ):
+            raise ValueError("embedded rootfs helper digest does not match helper source")
+        helper_sha = embedded_sha
+    else:
+        if source_helper_sha is None:
+            raise ValueError(
+                "helper path is required when rootfs helper inspection is explicitly skipped"
+            )
+        helper_sha = source_helper_sha
+
     return Manifest(
-        kernel=sha256_trusted_file(kernel, "kernel"),
-        rootfs=sha256_trusted_file(rootfs, "rootfs"),
-        firecracker=sha256_trusted_file(firecracker, "firecracker"),
+        kernel=kernel_sha,
+        rootfs=rootfs_sha,
+        firecracker=firecracker_sha,
         firecracker_version=fc_ver,
         agent_version=ag_ver,
-        privileged_reseed_helper=sha256_trusted_file(
-            helper, "privileged_reseed_helper", allow_group_write=True
-        ),
+        privileged_reseed_helper=helper_sha,
     )
 
 
@@ -181,23 +477,6 @@ def write_manifest(manifest: Manifest, out: Path, *, mode: int = 0o600) -> Path:
     return parent / out.name
 
 
-def extract_rootfs_helper_sha256(rootfs: Path) -> str:
-    """Hash ``/usr/local/sbin/swarm-hibernation-helper`` inside an ext4 image via debugfs."""
-    debugfs = shutil.which("debugfs")
-    if debugfs is None:
-        raise RuntimeError("debugfs (e2fsprogs) is required to inspect ext4 rootfs")
-    canonical = _require_canonical_no_symlink(rootfs, "rootfs")
-    done = subprocess.run(
-        [debugfs, "-R", f"cat /{GUEST_HELPER_RELPATH}", str(canonical)],
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    if not done.stdout:
-        raise ValueError(f"/{GUEST_HELPER_RELPATH} missing or empty inside rootfs")
-    return hashlib.sha256(done.stdout).hexdigest()
-
-
 def verify_manifest(
     *,
     manifest_path: Path,
@@ -205,7 +484,7 @@ def verify_manifest(
     rootfs: Path,
     firecracker: Path,
     helper: Path | None = None,
-    inspect_rootfs_helper: bool = False,
+    inspect_rootfs_helper: bool = True,
 ) -> tuple[Manifest | None, list[str]]:
     """Verify a pinned hibernation manifest against on-disk artifacts (fail-closed)."""
     errors: list[str] = []
@@ -231,17 +510,24 @@ def verify_manifest(
         except ValueError as exc:
             errors.append(str(exc))
 
-    checks: list[tuple[str, Path, str | None, bool]] = [
-        ("kernel", kernel, manifest.kernel, False),
-        ("rootfs", rootfs, manifest.rootfs, False),
-        ("firecracker", firecracker, manifest.firecracker, False),
+    checks: list[tuple[str, Path, str | None, bool, bool]] = [
+        ("kernel", kernel, manifest.kernel, False, False),
+        ("rootfs", rootfs, manifest.rootfs, False, False),
+        ("firecracker", firecracker, manifest.firecracker, False, True),
     ]
     if helper is not None:
-        checks.append(("privileged_reseed_helper", helper, manifest.privileged_reseed_helper, True))
+        checks.append(
+            ("privileged_reseed_helper", helper, manifest.privileged_reseed_helper, True, False)
+        )
 
-    for label, artifact_path, expected, allow_group_write in checks:
+    for label, path, expected, allow_group_write, require_executable in checks:
         try:
-            actual = sha256_trusted_file(artifact_path, label, allow_group_write=allow_group_write)
+            actual = sha256_trusted_file(
+                path,
+                label,
+                allow_group_write=allow_group_write,
+                require_executable=require_executable,
+            )
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -261,13 +547,48 @@ def verify_manifest(
     return manifest, errors
 
 
-def _ensure_no_symlink_components(base: Path, relpath: Path) -> Path:
+def _resolve_init_relpath(root: Path) -> str:
+    """Resolve init target relpath, supporting Debian/Ubuntu usrmerge sbin -> usr/sbin."""
+    sbin = root / "sbin"
+    if sbin.is_symlink():
+        raw_target = os.readlink(sbin)
+        if raw_target not in _USRMERGE_TARGETS:
+            raise ValueError(f"symlink rejected inside target rootfs: {sbin} -> {raw_target}")
+        for part in ("usr", "usr/sbin"):
+            if (root / part).is_symlink():
+                raise ValueError(f"symlink rejected inside usrmerge target rootfs: {root / part}")
+        return GUEST_INIT_USRMERGE_RELPATH
+    return GUEST_INIT_RELPATH
+
+
+def _preflight_dest_path(base: Path, relpath: Path) -> Path:
+    """Validate destination path components without mutating the filesystem."""
     cur = base
-    for part in relpath.parts:
+    parts = relpath.parts
+    for idx, part in enumerate(parts):
         cur = cur / part
         if cur.is_symlink():
             raise ValueError(f"symlink rejected inside target rootfs: {cur}")
+        is_last = idx == len(parts) - 1
+        if cur.exists():
+            if is_last:
+                if not cur.is_file():
+                    raise ValueError(f"target path is not a regular file: {cur}")
+            elif not cur.is_dir():
+                raise ValueError(f"target parent component is not a directory: {cur}")
     return cur
+
+
+def _validate_bash_syntax(path: Path) -> None:
+    rc, _, err = _run_bounded(
+        ["bash", "-n", str(path)],
+        max_stdout=_MAX_STDERR_BYTES,
+        max_stderr=_MAX_STDERR_BYTES,
+        timeout=10.0,
+    )
+    if rc != 0:
+        msg = err.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"bash syntax check failed for {path.name}: {msg or rc}")
 
 
 def install_guest_files(
@@ -278,24 +599,38 @@ def install_guest_files(
     init_src: Path = DEFAULT_INIT_SOURCE,
     chown_root: bool = False,
 ) -> dict[str, str]:
-    """Install and syntax/digest-verify the 3 guest hibernation files into a rootfs tree."""
+    """Preflight, install, and syntax/digest-verify the 3 guest hibernation files."""
     root = _require_canonical_no_symlink(tree_root, "rootfs tree")
     if not root.is_dir():
         raise ValueError("rootfs tree must be an existing directory")
 
+    init_relpath = _resolve_init_relpath(root)
     specs = (
         (GUEST_HELPER_RELPATH, helper_src, 0o700, "python"),
         (GUEST_AGENT_RELPATH, agent_src, 0o755, "python"),
-        (GUEST_INIT_RELPATH, init_src, 0o755, "bash"),
+        (init_relpath, init_src, 0o755, "bash"),
     )
-    digests: dict[str, str] = {}
+
+    # Phase 1: Preflight ALL sources, syntax, digests, and destination paths
+    # BEFORE creating any directories or modifying any file on disk.
+    prepared: list[tuple[str, Path, bytes, str, int, str]] = []
     for rel_str, src_path, mode, kind in specs:
-        expected_sha = sha256_trusted_file(src_path, rel_str, allow_group_write=True)
-        data = src_path.read_bytes()
+        canonical_src, data, expected_sha = _read_trusted_file_bytes(
+            src_path, rel_str, max_bytes=_MAX_HELPER_BYTES, allow_group_write=True
+        )
+        if kind == "python":
+            ast.parse(data.decode("utf-8"), filename=str(canonical_src))
+        else:
+            _validate_bash_syntax(canonical_src)
+        dest = _preflight_dest_path(root, Path(rel_str))
+        prepared.append((rel_str, dest, data, expected_sha, mode, kind))
+
+    # Phase 2: Atomic installation after all preflight checks passed.
+    digests: dict[str, str] = {}
+    for rel_str, dest, data, expected_sha, mode, kind in prepared:
         rel = Path(rel_str)
-        dest = _ensure_no_symlink_components(root, rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        _ensure_no_symlink_components(root, rel.parent)
+        _preflight_dest_path(root, rel)
         tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(6)}.new")
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, mode)
         try:
@@ -303,6 +638,7 @@ def install_guest_files(
                 fd = -1
                 stream.write(data)
                 stream.flush()
+                os.fsync(stream.fileno())
             if chown_root:
                 os.chown(tmp, 0, 0)
             os.chmod(tmp, mode)
@@ -317,7 +653,7 @@ def install_guest_files(
         if kind == "python":
             ast.parse(dest.read_text(encoding="utf-8"), filename=str(dest))
         else:
-            subprocess.run(["bash", "-n", str(dest)], check=True, timeout=10)
+            _validate_bash_syntax(dest)
 
         actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
         if not hmac.compare_digest(actual_sha, expected_sha):
@@ -338,6 +674,20 @@ def main(argv: list[str] | None = None) -> int:
     gen.add_argument("--firecracker-version", type=str, default=None)
     gen.add_argument("--agent-version", type=str, default=DEFAULT_AGENT_VERSION)
     gen.add_argument("--out", type=Path, default=None)
+    gen_inspect = gen.add_mutually_exclusive_group()
+    gen_inspect.add_argument(
+        "--inspect-rootfs-helper",
+        dest="inspect_rootfs_helper",
+        action="store_true",
+        default=True,
+        help="inspect embedded ext4 rootfs helper via debugfs (default)",
+    )
+    gen_inspect.add_argument(
+        "--skip-rootfs-helper-inspection",
+        dest="inspect_rootfs_helper",
+        action="store_false",
+        help="skip ext4 debugfs inspection of embedded helper (offline fixtures only)",
+    )
 
     ver = sub.add_parser("verify", help="verify a pinned hibernation manifest against artifacts")
     ver.add_argument("--manifest", type=Path, required=True)
@@ -345,7 +695,20 @@ def main(argv: list[str] | None = None) -> int:
     ver.add_argument("--rootfs", type=Path, required=True)
     ver.add_argument("--firecracker", type=Path, required=True)
     ver.add_argument("--helper", type=Path, default=None)
-    ver.add_argument("--inspect-rootfs-helper", action="store_true")
+    ver_inspect = ver.add_mutually_exclusive_group()
+    ver_inspect.add_argument(
+        "--inspect-rootfs-helper",
+        dest="inspect_rootfs_helper",
+        action="store_true",
+        default=True,
+        help="inspect embedded ext4 rootfs helper via debugfs (default)",
+    )
+    ver_inspect.add_argument(
+        "--skip-rootfs-helper-inspection",
+        dest="inspect_rootfs_helper",
+        action="store_false",
+        help="skip ext4 debugfs inspection of embedded helper (offline fixtures only)",
+    )
 
     inst = sub.add_parser(
         "install-guest", help="install reviewed guest hibernation files into a rootfs tree"
@@ -357,6 +720,8 @@ def main(argv: list[str] | None = None) -> int:
     inst.add_argument("--chown-root", action="store_true")
 
     args = parser.parse_args(argv)
+    if not getattr(args, "inspect_rootfs_helper", True):
+        print("WARNING: offline fixture only, skipping rootfs helper inspection", file=sys.stderr)
     if args.command == "generate":
         fc_version = (
             args.firecracker_version
@@ -370,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             firecracker_version=fc_version,
             helper=args.helper,
             agent_version=args.agent_version,
+            inspect_rootfs_helper_flag=args.inspect_rootfs_helper,
         )
         if args.out is not None:
             write_manifest(manifest, args.out)
@@ -388,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
         payload: dict[str, object] = {
             "ok": not errors,
             "errors": errors,
+            "rootfs_helper_inspected": bool(args.inspect_rootfs_helper),
             "manifest": manifest_to_dict(manifest_obj)
             if manifest_obj is not None and manifest_obj.privileged_reseed_helper is not None
             else None,
