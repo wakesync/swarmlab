@@ -6,6 +6,8 @@ import argparse
 import contextlib
 import gc
 import importlib.util
+import json
+import math
 import os
 import shutil
 import signal
@@ -120,6 +122,122 @@ def test_slow_files_that_once_overloaded_shards_are_measured() -> None:
     assert slow <= set(gate._discover_test_files())
     costs = {name: gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in slow}
     assert min(costs.values()) > 10 * gate.DEFAULT_TEST_SECONDS, costs
+
+
+def test_recorded_seconds_are_fresh() -> None:
+    files = gate._discover_test_files()
+    stale = sorted(set(gate.TEST_SECONDS) - set(files))
+    assert not stale, f"remove deleted files from TEST_SECONDS: {stale}"
+    bad = {k: v for k, v in gate.TEST_SECONDS.items() if not (math.isfinite(v) and v > 0)}
+    assert not bad, bad
+    # New files may start unmeasured. At 14% they hid a 145 s file and overloaded one shard.
+    unmeasured = sorted(set(files) - set(gate.TEST_SECONDS))
+    assert len(unmeasured) <= len(files) // 10, (
+        f"measure these in TEST_SECONDS, see docs/playbooks/gate-triage.md: {unmeasured}"
+    )
+
+
+_SKIP_OUTPUT = """\
+..s.ss                                                                   [100%]
+- generated xml file: /repo/.runs/gates/junit-shard-1-of-16.xml -
+=========================== short test summary info ============================
+SKIPPED [2] tests/test_a.py:12: tool: not installed
+SKIPPED [1] tests/test_b.py:7: needs KVM
+XFAIL tests/test_c.py::test_known - later
+3 passed, 3 skipped, 1 xfailed in 61.20s (0:01:01)
+"""
+_SKIP_ENTRIES = [
+    "[2] tests/test_a.py:12: tool: not installed",
+    "[1] tests/test_b.py:7: needs KVM",
+]
+
+
+_SKIP_CASES: list[tuple[str, tuple[int, list[str]] | None]] = [
+    (_SKIP_OUTPUT, (3, _SKIP_ENTRIES)),
+    ("..\n2 passed in 0.10s\n", (0, [])),
+    ("===== 1 passed, 2 skipped in 0.10s =====\n", (2, [])),
+    ("\x1b[32m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m\x1b[32m in 0.1s\x1b[0m\n", (1, [])),
+    ("no tests ran in 0.01s\n", (0, [])),
+    # Text printed by a failing test is not the report.
+    ("SKIPPED [9] x.py:1: fake\n9 skipped in 1.0s\n1 failed in 0.10s\n", (0, [])),
+    ("SKIPPED [9] x.py:1: fake\n1 passed, 1 skipped in 0.10s\n", (1, [])),
+    ("SKIPPED [9] x.py:1: fake\n" + _SKIP_OUTPUT, (3, _SKIP_ENTRIES)),
+    # A killed or truncated run has no totals, which must not read as zero skips.
+    ("", None),
+    ("..s.", None),
+]
+
+
+@pytest.mark.parametrize(("stdout", "expected"), _SKIP_CASES)
+def test_pytest_skips_are_parsed(stdout: str, expected: tuple[int, list[str]] | None) -> None:
+    assert gate._parse_pytest_skips(stdout) == expected
+
+
+def test_skips_match_a_real_pytest_run(tmp_path: Path) -> None:
+    (tmp_path / "test_real.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('n', [1, 2])\n"
+        "@pytest.mark.skip(reason='no tool')\n"
+        "def test_skip(n): pass\n\n"
+        "@pytest.mark.xfail\n"
+        "def test_xfail(): assert False\n\n"
+        "def test_ok(): pass\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "-q", "-ra", "-p", "no:cacheprovider", "."],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout
+    count, entries = gate._parse_pytest_skips(proc.stdout)
+    assert count == 2
+    (entry,) = entries
+    assert entry.startswith("[2] test_real.py:") and entry.endswith(": no tool")
+
+
+def test_skips_are_summed_over_shards_or_left_unknown() -> None:
+    def result(*outputs: str) -> dict[str, Any]:
+        commands = [{"cmd": ["uv", "run", "pytest"], "stdout": out} for out in outputs]
+        return {"gate": "test", "verdict": "PASSED", "ok": True, "commands": commands}
+
+    both = result(_SKIP_OUTPUT, _SKIP_OUTPUT)
+    gate._record_skips(both)
+    assert both["skipped_count"] == 6 and both["skipped_tests"] == _SKIP_ENTRIES * 2
+    assert gate._skip_summary(both) == ("  skipped: 6 in tests/test_a.py (4), tests/test_b.py (2)")
+    for partial in (result(_SKIP_OUTPUT, ""), result()):
+        gate._record_skips(partial)
+        assert "skipped_count" not in partial
+        assert gate._skip_summary(partial) is None
+
+
+@pytest.mark.parametrize("skipping", [False, True])
+def test_main_reports_skips_without_changing_the_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    skipping: bool,
+) -> None:
+    stdout = _SKIP_OUTPUT if skipping else "2 passed in 0.10s\n"
+
+    def fake_run(name: str, cmds: list[list[str]], _timeout: float) -> dict[str, object]:
+        commands = [{"cmd": cmd, "returncode": 0, "stdout": stdout} for cmd in cmds]
+        return {"gate": name, "verdict": "PASSED", "ok": True, "commands": commands}
+
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    assert gate.main(["test", "--no-smithers"]) == 0
+    line = "  skipped: 3 in tests/test_a.py (2), tests/test_b.py (1)"
+    assert (line in capsys.readouterr().out.splitlines()) is skipping
+    (path,) = (tmp_path / ".runs/gates").glob("receipt-*.json")
+    receipt = json.loads(path.read_text("utf-8"))
+    assert receipt["ok"] is True
+    (recorded,) = receipt["gates"]
+    assert recorded["verdict"] == "PASSED"
+    assert recorded["skipped_count"] == (3 if skipping else 0)
+    assert recorded["skipped_tests"] == (_SKIP_ENTRIES if skipping else [])
 
 
 @pytest.mark.parametrize("raw", [None, "", "abc", "0", "-1", "nan", "inf", "-inf", "1e999"])

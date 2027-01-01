@@ -24,7 +24,9 @@ python3 -B scripts/gate.py test --shard 2/16
 
 `gate.py all --jobs 4` runs gates and test shards side by side, without the Smithers cache. A shard that fails there is run again alone. If it then passes, the result is `INFRA_FAIL`, because only the load broke it.
 
-New test files are assigned to a shard automatically. If one shard becomes much slower than the others, update `TEST_SECONDS` in `scripts/gate.py` from the `junit-shard-*.xml` files in the CI artifacts.
+New test files are assigned to a shard automatically. If one shard becomes much slower than the others, update `TEST_SECONDS` in `scripts/gate.py` from the `junit-shard-*.xml` files in the CI artifacts. `tests/test_gate_shards.py` fails if the table names a deleted file or if more than 10% of the test files are unmeasured.
+
+Skipped tests do not fail a gate. When there are any, `gate.py` prints `skipped: N in <files>` under the gate, and the receipt lists each location and reason in `skipped_tests`. If a pytest command ended without a summary, `skipped_count` is absent, which means unknown and not zero.
 
 Distinguish between `FAILED` (a deterministic check found a real defect) and `INFRA_FAIL` (dirty source tree, forbidden bytecode artifacts, timeout, or missing sidecar dependency).
 
