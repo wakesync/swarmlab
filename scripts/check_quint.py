@@ -43,6 +43,27 @@ OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
 REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    "gpu_slot_pool_lifecycle": (
+        (
+            "inv_reserve",
+            "inv_refusal",
+            "inv_release",
+            "inv_teardown",
+            "inv_quarantine",
+            "inv_clear",
+        ),
+        (
+            "paired",
+            "independent",
+            "filtered",
+            "exhausted",
+            "splitDenied",
+            "dirtyPairReleased",
+            "markedLive",
+            "clearDenied",
+            "restored",
+        ),
+    ),
     "referee_two_gate": (
         (
             "inv_two_gate",
@@ -647,6 +668,12 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("gpu_slot_pool_lifecycle", "reuseDirty", 35, "inv_reserve"),
+    ("gpu_slot_pool_lifecycle", "partial", 35, "inv_refusal"),
+    ("gpu_slot_pool_lifecycle", "splitLease", 35, "inv_release"),
+    ("gpu_slot_pool_lifecycle", "forgetDirty", 35, "inv_teardown"),
+    ("gpu_slot_pool_lifecycle", "skipActive", 35, "inv_quarantine"),
+    ("gpu_slot_pool_lifecycle", "clearLive", 35, "inv_clear"),
     ("referee_two_gate", "uncertain", 35, "inv_two_gate"),
     ("referee_two_gate", "forceDisabled", 35, "inv_disabled"),
     ("referee_two_gate", "dropStop", 35, "inv_single"),
@@ -785,6 +812,8 @@ CONTROLS = (
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
+    (FLEET, "buggyUnownedCloseStep", 35, "inv_reader_accounted"),
+    (FLEET, "buggyUncountedCloseStep", 35, "inv_reader_accounted"),
     (QUORUM, "buggyCapacityStep", 35, "inv_capacity"),
     (QUORUM, "buggyBindingStep", 35, "inv_binding"),
     (QUORUM, "buggyIndependenceStep", 35, "inv_independence"),
@@ -799,6 +828,10 @@ CONTROLS = (
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
+    (RLVR, "buggyStopStep", 35, "inv_shutdown_drained"),
+    (RLVR, "buggyLeakStep", 35, "inv_capacity_bounds"),
+    (RLVR, "buggyOverbookStep", 35, "inv_capacity_bounds"),
+    (RLVR, "buggySelfGradeStep", 35, "inv_capacity_bounds"),
     (ENV, "unlocked", 35, "inv_one_rpc"),
     (ENV, "closing", 35, "inv_no_late_work"),
     (ENV, "thaw", 35, "inv_no_late_work"),
@@ -1027,6 +1060,9 @@ def run_checks(quint: str, pool: ThreadPoolExecutor) -> int:
     controls: list[list[str]] = []
     for model, step, seed, target in CONTROLS:
         checks = FIXED[model][0] if model != RLVR else (target, "inv_capacity_bounds")
+        if model == RLVR and step != "buggyStep":
+            # Only buggyStep combines defects. The other RLVR controls check every invariant.
+            checks = FIXED[model][0]
         if model == GW and step == "leak":
             # Freeing a pinned slot also violates inv_pin, even before stop.
             # Keep that earlier release witness from masking the shutdown fault.

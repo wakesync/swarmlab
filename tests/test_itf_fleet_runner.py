@@ -167,6 +167,10 @@ def simulate(*args: str, spec: Path = SPEC) -> subprocess.CompletedProcess[str]:
     )
 
 
+def number(d: dict[str, Any]) -> Any:
+    return int(d["#bigint"]) if "#bigint" in d else d
+
+
 def test_relation(tmp_path: Path) -> None:
     """Compare all enabled successors, not just the sampled edge."""
     oracle = tmp_path / SPEC.name
@@ -190,9 +194,6 @@ def test_relation(tmp_path: Path) -> None:
     files = list(tmp_path.glob("edges_*.json"))
     assert len(files) == 40
     machine = Lifecycle()
-
-    def number(d: dict[str, Any]) -> Any:
-        return int(d["#bigint"]) if "#bigint" in d else d
 
     for path in files:
         trace = cast(
@@ -228,6 +229,38 @@ def test_replaced_mutants(tmp_path: Path, fault: str) -> None:
         replay_itf_trace(Lifecycle(), path.read_text(), visit=good.append)
     assert len(good) + 1 == len(json.loads(path.read_text())["states"])
     assert good[-1].replaced and good[-1].begun == (fault == "lateReplyStep")
+
+
+@pytest.mark.parametrize(
+    ("step", "owner", "closed"),
+    [("buggyUnownedCloseStep", "none", 1), ("buggyUncountedCloseStep", "dispatcher", 0)],
+)
+def test_reader_accounted(tmp_path: Path, step: str, owner: str, closed: int) -> None:
+    path = tmp_path / "fault.json"
+    invariants = re.findall(r"\bval (inv_\w+)", SPEC.read_text())
+    assert len(set(invariants)) == 8
+    proc = simulate(
+        "--max-samples=2000",
+        f"--step={step}",
+        f"--out-itf={path}",
+        "--verbosity=1",
+        "--invariants",
+        *invariants,
+    )
+    assert proc.returncode == 1 and "[violation]" in proc.stdout, proc.stderr
+    assert re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE) == [
+        "inv_reader_accounted"
+    ]
+    text = path.read_text()
+    rows = json.loads(text, object_hook=number)["states"]
+    last = len(rows) - 1
+    good: list[Fleet] = []
+    with pytest.raises(ValueError, match=f"^step {last}: "):
+        replay_itf_trace(Lifecycle(), text, visit=good.append)
+    assert len(good) == last > 0
+    assert all(s.pipe_open and s.reader_closed == 0 for s in good)
+    assert good[-1].reader_owner == owner
+    assert Fleet(**rows[-1]["s"]) == replace(good[-1], pipe_open=False, reader_closed=closed)
 
 
 def test_replay(tmp_path: Path) -> None:
