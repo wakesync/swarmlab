@@ -41,6 +41,7 @@ offline on CPU.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import hmac
 import math
@@ -50,6 +51,7 @@ import signal
 import stat
 import sys
 import time
+import weakref
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -59,6 +61,7 @@ from typing import Any, Literal, NoReturn, Protocol, cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarmlab.contracts.ledger import (
+    LedgerIntegrityError,
     LedgerStore,
     RecordNotFoundError,
 )
@@ -1619,8 +1622,63 @@ def make_gym_rollout_runner(
             raise GRPOAbortError(f"refusing non-train binding split {binding.split!r}")
 
         policy = policy_factory(request)
-        episode = r.run_episode(client, binding, policy, max_turns=max_turns)
+        measured_ms = 0
+        generated = 0
+        payload: Mapping[str, object] | None = None
 
+        class MeteredClient:
+            def reset(self, task_id: str) -> Mapping[str, object]:
+                return client.reset(task_id)
+
+            def close(self, env_id: str) -> Mapping[str, object]:
+                return client.close(env_id)
+
+            def step(self, env_id: str, action: object) -> Mapping[str, object]:
+                result = client.step(env_id, action)
+                if isinstance(policy, _TorchRolloutPolicy) and policy.exhausted:
+                    return {**result, "done": True}
+                return result
+
+            def score(self, env_id: str) -> Mapping[str, object]:
+                nonlocal measured_ms, payload
+                start = time.monotonic()
+                try:
+                    payload = client.score(env_id)
+                    return payload
+                finally:
+                    measured_ms += math.ceil(1000 * (time.monotonic() - start))
+
+        def measured_policy(messages: Sequence[Mapping[str, object]], /) -> Any:
+            nonlocal generated
+            reply = policy(messages)
+            if isinstance(reply, r.PolicyTurn):
+                generated += len(reply.action_token_ids)
+            return reply
+
+        try:
+            episode = r.run_episode(MeteredClient(), binding, measured_policy, max_turns=max_turns)
+            return _evaluate(request, binding, episode, measured_ms)
+        except Exception as exc:
+            ms, cost = _extract_payload_cost_and_ms(payload)
+            if isinstance(exc, EpisodeInfraError):
+                generated = max(generated, exc.generated_tokens)
+                ms = ms or exc.verifier_ms
+                if cost is None:
+                    cost = exc.cost_microusd
+            charge = EpisodeInfraError(
+                str(exc),
+                generated_tokens=generated,
+                verifier_ms=ms or measured_ms,
+                cost_microusd=cost,
+            )
+            if isinstance(exc, (RLVREnvError, EpisodeInfraError, TimeoutError, OSError)):
+                raise charge from exc
+            cast(Any, exc).rollout_charge = charge
+            raise
+
+    def _evaluate(
+        request: EpisodeRequest, binding: GymTaskBinding, episode: r.EpisodeResult, measured_ms: int
+    ) -> EpisodeSample:
         if score_validator is not None:
             validation = score_validator(request, binding, episode)
         elif episode.score_payload is None:
@@ -1750,6 +1808,10 @@ def make_gym_rollout_runner(
             generated_tokens = sum(1 for bit in gen_mask if bit)
 
         verifier_ms, cost_microusd = _extract_payload_cost_and_ms(episode.score_payload)
+        if episode.score_payload is None and _is_legitimate_zero_token_policy_failure(episode):
+            cost_microusd = 0
+        elif not episode.score_payload or "verifier_ms" not in episode.score_payload:
+            verifier_ms = measured_ms
 
         return EpisodeSample(
             episode_result=episode,
@@ -1788,6 +1850,7 @@ def _write_abort_evidence(
     total_generated_tokens: int,
     total_verifier_ms: int,
     total_cost_microusd: int,
+    unknown_cost_attempts: int,
     all_step_losses: Sequence[float],
     all_step_kls: Sequence[float],
     all_step_clips: Sequence[float],
@@ -1847,6 +1910,8 @@ def _write_abort_evidence(
         total_generated_tokens=total_generated_tokens,
         total_verifier_ms=total_verifier_ms,
         total_cost_microusd=total_cost_microusd,
+        unknown_cost_attempts=unknown_cost_attempts,
+        cost_microusd_known=not unknown_cost_attempts,
         elapsed_seconds=elapsed_seconds,
         reward_log_sha256=reward_log_sha,
     )
@@ -1864,8 +1929,7 @@ def _write_branch_artifacts(
     metrics_rows: Sequence[Row],
     summary: Row,
 ) -> None:
-    """Atomically write TrainingRun, reward_log, JSONL metrics, and summary without symlinks."""
-    run_bytes = (g.canonical(training_run.model_dump(mode="json")) + "\n").encode("utf-8")
+    """Write evidence before the separately published TrainingRun commit marker."""
     reward_log_payload: Row = dict(
         schema_version=METRICS_SCHEMA_VERSION,
         aborted=False,
@@ -1880,13 +1944,68 @@ def _write_branch_artifacts(
     reward_log_bytes = (g.canonical(reward_log_payload) + "\n").encode("utf-8")
     metrics_bytes = "".join(g.canonical(row) + "\n" for row in metrics_rows).encode("utf-8")
     summary_bytes = (g.canonical(summary) + "\n").encode("utf-8")
-    write_file_atomic(out_dir / "training_run.json", run_bytes)
     write_file_atomic(out_dir / "reward_log.json", reward_log_bytes)
     write_file_atomic(out_dir / "group_metrics.jsonl", metrics_bytes)
     write_file_atomic(out_dir / "branch_summary.json", summary_bytes)
 
 
+def _publish_run(out_dir: Path, run: TrainingRun) -> None:
+    data = (g.canonical(run.model_dump(mode="json")) + "\n").encode("utf-8")
+    write_file_atomic(out_dir / "training_run.json", data)
+
+
 def run_branch(
+    *,
+    arm: GRPOArm,
+    seed: int,
+    checkpoint_id: str,
+    parent_checkpoint: ParentCheckpoint,
+    schedule_seed: int,
+    shuffle_seed: int | None,
+    episode_runner: EpisodeRunner,
+    group_updater: GroupUpdater,
+    tasks: Sequence[str] | None = None,
+    out_dir: Path | None = None,
+    max_wall_seconds: float | None = None,
+    max_cost_microusd: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    problems: Path | None = None,
+    defer_publish_training_run: bool = False,
+    attempt_limit: int | None = None,
+) -> BranchRunResult:
+    """Preserve partial evidence even when a backend raises unexpectedly."""
+    evidence: list[Callable[[str], None]] = []
+    try:
+        result = _execute_branch(
+            arm=arm,
+            seed=seed,
+            checkpoint_id=checkpoint_id,
+            parent_checkpoint=parent_checkpoint,
+            schedule_seed=schedule_seed,
+            shuffle_seed=shuffle_seed,
+            episode_runner=episode_runner,
+            group_updater=group_updater,
+            tasks=tasks,
+            out_dir=out_dir,
+            max_wall_seconds=max_wall_seconds,
+            max_cost_microusd=max_cost_microusd,
+            clock=clock,
+            problems=problems,
+            evidence=evidence,
+            attempt_limit=attempt_limit,
+        )
+        if out_dir is not None and not defer_publish_training_run:
+            _publish_run(out_dir, result.training_run)
+        return result
+    except Exception as exc:
+        if evidence:
+            evidence[0](str(exc) or type(exc).__name__)
+        raise
+
+
+def _execute_branch(
+    evidence: list[Callable[[str], None]],
+    attempt_limit: int | None,
     *,
     arm: GRPOArm,
     seed: int,
@@ -1980,6 +2099,7 @@ def run_branch(
     total_generated_tokens = 0
     total_verifier_ms = 0
     total_cost_microusd = 0
+    unknown_cost_attempts = 0
     all_step_losses: list[float] = []
     all_step_kls: list[float] = []
     all_step_clips: list[float] = []
@@ -1989,7 +2109,7 @@ def run_branch(
     current_group_retries = 0
     current_group_statuses: list[str] = []
 
-    def _abort(reason: str, *, cause: Exception | None = None) -> NoReturn:
+    def _flush(reason: str) -> None:
         if out_dir is not None:
             _write_abort_evidence(
                 out_dir,
@@ -2008,6 +2128,7 @@ def run_branch(
                 total_generated_tokens=total_generated_tokens,
                 total_verifier_ms=total_verifier_ms,
                 total_cost_microusd=total_cost_microusd,
+                unknown_cost_attempts=unknown_cost_attempts,
                 all_step_losses=all_step_losses,
                 all_step_kls=all_step_kls,
                 all_step_clips=all_step_clips,
@@ -2018,6 +2139,10 @@ def run_branch(
                 in_progress_retries=current_group_retries,
                 in_progress_episode_statuses=current_group_statuses,
             )
+
+    evidence.append(_flush)
+
+    def _abort(reason: str, *, cause: Exception | None = None) -> NoReturn:
         if cause is not None:
             raise GRPOAbortError(reason) from cause
         raise GRPOAbortError(reason)
@@ -2025,7 +2150,7 @@ def run_branch(
     def _check_budgets(stage: str) -> None:
         if max_wall_seconds is not None:
             elapsed = clock() - start_time
-            if not math.isfinite(elapsed) or elapsed > float(max_wall_seconds):
+            if not math.isfinite(elapsed) or elapsed >= float(max_wall_seconds):
                 _abort(
                     f"{checked_arm}{checked_seed}: wall-time budget ({max_wall_seconds}s) "
                     f"exceeded {stage} (elapsed={elapsed:.3f}s)"
@@ -2051,6 +2176,7 @@ def run_branch(
         group_gen_tokens = 0
         group_verifier_ms = 0
         group_cost = 0
+        unknown_before = unknown_cost_attempts
 
         for ep_index in range(GROUP_SIZE):
             current_ep_idx = ep_index
@@ -2072,18 +2198,29 @@ def run_branch(
                     sampling_seed=ep_seed,
                     attempt=attempt,
                 )
+                if attempt_limit is not None and total_attempted_episodes >= attempt_limit:
+                    _abort("cumulative episodes exceeded max_episodes")
+                total_attempted_episodes += 1
                 try:
                     sample = episode_runner(req)
-                except (RLVREnvError, EpisodeInfraError, TimeoutError, OSError) as exc:
-                    total_attempted_episodes += 1
-                    if isinstance(exc, EpisodeInfraError):
-                        total_generated_tokens += exc.generated_tokens
-                        total_verifier_ms += exc.verifier_ms
-                        group_gen_tokens += exc.generated_tokens
-                        group_verifier_ms += exc.verifier_ms
-                        if exc.cost_microusd is not None:
-                            total_cost_microusd += exc.cost_microusd
-                            group_cost += exc.cost_microusd
+                except Exception as exc:
+                    charge = getattr(exc, "rollout_charge", exc)
+                    if isinstance(charge, EpisodeInfraError):
+                        total_generated_tokens += charge.generated_tokens
+                        total_verifier_ms += charge.verifier_ms
+                        group_gen_tokens += charge.generated_tokens
+                        group_verifier_ms += charge.verifier_ms
+                    if isinstance(charge, EpisodeInfraError) and charge.cost_microusd is not None:
+                        total_cost_microusd += charge.cost_microusd
+                        group_cost += charge.cost_microusd
+                    else:
+                        unknown_cost_attempts += 1
+                    if not isinstance(
+                        exc, (RLVREnvError, EpisodeInfraError, TimeoutError, OSError)
+                    ):
+                        raise
+                    if max_cost_microusd is not None and unknown_cost_attempts:
+                        _abort("missing cost_microusd on failed attempt under cap", cause=exc)
                     last_failure_reason = f"{type(exc).__name__}: {exc}"
                     if attempt < MAX_INFRA_RETRIES:
                         retries_in_group += 1
@@ -2104,12 +2241,12 @@ def run_branch(
                     )
 
                 # Charge EVERY attempted rollout BEFORE retry classification or validation.
-                total_attempted_episodes += 1
                 total_generated_tokens += sample.generated_tokens
                 total_verifier_ms += sample.verifier_ms
                 group_gen_tokens += sample.generated_tokens
                 group_verifier_ms += sample.verifier_ms
                 if sample.cost_microusd is None:
+                    unknown_cost_attempts += 1
                     if max_cost_microusd is not None:
                         _abort(
                             f"{checked_arm}{checked_seed} group {group_index} episode {ep_index} "
@@ -2189,6 +2326,8 @@ def run_branch(
         reward_mean = sum(reward_group.assigned) / GROUP_SIZE
         reward_variance = reward_sd * reward_sd
 
+        if not any(sample.generated_tokens for sample in samples):
+            _abort("group has zero generated tokens across all episodes")
         step_metrics: list[GRPOLossMetrics] = []
         if informative:
             informative_groups += 1
@@ -2275,6 +2414,8 @@ def run_branch(
                 infra_retries=retries_in_group,
                 verifier_ms=group_verifier_ms,
                 cost_microusd=group_cost,
+                cost_microusd_known=unknown_before == unknown_cost_attempts,
+                unknown_cost_attempts=unknown_cost_attempts - unknown_before,
                 episode_statuses=episode_statuses,
             )
         )
@@ -2334,6 +2475,8 @@ def run_branch(
         total_generated_tokens=total_generated_tokens,
         total_verifier_ms=total_verifier_ms,
         total_cost_microusd=total_cost_microusd,
+        unknown_cost_attempts=unknown_cost_attempts,
+        cost_microusd_known=not unknown_cost_attempts,
         elapsed_seconds=max(0.0, clock() - start_time),
         reward_log_sha256=training_run.reward_log_sha256,
     )
@@ -2429,7 +2572,9 @@ def _causal_sequence_logprobs(torch: Any, model: Any, token_ids: tuple[int, ...]
         raise ValueError("episode token_ids must have at least 2 tokens for causal logprobs")
     device = next(iter(model.parameters())).device
     ids = torch.tensor([token_ids], dtype=torch.long, device=device)
-    logits = model(input_ids=ids, use_cache=False).logits[:, :-1, :]
+    logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits[
+        :, :-1, :
+    ]
     log_probs = torch.log_softmax(logits.float(), dim=-1)
     targets = ids[:, 1:].unsqueeze(-1)
     gathered = log_probs.gather(dim=-1, index=targets).squeeze(-1).squeeze(0)
@@ -2519,6 +2664,10 @@ class TorchGRPOUpdater:
             lr=float(lr),
             weight_decay=WEIGHT_DECAY,
         )
+
+    def close(self) -> None:
+        self._trainable.clear()
+        del self._model, self._optimizer
 
     def _sequence_logprobs(self, token_ids: tuple[int, ...]) -> Any:
         return _causal_sequence_logprobs(self._torch, self._model, token_ids)
@@ -2671,18 +2820,44 @@ class _TorchRolloutPolicy:
         self._request = request
         self._remaining_tokens = max_generated_tokens
         self._turn_index = 0
+        self._prefix: tuple[int, ...] = ()
+        self._next_message = 0
+        vocab = tokenizer.get_vocab()
+        self._end = vocab.get("<|im_end|>", vocab.get("<|eot_id|>", tokenizer.eos_token_id))
+        self._stops = list(
+            dict.fromkeys(x for x in (tokenizer.eos_token_id, self._end) if isinstance(x, int))
+        )
+        if not self._stops:
+            raise ValueError("no tokenizer stop token")
+
+    @property
+    def exhausted(self) -> bool:
+        return self._remaining_tokens <= 0
 
     def __call__(self, messages: Sequence[Mapping[str, object]], /) -> r.PolicyTurn:
         torch = self._torch
         if self._remaining_tokens <= 0:
-            raise ValueError("episode exceeded MAX_GENERATED_TOKENS budget")
+            return r.PolicyTurn(
+                message={"role": "assistant", "content": ""},
+                action={"tool": "finish", "args": {}},
+                finish_reason="length",
+            )
 
         prompt_raw = self._tokenizer.apply_chat_template(
-            [dict(m) for m in messages],
+            [dict(m) for m in messages[self._next_message :]],
             tokenize=True,
+            return_dict=False,
             add_generation_prompt=True,
         )
-        prompt_ids = tuple(int(tok) for tok in prompt_raw)
+        if isinstance(prompt_raw, Mapping):
+            prompt_raw = cast(Any, prompt_raw["input_ids"])
+        # Qwen drops old reasoning when rendering history. Keep sampled IDs verbatim.
+        prefix = self._prefix
+        if prefix:
+            if prefix[-1] != self._end:
+                prefix += (self._end,)
+            prefix += tuple(self._tokenizer.encode("\n", add_special_tokens=False))
+        prompt_ids = prefix + tuple(int(tok) for tok in prompt_raw)
         if not prompt_ids:
             raise ValueError("chat template produced empty prompt_token_ids")
 
@@ -2698,11 +2873,14 @@ class _TorchRolloutPolicy:
                 torch.cuda.manual_seed_all(turn_seed)
             generated = self._model.generate(
                 input_ids=prompt_tensor,
+                attention_mask=torch.ones_like(prompt_tensor),
+                eos_token_id=self._stops,
+                top_k=0,
                 max_new_tokens=self._remaining_tokens,
                 do_sample=True,
                 temperature=TEMPERATURE,
                 top_p=TOP_P,
-                pad_token_id=self._tokenizer.eos_token_id,
+                pad_token_id=self._stops[0],
             )
             full_ids = tuple(int(tok) for tok in generated[0].detach().cpu().tolist())
             action_ids = full_ids[len(prompt_ids) :]
@@ -2713,6 +2891,8 @@ class _TorchRolloutPolicy:
                 float(v) for v in seq_lp[len(prompt_ids) :].detach().cpu().tolist()
             )
 
+        self._prefix = full_ids
+        self._next_message = len(messages) + 1
         prev_remaining = self._remaining_tokens
         self._remaining_tokens -= len(action_ids)
         content = str(self._tokenizer.decode(list(action_ids), skip_special_tokens=True))
@@ -2735,6 +2915,8 @@ class _DefaultTorchLiveBackend:
         config: Row,
         student_tokenizer_path: Path | None,
     ) -> None:
+        if config.get("student_tokenizer_sha256") is not None and student_tokenizer_path is None:
+            raise ValueError("--student-tokenizer-sha256 requires --student-tokenizer")
         torch = import_module("torch")
         hf = import_module("transformers")
         peft = import_module("peft")
@@ -2786,7 +2968,9 @@ class _DefaultTorchLiveBackend:
     def release_reference(self, reference_scorer: ReferenceLogprobScorer) -> None:
         pair = self._ref_models.pop(id(reference_scorer), None)
         if pair is not None:
+            cast(Any, reference_scorer)._model = None
             del pair
+            gc.collect()
             if self._torch.cuda.is_available():
                 self._torch.cuda.empty_cache()
 
@@ -2825,7 +3009,7 @@ class _DefaultTorchLiveBackend:
         def _policy_factory(request: EpisodeRequest) -> r.RolloutPolicy:
             return _TorchRolloutPolicy(
                 torch=self._torch,
-                model=policy_model,
+                model=weakref.proxy(policy_model),
                 tokenizer=self._tokenizer,
                 request=request,
             )
@@ -2837,7 +3021,9 @@ class _DefaultTorchLiveBackend:
 
         def _close() -> None:
             nonlocal base, policy_model, updater
+            updater.close()
             del updater, policy_model, base
+            gc.collect()
             if self._torch.cuda.is_available():
                 self._torch.cuda.empty_cache()
 
@@ -3011,12 +3197,22 @@ def train_live(
 
     shared_seen_nonces: set[str] = seen_nonces if seen_nonces is not None else set()
     backend_factory = live_backend_factory or _create_default_torch_backend
-    backend = backend_factory(config, out_dir, student_tokenizer)
-
+    if config.get("student_tokenizer_sha256") is not None and student_tokenizer is None:
+        raise ValueError("--student-tokenizer-sha256 requires --student-tokenizer")
     run_start = clock()
+    aggregate_deadline = run_start + total_max_seconds
+
+    def remaining() -> float:
+        seconds = aggregate_deadline - clock()
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise GRPOAbortError("aggregate wall-time budget exceeded")
+        return seconds
+
+    backend = backend_factory(config, out_dir, student_tokenizer)
     write_file_atomic(out_dir / "plan.json", (g.canonical(config) + "\n").encode("utf-8"))
 
     cumulative_cost = 0
+    unknown_cost_attempts = 0
     cumulative_steps = 0
     cumulative_episodes = 0
     checkpoint_entries: list[Row] = []
@@ -3033,13 +3229,7 @@ def train_live(
             )
         try:
             for arm in ARMS:
-                elapsed = clock() - run_start
-                remaining_wall = total_max_seconds - elapsed
-                if not math.isfinite(remaining_wall) or remaining_wall <= 0.0:
-                    raise GRPOAbortError(
-                        f"{arm}{seed}: aggregate wall-time budget ({total_max_seconds}s) "
-                        f"exhausted before branch start"
-                    )
+                remaining()
                 remaining_cost: int | None = None
                 if max_cost_microusd is not None:
                     remaining_cost = max_cost_microusd - cumulative_cost
@@ -3057,6 +3247,7 @@ def train_live(
                     parent_checkpoint=parent,
                     reference_scorer=ref_scorer,
                 )
+                completed: BranchRunResult | None = None
                 try:
                     runner = make_gym_rollout_runner(
                         client=resolved_client,
@@ -3070,6 +3261,8 @@ def train_live(
                         seen_nonces=shared_seen_nonces,
                     )
                     res = run_branch(
+                        defer_publish_training_run=True,
+                        attempt_limit=max_episodes - cumulative_episodes,
                         arm=arm,
                         seed=seed,
                         checkpoint_id=checkpoint_id,
@@ -3080,23 +3273,22 @@ def train_live(
                         group_updater=handle.group_updater,
                         tasks=train_tasks,
                         out_dir=branch_dir,
-                        max_wall_seconds=remaining_wall,
+                        max_wall_seconds=remaining(),
                         max_cost_microusd=remaining_cost,
                         clock=clock,
                         problems=problems,
                     )
 
+                    completed = res
                     # Re-check aggregate budgets before saving adapter checkpoint.
                     branch_cost = int(res.summary["total_cost_microusd"])
                     branch_steps = int(res.summary["optimizer_steps"])
-                    branch_episodes = int(res.summary["episodes"])
+                    branch_episodes = int(res.summary["total_attempted_episodes"])
+                    unknown_cost_attempts += int(res.summary["unknown_cost_attempts"])
                     cumulative_cost += branch_cost
                     cumulative_steps += branch_steps
                     cumulative_episodes += branch_episodes
-                    if (clock() - run_start) > total_max_seconds:
-                        raise GRPOAbortError(
-                            f"{arm}{seed}: aggregate wall-time budget exceeded before saving adapter"
-                        )
+                    remaining()
                     if max_cost_microusd is not None and cumulative_cost > max_cost_microusd:
                         raise GRPOAbortError(
                             f"{arm}{seed}: aggregate cost budget exceeded before saving adapter"
@@ -3115,6 +3307,15 @@ def train_live(
                     adapter_out_dir = branch_dir / "adapter"
                     handle.save_adapter(adapter_out_dir)
                     weights_sha = hash_adapter_dir(adapter_out_dir)
+                    remaining()
+                except Exception as exc:
+                    if completed is not None:
+                        failed = dict(completed.summary, aborted=True, abort_reason=str(exc))
+                        write_file_atomic(
+                            branch_dir / "branch_summary.json",
+                            (g.canonical(failed) + "\n").encode("utf-8"),
+                        )
+                    raise
                 finally:
                     handle.close()
 
@@ -3136,16 +3337,13 @@ def train_live(
                         total_generated_tokens=int(res.summary["total_generated_tokens"]),
                         total_verifier_ms=int(res.summary["total_verifier_ms"]),
                         total_cost_microusd=branch_cost,
+                        cost_microusd_known=res.summary["cost_microusd_known"],
                     )
                 )
         finally:
             backend.release_reference(ref_scorer)
 
     runs_payload = [run.model_dump(mode="json") for run in training_runs]
-    write_file_atomic(
-        out_dir / "training_runs.json",
-        (g.canonical(runs_payload) + "\n").encode("utf-8"),
-    )
 
     manifest_body: Row = dict(
         schema_version=LIVE_MANIFEST_SCHEMA_VERSION,
@@ -3157,19 +3355,35 @@ def train_live(
         total_episodes=cumulative_episodes,
         total_optimizer_steps=cumulative_steps,
         total_cost_microusd=cumulative_cost,
+        unknown_cost_attempts=unknown_cost_attempts,
+        cost_microusd_known=not unknown_cost_attempts,
         elapsed_seconds=max(0.0, clock() - run_start),
         unique_witness_nonces=len(shared_seen_nonces),
         checkpoints=checkpoint_entries,
     )
     live_manifest: Row = {**manifest_body, "sha256": g.digest(g.canonical(manifest_body))}
-    write_file_atomic(
-        out_dir / "live_manifest.json",
-        (g.canonical(live_manifest) + "\n").encode("utf-8"),
-    )
-    write_file_atomic(
-        out_dir / "live_summary.json",
-        (g.canonical(live_manifest) + "\n").encode("utf-8"),
-    )
+    # Publish only after every adapter, release, and aggregate check succeeded.
+    outputs = [(out_dir / run.checkpoint_id / "training_run.json", run) for run in training_runs]
+    published: list[Path] = []
+    try:
+        for path, run in outputs:
+            remaining()
+            published.append(path)
+            _publish_run(path.parent, run)
+        for name, body in (
+            ("training_runs.json", runs_payload),
+            ("live_manifest.json", live_manifest),
+            ("live_summary.json", live_manifest),
+        ):
+            data = (g.canonical(body) + "\n").encode("utf-8")
+            remaining()
+            published.append(out_dir / name)
+            write_file_atomic(out_dir / name, data)
+        remaining()
+    except Exception:
+        for path in reversed(published):
+            path.unlink(missing_ok=True)
+        raise
     return live_manifest
 
 
@@ -3341,6 +3555,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _wall_interrupt(_signum: int, _frame: object) -> NoReturn:
+    raise GRPOAbortError("wall_time_exceeded:sigalrm")
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -3352,6 +3570,8 @@ def main(
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.student_tokenizer_sha256 is not None and args.student_tokenizer is None:
+        parser.error("--student-tokenizer-sha256 requires --student-tokenizer")
     try:
         manifest_sha = _resolve_manifest_sha256(args.manifest, args.manifest_sha256)
         parents = _load_parent_checkpoints_file(args.parent_checkpoints)
@@ -3397,9 +3617,9 @@ def main(
         budget = cast(Row, config["budget"])
         max_seconds = int(budget["max_seconds"])
         prev_handler = signal.getsignal(signal.SIGALRM)
-        signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        signal.setitimer(signal.ITIMER_REAL, max_seconds)
+        signal.signal(signal.SIGALRM, _wall_interrupt)
         try:
+            signal.setitimer(signal.ITIMER_REAL, max_seconds + 1)
             out_dir = cast(Path, args.out)
             live_manifest = train_live(
                 config,
@@ -3425,6 +3645,7 @@ def main(
             signal.signal(signal.SIGALRM, prev_handler)
     except (
         GRPOAbortError,
+        LedgerIntegrityError,
         KeyError,
         TypeError,
         ValueError,

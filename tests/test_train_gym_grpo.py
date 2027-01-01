@@ -1266,6 +1266,28 @@ def test_make_gym_rollout_runner_mandatory_controls_and_real_signed_witness(
         arm="G", seed=1, group_index=0, episode_index=0, task_id=task_id, sampling_seed=42
     )
 
+    def unavailable(*_args: Any) -> Any:
+        raise t.EpisodeInfraError("ledger unavailable")
+
+    ledger_failure = t.make_gym_rollout_runner(
+        client=client,
+        bindings={task_id: binding},
+        policy_factory=_policy_factory,
+        trusted_witness_pubkeys=pubkeys,
+        reference_sha256=ref_sha,
+        reference_scorer=ref_scorer,
+        artifact_resolver=unavailable,
+        session_host=SESSION_HOST,
+        seen_nonces=seen_nonces,
+    )
+    env_ids.append("ledger-failure")
+    score_queue.append({"cost_microusd": 77})
+    with pytest.raises(t.EpisodeInfraError) as failed:
+        ledger_failure(req)
+    assert failed.value.cost_microusd == 77
+    assert failed.value.generated_tokens == 2
+    assert failed.value.verifier_ms > 0
+
     # 1. Real signed Ed25519 Witness PASS through gym_rollout.validate_score + LedgerStore.
     pass_env = "1" * 32
     pass_attempt, _, pass_receipt, pass_payload = _make_signed_witness_bundle(
@@ -1433,6 +1455,7 @@ def test_zero_token_malformed_action_participates_in_group_norm_and_active_loss(
     )
     assert malformed_sample.episode_result.turns == ()
     assert malformed_sample.generated_tokens == 0
+    assert malformed_sample.cost_microusd == 0
     assert malformed_sample.token_ids == ()
     assert malformed_sample.validation.classification is r.ScoreClassification.POLICY_FAILURE
     assert malformed_sample.validation.policy_failure_kind is r.PolicyFailureKind.MALFORMED_ACTION
@@ -1486,6 +1509,7 @@ def test_zero_token_malformed_action_participates_in_group_norm_and_active_loss(
         shuffle_seed=None,
         episode_runner=_branch_runner,
         group_updater=_tracking_updater,
+        max_cost_microusd=10000,
     )
     assert res.summary["informative_groups"] == 64
     assert observed_active_counts == [7] * 128
@@ -2042,6 +2066,81 @@ def test_run_branch_bounded_single_infra_retry_recovers_or_aborts(
 # P2-4: Stub-Torch tests for TorchGRPOUpdater and FrozenReferenceScorer -----
 
 
+@pytest.mark.parametrize("failure", ["zero", "transport", "alarm", "retry", "ledger", "oom"])
+def test_abort_evidence_and_attempt_limits(tmp_path: Path, failure: str) -> None:
+    calls: list[Any] = []
+
+    def runner(req: Any) -> Any:
+        calls.append(req)
+        if failure == "zero":
+            return _make_sample(
+                task_id=req.task_id,
+                reward=0.0,
+                outcome=r.EpisodeOutcome.POLICY_FAILURE,
+                classification=r.ScoreClassification.POLICY_FAILURE,
+                verdict=None,
+                positive_eligible=False,
+                policy_failure_kind=r.PolicyFailureKind.MALFORMED_ACTION,
+                beh_lp=(),
+                ref_lp=(),
+                mask=(),
+                token_ids=(),
+                with_score_payload=False,
+                turns=(),
+                cost_microusd=0,
+            )
+        if failure == "alarm":
+            import signal
+
+            previous = signal.signal(signal.SIGALRM, t._wall_interrupt)
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            finally:
+                signal.signal(signal.SIGALRM, previous)
+        if failure == "oom":
+            raise RuntimeError("OOM")
+        if failure == "ledger":
+            raise t.LedgerIntegrityError("broken")
+        raise TimeoutError("transport")
+
+    with pytest.raises((t.GRPOAbortError, RuntimeError, t.LedgerIntegrityError)):
+        t.run_branch(
+            arm="G",
+            seed=1,
+            checkpoint_id="G-1",
+            parent_checkpoint=_parent_checkpoints()[1],
+            schedule_seed=SCHEDULE_SEED,
+            shuffle_seed=None,
+            episode_runner=runner,
+            group_updater=_test_grpo_updater,
+            out_dir=tmp_path,
+            attempt_limit=1 if failure == "retry" else None,
+            max_cost_microusd=None if failure == "retry" else 100,
+        )
+    summary = json.loads((tmp_path / "branch_summary.json").read_text())
+    assert summary["aborted"]
+    assert summary["total_attempted_episodes"] == len(calls) == (8 if failure == "zero" else 1)
+    assert summary["cost_microusd_known"] == (failure == "zero")
+    assert (tmp_path / "group_metrics.jsonl").exists()
+    assert (tmp_path / "reward_log.json").exists()
+    assert not (tmp_path / "training_run.json").exists()
+    assert {
+        "zero": "zero generated tokens",
+        "transport": "missing cost",
+        "alarm": "sigalrm",
+        "retry": "max_episodes",
+        "ledger": "broken",
+        "oom": "OOM",
+    }[failure] in summary["abort_reason"]
+
+
+def test_tokenizer_pin_requires_path() -> None:
+    with pytest.raises(ValueError, match="requires --student-tokenizer"):
+        t._DefaultTorchLiveBackend(
+            config={"student_tokenizer_sha256": MANIFEST_SHA}, student_tokenizer_path=None
+        )
+
+
 def _build_stub_torch() -> tuple[ModuleType, dict[str, Any]]:
     """Minimal pure-Python Torch stub verifying per-episode backward, clip_grad_norm_, and AdamW."""
     state: dict[str, Any] = {
@@ -2427,6 +2526,11 @@ def test_torch_grpo_updater_and_frozen_reference_scorer_with_stub_torch(
     stub_torch, state = _build_stub_torch()
     monkeypatch.setitem(sys.modules, "torch", stub_torch)
 
+    def ones_like(ids: Any) -> list[list[int]]:
+        return [[1] * len(ids._data[0])]
+
+    cast(Any, stub_torch).ones_like = ones_like
+
     vocab_logits = [1.5, 0.2, -0.4, -1.0]
     m_max = max(vocab_logits)
     lse = m_max + math.log(sum(math.exp(v - m_max) for v in vocab_logits))
@@ -2449,7 +2553,8 @@ def test_torch_grpo_updater_and_frozen_reference_scorer_with_stub_torch(
             self.train_called = True
             return self
 
-        def __call__(self, *, input_ids: Any, use_cache: bool = False) -> Any:
+        def __call__(self, *, input_ids: Any, attention_mask: Any, use_cache: bool = False) -> Any:
+            assert attention_mask == [[1] * len(input_ids._data[0])]
             del use_cache
             seq = input_ids._data[0]
             bias = float(self.param._data[0])
@@ -2472,6 +2577,50 @@ def test_torch_grpo_updater_and_frozen_reference_scorer_with_stub_torch(
     ref_lps = ref_scorer((0, 1, 2), (0, 1, 1))
     assert len(ref_lps) == 3 and ref_lps[0] == 0.0
     assert all(lp <= 0.0 for lp in ref_lps[1:])
+
+    class Tokenizer:
+        eos_token_id = 0
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|im_end|>": 3}
+
+        def apply_chat_template(self, messages: Any, **kwargs: Any) -> Any:
+            assert kwargs["return_dict"] is False and kwargs["add_generation_prompt"]
+            assert [m["role"] for m in messages] == ["user"]
+            return {"input_ids": [0, 1]}
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            assert text == "\n" and not kwargs["add_special_tokens"]
+            return [2]
+
+        def decode(self, ids: Any, **kwargs: Any) -> str:
+            return "<think>x</think>"
+
+    def generate(**kwargs: Any) -> Any:
+        tokens = list(kwargs["input_ids"]._data[0])
+        assert kwargs["attention_mask"] == [[1] * len(tokens)]
+        assert kwargs["top_k"] == 0 and kwargs["eos_token_id"] == [0, 3]
+        return stub_torch._FakeTensor([[*tokens, 1, 3]])
+
+    cast(Any, stub_torch).cuda = types.SimpleNamespace(is_available=lambda: False)
+    cast(Any, stub_torch).manual_seed = int
+    cast(Any, ref_model).generate = generate
+    policy = t._TorchRolloutPolicy(
+        torch=stub_torch,
+        model=ref_model,
+        tokenizer=Tokenizer(),
+        request=t.EpisodeRequest("G", 1, 0, 0, TRAIN_TASKS[0], 42),
+        max_generated_tokens=4,
+    )
+    user = {"role": "user", "content": "x"}
+    first = policy([user])
+    second = policy([user, first.message, user])
+    assert policy.exhausted
+    assert second.prompt_token_ids == (0, 1, 1, 3, 2, 0, 1)
+    episode = _make_sample(task_id=TRAIN_TASKS[0], turns=(first, second)).episode_result
+    behavior, mask, ids = t.extract_turn_logprobs(episode)
+    reference = ref_scorer(ids, mask)
+    assert all(behavior[i] == reference[i] for i, active in enumerate(mask) if active)
 
     # 2. TorchGRPOUpdater pins weight_decay=0.0, honors request.lr, does per-episode backward
     # with 1 / n_active_episodes scaling, and never retains > 1 graph simultaneously.
@@ -2648,9 +2797,187 @@ def test_resolve_manifest_sha256_recomputes_and_refuses_tampered_manifest(tmp_pa
 # P1-5: Full end-to-end --live orchestration on CPU with fake backend -------
 
 
+def test_offline_qwen_peft_rollout_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import weakref
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    torch: Any = pytest.importorskip("torch")
+    hf: Any = pytest.importorskip("transformers")
+    peft: Any = pytest.importorskip("peft")
+    tk: Any = pytest.importorskip("tokenizers")
+    vocab = {
+        token: i
+        for i, token in enumerate(
+            [
+                "<|endoftext|>",
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "x",
+                "</think>",
+                "system",
+                "user",
+                "assistant",
+            ]
+        )
+    }
+    raw = tk.Tokenizer(tk.models.WordLevel(vocab, unk_token="x"))
+    raw.pre_tokenizer = tk.pre_tokenizers.WhitespaceSplit()
+    tok = hf.PreTrainedTokenizerFast(
+        tokenizer_object=raw,
+        eos_token="<|endoftext|>",
+        pad_token="<|endoftext|>",
+        additional_special_tokens=["<|im_start|>", "<|im_end|>"],
+        chat_template=(
+            "{% for m in messages %}{% set text = m.content %}"
+            "{% if m.role == 'assistant' and not loop.last %}"
+            "{% set text = text.split('</think>')[-1] %}{% endif %}"
+            "{{ '<|im_start|>' + m.role + '\\n' + text + '<|im_end|>\\n' }}{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+        ),
+    )
+    render = tok.apply_chat_template
+    renders: list[int] = []
+
+    def chat(messages: Any, **kwargs: Any) -> Any:
+        assert kwargs["return_dict"] is False
+        assert all(m["role"] != "assistant" for m in messages)
+        renders.append(len(messages))
+        ids = render(messages, **kwargs)
+        return ids if len(renders) == 1 else hf.BatchEncoding({"input_ids": ids})
+
+    tok.apply_chat_template = chat
+    base_path = tmp_path / "base"
+    adapter = tmp_path / "adapter"
+    model = hf.Qwen2ForCausalLM(
+        hf.Qwen2Config(
+            vocab_size=len(vocab),
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            eos_token_id=0,
+            pad_token_id=0,
+        )
+    )
+    model.save_pretrained(base_path)
+    lora = peft.LoraConfig(r=2, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
+    peft.get_peft_model(model, lora).save_pretrained(adapter)
+    parent = t.ParentCheckpoint(1, "D-1", t.hash_adapter_dir(adapter), str(adapter))
+    monkeypatch.setattr(t, "STUDENT", str(base_path))
+    # Bypass only the production GPU requirement; load actual checkpoints on CPU.
+    backend = t._DefaultTorchLiveBackend.__new__(t._DefaultTorchLiveBackend)
+    backend._torch, backend._hf, backend._peft = torch, hf, peft
+    backend._device, backend._tokenizer, backend._ref_models = "cpu", tok, {}
+    ref = backend.load_reference(parent)
+    d = weakref.ref(ref._model)
+    handle = backend.fork_branch(arm="G", seed=1, parent_checkpoint=parent, reference_scorer=ref)
+    updater = handle.group_updater
+    g_model = weakref.ref(updater._model)
+    task = TRAIN_TASKS[0]
+    request = t.EpisodeRequest("G", 1, 0, 0, task, 42)
+    policy = handle.policy_factory(request)
+    policy._remaining_tokens = 8
+    generate = weakref.WeakMethod(updater._model.generate)
+    expected = [3, 4, 5, 2]
+
+    def controlled(**kwargs: Any) -> Any:
+        assert kwargs["top_k"] == 0 and kwargs["eos_token_id"] == [0, 2]
+        assert kwargs["attention_mask"].all() and (kwargs["input_ids"] == 0).any()
+        length = kwargs["input_ids"].shape[1]
+
+        def force(ids: Any, scores: Any) -> Any:
+            scores.fill_(-float("inf"))
+            scores[:, expected[ids.shape[1] - length]] = 0
+            return scores
+
+        method = generate()
+        assert method is not None
+        result = method(
+            **kwargs,
+            logits_processor=hf.LogitsProcessorList([force]),
+            return_dict_in_generate=True,
+            output_logits=True,
+        )
+        raw_logits = updater._model(
+            input_ids=kwargs["input_ids"], attention_mask=kwargs["attention_mask"], use_cache=False
+        ).logits[:, -1, :]
+        assert (raw_logits.float() - result.logits[0].float()).abs().max().item() == 0.0
+        assert result.sequences[0, length:].tolist() == expected
+        return result.sequences
+
+    updater._model.generate = controlled
+
+    class Client:
+        def reset(self, task_id: str) -> Any:
+            return dict(env_id="test", system_prompt="<|endoftext|>", observation="x")
+
+        def step(self, env_id: str, action: object) -> Any:
+            return dict(done=False, observation="x", info={"ok": True})
+
+        def score(self, env_id: str) -> Any:
+            return dict(status="scored", verdict=Verdict.PASS.value, reward=1.0)
+
+        def close(self, env_id: str) -> Any:
+            return {}
+
+    def factory(_req: Any) -> Any:
+        return policy
+
+    def validate(*args: Any) -> Any:
+        return _make_validation()
+
+    runner = t.make_gym_rollout_runner(
+        client=Client(),
+        bindings={task: _make_binding(task, tmp_path / "mirrors")},
+        policy_factory=factory,
+        trusted_witness_pubkeys={WITNESS_DAEMON_ID: WITNESS_KEY.public_key_hex},
+        reference_sha256=parent.weights_sha256,
+        reference_scorer=ref,
+        artifact_resolver=validate,
+        score_validator=validate,
+        session_host=SESSION_HOST,
+        seen_nonces=set(),
+    )
+    sample = runner(request)
+    assert renders == [2, 1] and sample.generated_tokens == 8
+    assert sample.cost_microusd is None and sample.verifier_ms > 0
+    assert all(
+        sample.behavior_logprobs[i] == sample.reference_logprobs[i]
+        for i, active in enumerate(sample.generated_mask)
+        if active
+    )
+    rewards = t.assign_group_rewards(
+        "G", (1.0,) + (0.0,) * 7, task_id=task, shuffle_seed=None, seed=1, group_index=0
+    )
+    update = t.GroupUpdateRequest("G", 1, 0, 0, rewards, (1.0,), (sample,), lr=0.001)
+    params = updater._trainable
+    before = [p.detach().clone() for p in params]
+    assert updater(update).active_episodes == 1
+    assert any(not torch.equal(p, q) for p, q in zip(params, before, strict=True))
+
+    def poison(grad: Any) -> Any:
+        return grad * float("nan")
+
+    params[0].register_hook(poison)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        updater(replace(update, step_index=1))
+    handle.close()
+    assert g_model() is None
+    shuffled = backend.fork_branch(arm="S", seed=1, parent_checkpoint=parent, reference_scorer=ref)
+    shuffled.close()
+    backend.release_reference(ref)
+    assert d() is None
+
+
 def test_live_orchestration_end_to_end_on_cpu_with_fake_backend(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 1. Materialize pinned parent D-1, D-2, D-3 adapter directories on disk.
     adapter_dirs: dict[int, Path] = {}
@@ -2775,6 +3102,7 @@ def test_live_orchestration_end_to_end_on_cpu_with_fake_backend(
                 return _test_grpo_updater(upd)
 
             def _save_adapter(target_dir: Path) -> None:
+                assert not (target_dir.parent / "training_run.json").exists()
                 target_dir.mkdir(parents=True, exist_ok=False)
                 (target_dir / "adapter_config.json").write_text(
                     json.dumps({"arm": arm, "seed": seed, "steps": step_counter[0]})
@@ -2867,6 +3195,46 @@ def test_live_orchestration_end_to_end_on_cpu_with_fake_backend(
     report = e.evaluate(gym, checkpoints, grades, evidence, training=loaded_runs)
     assert report["primary"]["confirmatory_passed"] is True
 
+    # Reuse the completed branch to isolate post-training save and deadline failures.
+    config = json.loads((live_out / "plan.json").read_text())
+    summary = json.loads((live_out / "G-1" / "branch_summary.json").read_text())
+    now = [0.0]
+
+    def replay(**kwargs: Any) -> Any:
+        assert kwargs["defer_publish_training_run"]
+        assert kwargs["max_wall_seconds"] == config["budget"]["max_seconds"]
+        return t.BranchRunResult(loaded_runs[0], (), summary)
+
+    original_hash = t.hash_adapter_dir
+
+    def hash_after_save(path: Path) -> str:
+        if path.name == "adapter":
+            if "fail-save" in path.parts:
+                raise OSError("save failed")
+            now[0] += config["budget"]["max_seconds"] + 1
+        return str(original_hash(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(t, "run_branch", replay)
+        patch.setattr(t, "hash_adapter_dir", hash_after_save)
+        for failure, error in (("fail-save", OSError), ("deadline", t.GRPOAbortError)):
+            failed_out = tmp_path / failure
+            with pytest.raises(error):
+                t.train_live(
+                    config,
+                    failed_out,
+                    session_host=SESSION_HOST,
+                    witness_pubkeys_path=pubkeys_file,
+                    ledger_dir=ledger_dir,
+                    client=_SignedWitnessEnvClient(),
+                    bindings=bindings,
+                    live_backend_factory=_make_fake_backend,
+                    clock=lambda: now[0],
+                )
+            assert json.loads((failed_out / "G-1" / "branch_summary.json").read_text())["aborted"]
+            assert not list(failed_out.rglob("training_run*.json"))
+            assert not (failed_out / "live_manifest.json").exists()
+
     # Tampered parent adapter directory MUST be refused before live training starts.
     (adapter_dirs[1] / "weights.bin").write_bytes(b"tampered-parent-D-1")
     with pytest.raises(SystemExit) as tamper_exc:
@@ -2918,6 +3286,23 @@ def test_cli_plan_only_in_process_and_subprocess(
     }
     parents_file.write_text(json.dumps(parents_payload))
 
+    with pytest.raises(SystemExit):
+        t.main(
+            [
+                "--manifest-sha256",
+                MANIFEST_SHA,
+                "--parent-checkpoints",
+                str(parents_file),
+                "--shuffle-seed",
+                str(SHUFFLE_SEED),
+                "--schedule-seed",
+                str(SCHEDULE_SEED),
+                "--student-tokenizer-sha256",
+                MANIFEST_SHA,
+                "--plan-only",
+            ]
+        )
+    assert "requires --student-tokenizer" in capsys.readouterr().err
     out_dir = tmp_path / "plan_out"
     rc = t.main(
         [
