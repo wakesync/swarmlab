@@ -20,7 +20,7 @@ We matched every training row to its saved replay receipt by attempt ID. All 288
 | Replay failed | **1** | 0 |
 | Distinct answers | 78 | 76 |
 
-- **The flag did not mean that a patch had failed or had never been checked.** C was drawn at random without looking at the replay results, and all its rows were then marked `false`. The model that wrote the patches passed most of the time, so C came out almost all passing.
+- **The flag did not mean that a patch had failed or had never been checked.** The attempts in each problem family were shuffled at random, and the first part became the pool for C. No row was picked or dropped for its own replay result, but the size of that part was calculated from the family's replay pass rate. Every row in the pool was then marked `false`, whatever its result. The pool for D was the passing rows among the rest. A matching step then took 9 rows per family from each pool and equalized the token totals. The model that wrote the patches passed most of the time, so C came out almost all passing.
 - **The arms overlap.** They share 23 distinct answers, which cover 85 rows of C and 87 rows of D. No single attempt is in both arms.
 - **The replay evidence is weak for both arms.** All 288 receipts come from a `bwrap` sandbox, not a microVM, with evidence level 0 and `security_acceptance=false`. In this report, "passed replay" means only that.
 
