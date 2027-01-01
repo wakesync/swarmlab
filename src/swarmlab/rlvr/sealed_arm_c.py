@@ -8,6 +8,7 @@ projections. Signature checks, tokenization and final preflight belong to the ex
 # pyright: reportPrivateUsage=false
 
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -92,7 +93,11 @@ def _sha(value: object) -> bool:
 
 def _scalar_map(value: Any, allowed: set[str]) -> bool:
     return isinstance(value, dict) and all(
-        k in allowed and not isinstance(v, (list, dict)) for k, v in cast(Row, value).items()
+        k in allowed
+        and not isinstance(v, (list, dict))
+        and (k not in {"seed", "max_tokens"} or type(v) is int)
+        and (k != "temperature" or type(v) is int or (type(v) is float and math.isfinite(v)))
+        for k, v in cast(Row, value).items()
     )
 
 
@@ -118,6 +123,10 @@ def _clean(source: Row) -> Row:
     return row
 
 
+def _alias(task: str) -> str:
+    return re.sub(r"-v\d+(?=:)", "", task.strip().casefold())
+
+
 def _tasks(tasks: Sequence[Any]) -> None:
     if (
         not tasks
@@ -126,8 +135,8 @@ def _tasks(tasks: Sequence[Any]) -> None:
         or len(set(tasks)) != len(tasks)
     ):
         raise ValueError("invalid task list")
-    locked = {t.problem_id.casefold() for t in heldout_eval_packs.load_gym_tasks() if t.held_out}
-    if locked.intersection(t.casefold() for t in tasks):
+    locked = {_alias(t.problem_id) for t in heldout_eval_packs.load_gym_tasks() if t.held_out}
+    if locked.intersection(map(_alias, tasks)):
         raise ValueError("locked held-out task")
 
 
@@ -186,6 +195,27 @@ def _rank(seed: int, task: str, row: Row) -> tuple[str, int]:
     return digest(canonical([seed, task, index])), index
 
 
+def _check_reserve(task: str, rows: list[Row], n: int, minimum: int) -> None:
+    if sum(any(am._speech(r).thoughts) for r in rows[n:]) < minimum:
+        raise ValueError(f"reserve shortfall: {task}")
+    if len({r["problem_family"] for r in rows}) != 1:
+        raise ValueError(f"inconsistent problem_family: {task}")
+
+
+def _blocked(rows: list[Row], held: dict[str, list[Row]], events: list[Row]) -> set[int]:
+    am._check_held_out(held, events)
+    external = held["repo"] + held["harness"]
+    links = am._firewall_groups(rows + external)
+    if any(i >= len(rows) for i in links.unread):
+        raise ValueError("unusable held-out rows: decoding limit")
+    firewall, internal = am._external(external), am._marked(rows)
+    sources = set(links.full[len(rows) :])
+    for i, row in enumerate(rows):
+        if am._mark(row) or firewall.overlap(row) or internal.overlap(row):
+            sources.add(links.full[i])
+    return {id(r) for i, r in enumerate(rows) if links.full[i] in sources or i in links.unread}
+
+
 def _schema(raw: str) -> Row:
     parsed = loads_strict_json(raw)
     data = cast(Row, parsed)
@@ -236,8 +266,7 @@ def _schema(raw: str) -> Row:
                 (r for r in rows if r["problem_id"] == task),
                 key=lambda r: _rank(data["seed"], task, r),
             )
-            if len(ranked) < n + minimum:
-                raise ValueError("reserve shortfall")
+            _check_reserve(task, ranked, n, minimum)
             for key, group in (
                 (C, ranked[:k]),
                 ("c_reserve", ranked[:n]),
@@ -308,7 +337,7 @@ def partition_and_seal_arm_c(
     held_out_tasks: Sequence[str] = (),
 ) -> SealedArmCManifest:
     _tasks(tasks)
-    if {t.casefold() for t in tasks}.intersection(t.casefold() for t in held_out_tasks):
+    if set(map(_alias, tasks)).intersection(map(_alias, held_out_tasks)):
         raise ValueError("caller held-out task")
     n, k = c_reserve_per_task, c_selected_per_task
     minimum = k if min_d_reserve_per_task is None else min_d_reserve_per_task
@@ -342,7 +371,7 @@ def partition_and_seal_arm_c(
     selected: list[Row] = []
     exclusions: list[Row] = []
     seen: Keys = set()
-    firewall = am._external([*held_out_repo, *held_out_harness])
+    blocked = _blocked(rows, held, router_events)
     for task in tasks:
         eligible: list[Row] = []
         for row in sorted(
@@ -351,10 +380,14 @@ def partition_and_seal_arm_c(
         ):
             keys: Keys = set()
             try:
-                reason = _reason(row, C, attested[row["request_id"]])
+                reason = (
+                    "held_out_firewall_link"
+                    if id(row) in blocked
+                    else _reason(row, C, attested[row["request_id"]])
+                )
                 if not reason:
                     keys = _keys(row)
-                    if seen & keys or firewall.overlap(row):
+                    if seen & keys:
                         reason = "conflict"
             except (ValueError, TypeError, KeyError):
                 reason = "invalid_draw"
@@ -365,8 +398,7 @@ def partition_and_seal_arm_c(
             else:
                 eligible.append(row)
                 seen.update(keys)
-        if len(eligible) < n + minimum:
-            raise ValueError(f"reserve shortfall: {task}")
+        _check_reserve(task, eligible, n, minimum)
         reserves.extend(eligible[:n])
         remaining.extend(eligible[n:])
         selected.extend(eligible[:k])
@@ -401,15 +433,16 @@ def _bound(rows: list[Row], ledger: Sequence[Row], used: Sequence[str] = ()) -> 
     if len(index) != len(ledger) or set(index) != {r.get("request_id") for r in rows}:
         raise ValueError("missing, duplicate or foreign request_id")
     grades = [index[r["request_id"]] for r in rows]
-    receipts = set(used)
+    receipts = {r.strip().casefold() for r in used}
     for row, grade in zip(rows, grades, strict=True):
         if grade.get("patch_hash") != row["patch_hash"]:
             raise ValueError("patch_hash mismatch")
         receipt = grade.get("receipt_id")
         if isinstance(receipt, str) and receipt.strip():
-            if receipt.strip() in receipts:
+            receipt = receipt.strip().casefold()
+            if receipt in receipts:
                 raise ValueError("duplicate or reused receipt_id")
-            receipts.add(receipt.strip())
+            receipts.add(receipt)
     return grades
 
 
@@ -432,7 +465,8 @@ def _outcome(g: Row) -> str:
     if (
         verdict == Verdict.PASS.value
         and g.get("witness_verified") is True
-        and type(level) is int
+        and isinstance(level, int)
+        and not isinstance(level, bool)
         and level in (2, 3, 4)
     ):
         return "passed"
@@ -578,8 +612,38 @@ def match_arms_against_sealed_c(
     fixed = Keys().union(*map(_keys, c))
     families = {r["problem_id"]: r["problem_family"] for r in c}
     pools: dict[str, list[Row]] = {B: [], D: []}
-    firewall = am._external([*held_out_repo, *held_out_harness])
-    for arm, pool in ((B, b_rows), (D, passed)):
+    flat: list[Row] = []
+    required = {
+        "problem_id",
+        "problem_family",
+        "token_count",
+        "served_model",
+        "provider_model",
+        "request_id",
+        "attempt_id",
+        "root_attempt_id",
+        "repo_id",
+        "harness_id",
+        "rights_class",
+    }
+    for candidate in b_rows:
+        try:
+            if (
+                not isinstance(candidate.get("metadata", {}), dict)
+                or not required <= candidate.keys()
+            ):
+                continue
+            if not _reason(candidate, B, candidate):
+                _keys(candidate)
+                flat.append(candidate)
+        except (AttributeError, KeyError, ValueError, TypeError):
+            continue
+    # Even rejected rows can bridge an otherwise clean candidate to held-out data.
+    bridges = [r for r in b_rows if isinstance(cast(object, r), dict)]
+    blocked = _blocked([*c, *bridges, *passed], held, router_events)
+    if any(id(row) in blocked for row in c):
+        raise ValueError("held-out link to sealed C")
+    for arm, pool in ((B, flat), (D, passed)):
         enriched = distill.enrich_provenance_from_router_events(pool, router_events)
         for row, attested in zip(pool, enriched, strict=True):
             try:
@@ -587,7 +651,7 @@ def match_arms_against_sealed_c(
                     row.get("problem_id") in families
                     and row.get("problem_family") == families[row["problem_id"]]
                     and not _reason(row, arm, attested)
-                    and not firewall.overlap(row)
+                    and id(row) not in blocked
                     and not fixed.intersection(_keys(row))
                 ):
                     pools[arm].append(row)
@@ -619,7 +683,7 @@ def match_arms_against_sealed_c(
     for arm, group in arms.items():
         _families(group, min_families)
         if sorted(map(canonical, group)) != sorted(map(canonical, checked.arms[arm])):
-            raise ValueError("matcher changed fixed rows")
+            raise ValueError(f"matcher changed fixed rows: {arm}: {checked.report['rejected']}")
     export = canonical(arms)
     receipts = tuple(sorted(g["receipt_id"].strip() for g in grades))
     return MatchedArms(

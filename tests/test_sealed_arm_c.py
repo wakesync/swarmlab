@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from swarmlab.contracts.models import Verdict
+from swarmlab.contracts.models import EvidenceLevel, Verdict
 from swarmlab.rlvr import distill, gym_eval, heldout_eval_packs
 from swarmlab.rlvr import sealed_arm_c as s
 from swarmlab.rlvr.distill import Row
@@ -129,6 +129,95 @@ def test_bad_draw(change: Row) -> None:
         seal(rows)
 
 
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("field", ["seed", "temperature", "max_tokens"])
+def test_generation_types(field: str, nested: bool) -> None:
+    rows = [draw(i) for i in range(11)]
+    for value in ("passed", "verdict=fail", "receipt-123", True):
+        fields = {field: value}
+        rows[0].update({"metadata": fields} if nested else fields)
+        with pytest.raises(ValueError, match="unexpected"):
+            seal(rows)
+
+
+@pytest.mark.parametrize("suffix", ["", "-v2"])
+def test_pack_alias(suffix: str) -> None:
+    for pack, caller in (("algo-opt-pack", []), ("custom", ["custom-v1:longest_lis"])):
+        with pytest.raises(ValueError, match="held-out task"):
+            s.partition_and_seal_arm_c(
+                1, [f"{pack}{suffix}:longest_lis"], [], REPO, HARNESS, [], held_out_tasks=caller
+            )
+
+
+def test_reserve_eligibility() -> None:
+    rows = [draw(i) for i in range(10)]
+    m = seal(rows)
+    del rows[m.arm_c[0]["attempt_index"]]["messages"][-1]["reasoning_content"]
+    assert seal(rows).arm_c[0]["request_id"] == m.arm_c[0]["request_id"]
+    bad = rows[int(m.records["d_reserve"][0]["attempt_index"])]
+    bad["problem_family"] = "other"
+    with pytest.raises(ValueError, match="problem_family"):
+        seal(rows)
+    data = m.records
+    data["d_reserve"][0]["problem_family"] = "other"
+    raw = canonical(data)
+    with pytest.raises(ValueError, match="problem_family"):
+        replace(m, payload=raw, manifest_digest=digest(raw)).verify(digest(raw))
+    bad["problem_family"] = TASK
+    del bad["messages"][-1]["reasoning_content"]
+    with pytest.raises(ValueError, match="shortfall"):
+        seal(rows)
+
+
+def test_invalid_held(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(HARNESS[0], "rights_class", "unknown")
+    with pytest.raises(ValueError, match="unusable held-out"):
+        seal([draw(i) for i in range(10)])
+
+
+@pytest.mark.parametrize("edit", [True, False])
+def test_firewall_before_selection(edit: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = "This is the held-out assistant response."
+    monkeypatch.setitem(HARNESS[0]["messages"][-1], "content", reply)
+
+    def link(row: Row) -> None:
+        if edit:
+            patch = "diff --git a/main.py b/main.py\n" + REPO[0]["diff"]
+            row.update(diff=patch, patch_hash=digest(patch))
+        else:
+            row["messages"][-1]["content"] = reply
+
+    rows = [draw(i) for i in range(12)]
+    first = int(seal(rows).arm_c[0]["attempt_index"])
+    link(rows[first])
+    m = seal(rows)
+    assert m.records["exclusions"] == [
+        dict(problem_id=TASK, attempt_index=first, reason="held_out_firewall_link")
+    ]
+    reserve = m.records["d_reserve"]
+    b = [draw(i, model="deepseek-r1") for i in range(30, 36)]
+    link(b[0])
+    b[0]["root_attempt_id"] = reserve[0]["root_attempt_id"]
+    result = match(m, b, [grade(r) for r in reserve])
+    assert b[0] not in result.arms[s.B]
+    assert reserve[0]["request_id"] not in {r["request_id"] for r in result.arms[s.D]}
+
+
+def test_malformed_spares() -> None:
+    m, b, d = inputs()
+    d[0]["evidence_level"] = EvidenceLevel.LIMITED
+    router = events(b + m.records["c_reserve"] + m.records["d_reserve"])
+    spares = [draw(i, model="deepseek-r1") for i in range(30, 33)]
+    router.extend(events(spares)[:3])
+    spares[0]["metadata"] = False
+    for row, key in zip(spares[1:], ("served_model", "token_count"), strict=True):
+        row["metadata"] = {key: row.pop(key)}
+    result = s.match_arms_against_sealed_c(
+        m, m.manifest_digest, spares + b, d, REPO, HARNESS, router, min_families=1
+    )
+    assert result == match(m, b, d)
+
+
 def test_fixed() -> None:
     m, b, d = inputs()
     before = m.arm_c_digest
@@ -228,6 +317,8 @@ def test_audit_binding() -> None:
     for receipt in (d[0]["receipt_id"], ledger[1]["receipt_id"]):
         with pytest.raises(ValueError):
             audit(m, result, [dict(ledger[0], receipt_id=receipt), *ledger[1:]])
+    with pytest.raises(ValueError, match="receipt_id"):
+        audit(m, result, ledger, d_receipt_ids=[" " + ledger[0]["receipt_id"].upper()])
     del ledger[0]["request_id"]
     with pytest.raises(ValueError):
         audit(m, result, ledger)
