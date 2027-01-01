@@ -16,6 +16,7 @@ import pytest
 from swarmlab.cluster import registry as registry_mod
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.core.portfolio import (
+    CREDIT_UNIT,
     AllocationPlan,
     HillSpec,
     PoolHeadroom,
@@ -412,11 +413,9 @@ def test_priority_improvements_stalls_and_min_slots_ordering() -> None:
 
     plan = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=50, oss_slots=50))
     # Phase 1: min_slots -> hot=2, steady=1, cold=1 (4 used, 8 remaining).
-    # Phase 2 proportional on weights 40:20:5 = 8:4:1 (sum 13) over 8 slots:
-    # hot: 64/13 = 4 rem 12 -> +5 = 7
-    # steady: 32/13 = 2 rem 6 -> +2 = 3
-    # cold: 8/13 = 0 rem 8 -> +1 = 2
-    assert plan.slots_by_hill == {"h-cold": 2, "h-hot": 7, "h-steady": 3}
+    # Midpoints on all 12 slots: the fourth steady (3.5/4) precedes both
+    # the eighth hot (7.5/8) and the second cold (1.5/1).
+    assert plan.slots_by_hill == {"h-cold": 1, "h-hot": 7, "h-steady": 4}
     assert plan.total_allocated == 12
     assert plan.capped_by_inference is False
 
@@ -452,8 +451,8 @@ def test_inference_headroom_capping_phase1_and_phase2() -> None:
 
     # Phase 2 capped by inference headroom (total 8 < 20 demand and 28 compute).
     plan_p2 = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=3, oss_slots=5))
-    # Phase 1: h-cpu=2, h-gpu=2 (4 left). Phase 2 proportional 30:10 -> +3 cpu, +1 gpu.
-    assert plan_p2.slots_by_hill == {"h-cpu": 5, "h-gpu": 3}
+    # Phase 1: h-cpu=2, h-gpu=2 (4 left). Phase 2 reaches 30:10 over all eight slots.
+    assert plan_p2.slots_by_hill == {"h-cpu": 6, "h-gpu": 2}
     assert plan_p2.total_allocated == 8
     assert plan_p2.capped_by_inference is True
 
@@ -1560,3 +1559,47 @@ def test_core_portfolio_is_pure_stdlib_and_passes_arch_lint() -> None:
     spec.loader.exec_module(arch_lint)
     assert arch_lint.check_layer_imports(REPO_ROOT) == []
     assert arch_lint.check_public_hygiene(REPO_ROOT) == []
+
+
+@pytest.mark.parametrize("tier_limited", [False, True])
+@pytest.mark.parametrize(("slots", "a", "b"), [(2, 1, 1), (8, 51, 49)])
+def test_disjoint_portfolio_shares(tier_limited: bool, slots: int, a: int, b: int) -> None:
+    hills = [
+        HillSpec(k, k, "x", max_slots=slots, priority=p, inference_tier="frontier")
+        for k, p in [("a", a), ("b", b)]
+    ]
+    workers = [WorkerCapability("u", "x", frozenset(), 2 * slots if tier_limited else slots, 0)]
+    room = PoolHeadroom(slots, slots) if tier_limited else PoolHeadroom(20, 0)
+    before = allocate_portfolio(hills, workers, room)
+    hills.append(
+        HillSpec(
+            "c",
+            "c",
+            "y",
+            max_slots=1 if slots == 2 else slots,
+            priority=1 if slots == 2 else 50,
+            inference_tier="oss" if tier_limited else "frontier",
+        )
+    )
+    workers.append(WorkerCapability("v", "y", frozenset(), slots, 0))
+    after = allocate_portfolio(hills, workers, room)
+    assert before.slots_by_hill == {"a": slots // 2, "b": slots // 2}
+    assert after.slots_by_hill == {**before.slots_by_hill, "c": hills[-1].max_slots}
+    assert (
+        after.credit_groups
+        == before.credit_groups
+        == ({"a": CREDIT_UNIT * a // (a + b), "b": CREDIT_UNIT * b // (a + b)},)
+    )
+
+
+def test_held_slots_and_fixed_credit_move_the_midpoint() -> None:
+    hills = [HillSpec("a", "a", "x", active_slots=1), HillSpec("b", "b", "x")]
+    workers = [WorkerCapability("u", "x", frozenset(), 2, 1)]
+    room = PoolHeadroom(1, 0)
+    plan = allocate_portfolio(hills, workers, room)
+    assert plan.slots_by_hill == {"a": 0, "b": 1}
+    assert allocate_portfolio(hills, workers, room, credit={"a": 0}) == plan
+    assert allocate_portfolio(hills, workers, room, credit={"a": CREDIT_UNIT}).slots_by_hill == {
+        "a": 1,
+        "b": 0,
+    }
