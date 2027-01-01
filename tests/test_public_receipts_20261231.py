@@ -210,6 +210,27 @@ def test_missing_envelope_is_refused(tree: Path) -> None:
         verifier.verify(tree)
 
 
+@pytest.mark.parametrize("name", verifier.REPORTS)
+def test_missing_report_is_refused(tree: Path, name: str) -> None:
+    (tree / name).unlink()
+    with pytest.raises(verifier.ReceiptError, match="unexpected report files"):
+        verifier.verify(tree)
+
+
+def test_index_links_every_report() -> None:
+    index = (verifier.RECEIPTS / "README.md").read_text(encoding="utf-8")
+    for name in verifier.REPORTS:
+        assert name == "README.md" or f"]({name})" in index, name
+
+
+@pytest.mark.parametrize("name", verifier.REPORTS)
+def test_private_text_in_any_report_is_refused(tree: Path, name: str) -> None:
+    with (tree / name).open("a", encoding="utf-8") as report:
+        report.write("\nhost 10." + "77.0.3\n")
+    with pytest.raises(verifier.ReceiptError, match="privacy scan found"):
+        verifier.verify(tree)
+
+
 def test_noise_cannot_be_called_a_win(monkeypatch: pytest.MonkeyPatch) -> None:
     pairs = [*verifier.PAIRS[:-1], verifier.PAIRS[-1]._replace(confirmed=True)]
     monkeypatch.setattr(verifier, "PAIRS", pairs)

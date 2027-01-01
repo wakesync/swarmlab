@@ -33,6 +33,15 @@ from swarmlab.harness._secret_guard import detect_credential
 ROOT: Final = Path(__file__).resolve().parents[1]
 RECEIPTS: Final = ROOT / "docs" / "receipts" / "2026-12-31"
 SCHEMA: Final = "swarmlab.redacted-witness-envelope.v1"
+REPORTS: Final = (
+    "6node-360vm-scale.md",
+    "README.md",
+    "fp2-witness-6wave-climb.md",
+    "gate1-vast-sm120.md",
+    "t104-live-hibernation-density.md",
+    "v1e06-live-gpu-lora-rlvr-pilot.md",
+    "v3e01-24t-v2-autonomous-fleet.md",
+)
 METRIC: Final = "verify_wall_s"
 PROBLEM: Final = "fp2-verifier-indexer-cpu"
 BASE_SHA: Final = "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf"
@@ -267,6 +276,7 @@ def complete(document: Json, identity: Json, public_key_hex: str) -> Json:
 def verify(root: Path, identity_file: Path | None = None) -> Report:
     """Run every check on the receipts under ``root``."""
     files = scan_tree(root)
+    _need({path.name for path in root.glob("*.md")} == set(REPORTS), "unexpected report files")
     expected = expected_envelopes()
     folder = root / "fp2-envelopes"
     _need({path.name for path in folder.iterdir()} == expected.keys(), "unexpected envelope files")

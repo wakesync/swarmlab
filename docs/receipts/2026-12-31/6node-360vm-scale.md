@@ -42,6 +42,8 @@ These are idle guests. Busy guests need more.
 
 ## Why hibernation did not run
 
+This describes the state during this run. A later run [tested hibernation on node-06](t104-live-hibernation-density.md) with a new guest image.
+
 The host side is in the repository. The guest side was in none of the deployed images:
 
 - The host needs a privileged helper in the guest that can pause work, set the clock and reseed the random number generator. Connections to its port closed without a reply on all six nodes.
