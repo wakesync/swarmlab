@@ -191,6 +191,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_itf_jobticket.py": 22.0,
     "tests/test_itf_multi_host_witness_quorum.py": 3.3,
     "tests/test_itf_network_grants.py": 13.1,
+    "tests/test_itf_portfolio.py": 110.0,
     "tests/test_itf_replay.py": 1.4,
     "tests/test_itf_rlvr_env.py": 74.3,
     "tests/test_itf_sandbox_witness.py": 85.0,

@@ -43,6 +43,34 @@ OUTBOX = "ticket_issuer_outbox_lifecycle"
 MAP_ELITES = "map_elites_archive"
 REMOTE = "remote_witness_lifecycle"
 FIXED = {
+    "portfolio_allocation": (
+        (
+            "inv_worker_room",
+            "inv_hill_max",
+            "inv_inference",
+            "inv_eligible",
+            "inv_totals",
+            "inv_minimums",
+            "inv_exhausted",
+            "inv_proportional",
+            "inv_placement",
+            "inv_capped_flag",
+        ),
+        (
+            "reassigned",
+            "minimumsCutByCompute",
+            "minimumsCutByInference",
+            "oneTierFull",
+            "anyUsesBothTiers",
+            "laterRound",
+            "split",
+            "packed",
+            "saturatedUsed",
+            "pausedSkipped",
+            "workerSkipped",
+            "allServed",
+        ),
+    ),
     "gpu_slot_pool_lifecycle": (
         (
             "inv_reserve",
@@ -668,6 +696,17 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("portfolio_allocation", "overbook", 35, "inv_worker_room"),
+    ("portfolio_allocation", "overfill", 35, "inv_hill_max"),
+    ("portfolio_allocation", "crossTier", 35, "inv_inference"),
+    ("portfolio_allocation", "wakePaused", 35, "inv_eligible"),
+    ("portfolio_allocation", "useDrained", 35, "inv_eligible"),
+    ("portfolio_allocation", "miscount", 35, "inv_totals"),
+    ("portfolio_allocation", "lowFirst", 35, "inv_minimums"),
+    ("portfolio_allocation", "oneRound", 35, "inv_exhausted"),
+    ("portfolio_allocation", "strict", 35, "inv_proportional"),
+    ("portfolio_allocation", "firstFit", 35, "inv_placement"),
+    ("portfolio_allocation", "flagFull", 35, "inv_capped_flag"),
     ("gpu_slot_pool_lifecycle", "reuseDirty", 35, "inv_reserve"),
     ("gpu_slot_pool_lifecycle", "partial", 35, "inv_refusal"),
     ("gpu_slot_pool_lifecycle", "splitLease", 35, "inv_release"),

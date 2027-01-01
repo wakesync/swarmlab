@@ -88,6 +88,10 @@
     "src/swarmlab/core/multi_host_witness_quorum.py",
     "src/swarmlab/mcp/witness.py"
   ],
+  "portfolio_allocation": [
+    "src/swarmlab/core/portfolio.py",
+    "tests/test_itf_portfolio.py"
+  ],
   "referee_two_gate": [
     "src/swarmlab/core/referee.py",
     "tests/test_itf_referee.py"
