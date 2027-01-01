@@ -114,6 +114,10 @@
     "src/swarmlab/sandbox/local.py",
     "src/swarmlab/sandbox/protocol.py"
   ],
+  "snapshot_tiers_lifecycle": [
+    "src/swarmlab/core/snapshot_tiers.py",
+    "src/swarmlab/sandbox/snapshot_tiers.py"
+  ],
   "srps_harness_rsi_lifecycle": [
     "src/swarmlab/contracts/publication.py",
     "src/swarmlab/contracts/research_ticket.py",
