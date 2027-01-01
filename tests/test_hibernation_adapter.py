@@ -468,7 +468,8 @@ class Replay(Rig):
         self.wakes = 0
         self.spawned = True
         self.traffic = self.drained = self.released = self.committed = False
-        self.ready = self.rolled = self.uncertain = self.sealed_rollback = False
+        self.ready = self.rolled = self.uncertain = False
+        self.sealed_rollback = self.exempt = False
 
     @property
     def phase(self) -> str:
@@ -491,8 +492,11 @@ class Replay(Rig):
             with pytest.raises(fc.GuestTransportError):
                 self.send()
         # Known gap: after an uncertain rollback of a sealed VM the model is dead for good, but
-        # new_jail still accepts that VM. Only the controller refuses this wake.
-        if self.wakes or (phase == "dead" and not self.sealed_rollback):
+        # new_jail still accepts that VM. Only the controller refuses this wake. A rollback that
+        # succeeded does not count, whatever fails later.
+        if phase == "dead" and self.sealed_rollback:
+            self.exempt = True
+        elif self.wakes or phase == "dead":
             self.refuse_wake()
         self.rows.append(
             {
@@ -561,6 +565,7 @@ class Replay(Rig):
                 self.record("sealed")
             case "resume":
                 a.resume(vm)
+                self.sealed_rollback = False
                 self.rolled = True
                 self.record("active")
             case "teardown":
@@ -609,6 +614,7 @@ class Replay(Rig):
                 self.call(name)
             # A trace may stop inside a call.
             assert self.rows[: len(states)] == states[: len(self.rows)]
+        assert self.rows[: len(states)] == states
 
 
 # Every phase change the fixed seed reaches: all of the full step except probe>quarantine and
@@ -634,14 +640,22 @@ def test_itf_full_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     assert len(traces) == 201
     edges: set[str] = set()
+    exempt = 0
     for i, states in enumerate(traces):
         root = tmp_path / f"base{i}"
         root.mkdir(mode=0o700)
         with monkeypatch.context() as mp:
-            Replay(root, mp).run(states)
+            replay = Replay(root, mp)
+            replay.run(states)
         phases = [state["phase"] for state in states]
+        # Only a rollback from sealed that itself ends in quarantine skips the wake refusal.
+        before = ">".join(phases).partition(">quarantine")[0]
+        uncertain = before.endswith(("sealed>rollback", "sealed>rollback>rollbackBind"))
+        assert replay.exempt == uncertain
+        exempt += replay.exempt
         edges.update(f"{a}>{b}" for a, b in pairwise(phases))
     assert edges == set(EDGES.split())
+    assert exempt == 6
 
 
 def test_definite_rejection(rig: Rig) -> None:

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/sandbox/hibernation_adapter.py, src/swarmlab/sandbox/firecracker.py, tests/test_hibernation_adapter.py
-// last_checked_digest: 2b64d0bf3004c651b061ecf3ff7640300b3b2bbdc441e7d5fcba7cad6d0420a8
+// last_checked_digest: 6a5630243fdc956edd5a221aafacbb796930bef5db3931742e230f1922faf4db
 // One source. Each successful control edge means a validated, nonce-bound reply.
 // tests/test_hibernation_adapter.py generates its ITF traces with seed 35: the successful path with
 // --step=wake --max-steps=14 --max-samples=1, and 200 traces of the full step with --max-steps=40.
