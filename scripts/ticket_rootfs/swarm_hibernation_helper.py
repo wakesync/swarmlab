@@ -530,7 +530,11 @@ def _serve_connection(
     peer_validator: PeerValidator = _is_trusted_peer,
     request_timeout: float = REQUEST_TIMEOUT,
 ) -> bool:
-    """Handle one port-5001 connection under a single monotonic end-to-end deadline."""
+    """Handle one port-5001 connection with a shared monotonic socket I/O budget.
+
+    Withholds the reply if the budget expires before write; helper.respond()
+    enforces its own internal timeouts.
+    """
     with conn, contextlib.suppress(OSError, TimeoutError):
         if not peer_validator(conn, peer):
             return False
