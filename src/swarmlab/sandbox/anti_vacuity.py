@@ -2121,9 +2121,9 @@ _ITEM_WORDS = frozenset(
 _SCALAR_INIT = re.compile(r"-?(?:\d\w*(?:\.\d\w*)?|true|false);")
 _RUST_KEYWORDS = frozenset(
     _WORD.findall(
-        "as async await break const continue dyn else enum extern fn for if impl in let loop"
-        " macro match mod move mut pub ref return static struct trait try type unsafe use where"
-        " while yield"
+        "as async await break const continue dyn else enum extern false fn for if impl in let loop"
+        " macro match mod move mut pub ref return static struct trait true try type unsafe use"
+        " where while yield"
     )
 )
 # Match arm bodies that start like this can end without a comma.
@@ -2141,7 +2141,8 @@ def _clock_name(view: _RustView, match: re.Match[str], group: int = 0) -> str:
     is still a name but never looks like ``if``.
     """
     word = match[group]
-    raw = word in _RUST_KEYWORDS and view.source.startswith("r#", max(0, match.start(group) - 2))
+    start = match.start(group)
+    raw = word in _RUST_KEYWORDS and start >= 2 and view.source.startswith("r#", start - 2)
     return "\u00b2" + word if raw else word
 
 
@@ -2204,10 +2205,16 @@ def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int) -> bool
     """
     prev = tokens[i - 1]
     if prev == "]":
-        return tokens[pairs[i - 1] - 1] != "#"  # Closures can have attributes.
+        open_b = pairs[i - 1]
+        # Closures can follow outer or inner attributes.
+        return tokens[open_b - 1] != "#" and not (
+            tokens[open_b - 1] == "!" and tokens[open_b - 2] == "#"
+        )
     if _WORD.fullmatch(prev):
         # `break 'a |x| x` returns a closure.
-        return tokens[i - 2] != "'" and (prev == "await" or prev not in _RUST_KEYWORDS)
+        return tokens[i - 2] != "'" and (
+            prev in ("await", "true", "false") or prev not in _RUST_KEYWORDS
+        )
     return prev in (")", "?")
 
 
@@ -2233,20 +2240,25 @@ def _clock_params(tokens: list[str], pairs: dict[int, int], i: int) -> set[str]:
     names: set[str] = set()
     j, end, depth = i + 2, len(tokens) - 4, 0
     while j < end and (depth or tokens[j] == "<"):  # Skip generics, which can hold `Fn(T)`.
+        if tokens[j] == ";" or tokens[j] in _CLOSERS:
+            return names
         arrow = tokens[j - 1] in ("-", "=")
         depth += (tokens[j] == "<") - (tokens[j] == ">" and not arrow)
         j = pairs.get(j, j) + 1
         if not depth:
             break
-    if tokens[i + 1] == "(" or tokens[j] != "(":
+    if tokens[i + 1] == "(" or tokens[j] != "(" or j not in pairs:
         return names  # A function pointer type binds nothing.
-    close, j, pattern = pairs[j], j + 1, True
+    close, j, pattern, angle = pairs[j], j + 1, True, 0
     while j < close:
         after = pairs.get(j, j) + 1
-        if tokens[j] in (":", ","):
+        if not angle and tokens[j] in (":", ","):
             pattern = tokens[j] == ","
         elif pattern:
             names.update(tokens[j:after])
+        else:
+            arrow = tokens[j - 1] in ("-", "=")
+            angle += (tokens[j] == "<") - (bool(angle) and tokens[j] == ">" and not arrow)
         j = after
     return names
 
@@ -2314,7 +2326,7 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
             scope.arm, scope.in_body = i + 1, False
         elif word in _ITEM_WORDS:
             scope.floor = i
-            if word == "fn":
+            if word == "fn" and not scope.macro:
                 ambiguous.update(_clock_params(tokens, pairs, i))
         elif word in _MATCH_CLOSE:
             macro = (prev == "!" and bool(_WORD.fullmatch(tokens[i - 2]))) or (

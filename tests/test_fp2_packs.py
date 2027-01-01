@@ -2085,6 +2085,8 @@ def test_clock_local_reads(edit: str) -> None:
         "let sample = 1; let run = { if ok { } |sample: fn()| sample() };",
         "let sample = 1; let run = 'a: { break 'a |sample: fn()| sample() };",
         "let sample = 1; run(#[allow(unused)] |sample: fn()| sample());",
+        "let sample = 1; let run = { #![allow(unused)] |sample: fn()| sample() };",
+        "let mut sample = r#true; sample = crate::sample; sample();",
         "let sample = 1; let run = match n { _ => |sample: fn()| sample(), };",
         "let sample = 1; for sample in timers { sample(); }",
         "let sample = 1; for r#in @ sample in timers { sample(); }",
@@ -2108,7 +2110,7 @@ def test_clock_local_keeps_copied_timer(setup: str) -> None:
     [
         "fn run(jobs: [fn(); 1])",
         "fn run<F: Fn(u8) -> u8>(f: F, (n, jobs): (u8, [fn(); 1]))",
-        "fn run(n: Map<u8, u8>, mut jobs: [fn(); 1])",
+        "fn run(n: Map<u8, main>, mut jobs: [fn(); 1])",
     ],
 )
 def test_clock_local_keeps_copied_parameter(header: str) -> None:
