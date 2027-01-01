@@ -9,15 +9,23 @@ Public Witness receipts (opt-in):
 - Configure --witness-key-file, --witness-key-id and --witness-node-alias (or
   SWARMLAB_WITNESS_KEY_FILE, SWARMLAB_WITNESS_KEY_ID and SWARMLAB_WITNESS_NODE_ALIAS).
   Distribute the pin independently. Use a jailed worker: the default unjailed
-  runner cannot attest security acceptance. Use a distinctive node name or one
-  equal to the alias (ignoring case), which declares the name public. Otherwise
-  labels containing the node name are refused, even for very short names.
-  Daemon and run IDs are always private. These comparisons cover labels and
-  the nonce, not digests, the signature or the timestamp.
+  runner cannot attest security acceptance.
+- The node name (default: the host name) is private. So is its first label if
+  it has dots and is not an IP address: kiln-7 of kiln-7.internal.example. The
+  rest of the domain is not checked. A form equal to the alias (ignoring case)
+  is public. Alias, key ID, labels and nonce must not contain a private form.
+  Case is ignored, and '-', '_' and '.' count as the same separator; a name
+  with its separators removed (kiln7) is not recognised.
+- Use a distinctive node name. A short node name or first label can stop startup
+  if it occurs in the alias or key ID ("invalid public Witness identity"), or
+  refuse requests with ordinary IDs and nonces that happen to contain it.
+- Daemon and run IDs are always private. dvr_manifest_sha256 is compared with the
+  daemon ID only; other digests, the signature and the timestamp are not compared.
 - In a pinned primary /v1/verify request with a fresh request_nonce, include
   public_receipt: {fact_id, attempt_public_id, optional dvr_manifest_sha256}.
   Use only public labels. Publish only the returned public_receipt string, never
-  the private envelope. Null plus public_receipt_error means no record was issued.
+  the private envelope. Null plus public_receipt_error means no record was issued;
+  private_identifier means that the signed record failed the comparisons above.
 - v1 binds pass/fail to source commit, patch and command, not a measured number,
   problem ID, exit code or mirror digest. Pass means a clean exit 0 under judge
   settings (metric_key, parse_mode, problem_id) absent from the record; the
@@ -638,16 +646,41 @@ class _PublicRequest(BaseModel):
     dvr_manifest_sha256: Digest | None = None
 
 
+def _private_node_names(node: str, alias: str) -> list[str]:
+    """Return the node name and its first label, without a form that the alias makes public."""
+    name = node.strip(".")
+    forms = [name]
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        forms.append(name.partition(".")[0])
+    return [form for form in forms if form.casefold() != alias.casefold()]
+
+
+def _fold_label(value: str) -> str:
+    return value.casefold().replace("_", "-").replace(".", "-")
+
+
 def _check_public_labels(
-    node: str, alias: str, key_id: str, *private_ids: str, labels: tuple[str, ...] = ()
+    node: str,
+    alias: str,
+    key_id: str,
+    daemon_id: str,
+    *private_ids: str,
+    labels: tuple[str, ...] = (),
+    dvr_manifest_sha256: str | None = None,
 ) -> None:
-    # Only an exact alias match declassifies the node name. Never exempt
-    # another private identifier, even if it also matches that alias.
-    if node.casefold() != alias.casefold():
-        private_ids = (*private_ids, node)
-    for value in (alias, key_id, *labels):
-        if any(identifier.casefold() in value.casefold() for identifier in private_ids):
+    # The alias declassifies only node names. Never exempt another private
+    # identifier, even if it also matches that alias.
+    private = [
+        _fold_label(name) for name in (daemon_id, *private_ids, *_private_node_names(node, alias))
+    ]
+    for value in map(_fold_label, (alias, key_id, *labels)):
+        if any(name in value for name in private):
             raise ValueError("private identifier in public label")
+    # A short hex-like node name would match digests by chance, a daemon ID does not.
+    if dvr_manifest_sha256 is not None and daemon_id.casefold() in dvr_manifest_sha256.casefold():
+        raise ValueError("private identifier in public digest")
 
 
 def _check_public_fields(
@@ -3310,6 +3343,7 @@ class ClusterWorkerDaemon:
                     req.public_receipt.fact_id,
                     req.request_nonce,
                 ),
+                dvr_manifest_sha256=req.public_receipt.dvr_manifest_sha256,
             )
             _check_public_fields(
                 signer.alias, signer.key_id, req.public_receipt, req.request_nonce, req.base_sha
@@ -3780,6 +3814,7 @@ class ClusterWorkerDaemon:
                 signed = sign_public_witness_receipt(
                     payload, seed=self._witness_keypair.seed, key_id=signer.key_id
                 )
+                reason = "private_identifier"
                 _check_public_labels(
                     self.node,
                     signed.node_alias,
@@ -3787,7 +3822,9 @@ class ClusterWorkerDaemon:
                     self.daemon_id,
                     receipt.run_id,
                     labels=(signed.attempt_public_id, signed.fact_id, signed.request_nonce),
+                    dvr_manifest_sha256=signed.dvr_manifest_sha256,
                 )
+                reason = "signing_failed"
                 wire = canonical_public_receipt_bytes(signed)
                 reason = "self_check_failed"
                 verify_public_witness_receipt(
