@@ -328,3 +328,30 @@ def test_noble(receipt: PublicWitnessReceipt) -> None:
         check=True,
         timeout=15,
     )
+
+
+def test_alias_binding_and_rotation(receipt: PublicWitnessReceipt) -> None:
+    bound = PIN.model_copy(update={"node_alias": receipt.node_alias})
+    other = PinnedPublicKey(
+        key_id="other",
+        public_key_hex=ed25519.public_key_from_seed(bytes(32)).hex(),
+        status="active",
+        node_alias=receipt.node_alias,
+    )
+    with pytest.raises(ValueError, match="duplicate active signer alias"):
+        PinnedKeyring(keys=(bound, other))
+    with pytest.raises(ValueError, match=r"^signer alias mismatch$"):
+        verify_public_witness_receipt(receipt, PinnedKeyring(keys=(PIN, other)))
+    ring = PinnedKeyring(keys=(bound, other.model_copy(update={"status": "revoked"})))
+    assert verify_public_witness_receipt(receipt, ring).key_pinned
+    wrong = bound.model_copy(update={"node_alias": "node-02"})
+    with pytest.raises(ValueError, match=r"^signer alias mismatch$") as caught:
+        verify_public_witness_receipt(receipt, PinnedKeyring(keys=(wrong,)))
+    assert type(caught.value) is ValueError
+
+
+def test_expected_nonce_privacy(receipt: PublicWitnessReceipt) -> None:
+    canary = "refused-binding-canary"
+    with pytest.raises(ValueError, match=r"^unexpected request nonce$") as caught:
+        verify_public_witness_receipt(receipt, RING, expected_request_nonce=canary)
+    assert canary not in repr(caught.value)

@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/firecracker_thin_handoff.py, src/swarmlab/core/thin_storage.py, src/swarmlab/sandbox/firecracker.py, src/swarmlab/sandbox/thin_storage.py, src/swarmlab/cluster/worker_daemon.py, src/swarmlab/sandbox/hibernation_adapter.py
-// last_checked_digest: c4ca13585076a8e380e54f5c518f20dff38e274c10366002d6e8548db7307986
+// last_checked_digest: b71df9bcdf97e350bca6a103cb22428c5f2eebf5c1977424226c8a129b753f60
 // The seam between a jailed session and the thin pool. dm_thin_storage proves the
 // pool alone. Template 1 is ready and stays; two guests share child IDs 2 and 3.
 //
