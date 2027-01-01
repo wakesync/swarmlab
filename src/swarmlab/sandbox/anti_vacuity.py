@@ -2011,7 +2011,7 @@ class _RustView:
         return f"{digest}\n{self._source_digests.digest(start, end)}"
 
 
-_CLOCK_EDGE = re.compile(r"[(){}\[\],]")
+_CLOCK_EDGE = re.compile(r"[(){}\[\],;]")
 
 
 def _clock_call_end(code: str, pos: int) -> int:
@@ -2027,35 +2027,33 @@ def _clock_call_end(code: str, pos: int) -> int:
 def _clock_prefixes(code: str) -> Counter[str]:
     """Screen edited lines even when a diff fragment lacks enclosing scopes.
 
-    Like ``_ClockView``, key each clock by its enclosing headers and its own
-    argument. A comma whose opening parenthesis is not on the line stays strict.
+    Like ``_ClockView``, key each clock by its enclosing headers, its own
+    statement and its own argument. A semicolon only ends a statement of the
+    group that holds it, so ``[0; 2]`` does not split the call around it. A
+    comma whose opening parenthesis is not on the line stays strict.
     """
     prefixes: Counter[str] = Counter()
     for line in _CLOCK_HINT.sub("", code).split("\n"):
-        # Ignore unrelated trailing tuple fields and preceding statements.
-        for part in line.split(";"):
-            statement = part.strip()
-            digests = _RangeDigests(statement)
-            headers, start, pos = "", 0, 0
-            stack: list[tuple[str, str, int]] = []
-            for match in _CLOCKS.finditer(statement):
-                if match.start() < pos:
-                    continue  # Already pinned as part of a billing call.
-                for edge in _CLOCK_EDGE.finditer(statement, pos, match.start()):
-                    if edge[0] in _MATCH_CLOSE:
-                        stack.append((edge[0], headers, start))
-                        header = digests.digest(start, edge.end())
-                        headers = hashlib.sha256(f"{headers}\0{header}".encode("ascii")).hexdigest()
-                        start = _next_nonspace(statement, edge.end())
-                    elif edge[0] == ",":
-                        if stack and stack[-1][0] == "(":
-                            start = _next_nonspace(statement, edge.end())
-                    elif stack:
-                        _, headers, start = stack.pop()
-                pos, end = match.start(), match.end()
-                if match[0].startswith("bill") and match[0].endswith("("):
-                    pos = end = _clock_call_end(statement, end)
-                prefixes[f"{headers}\n{digests.digest(start, end)}"] += 1
+        digests = _RangeDigests(line)
+        headers, start, pos = "", _next_nonspace(line, 0), 0
+        stack: list[tuple[str, str, int]] = []
+        for match in _CLOCKS.finditer(line):
+            if match.start() < pos:
+                continue  # Already pinned as part of a billing call.
+            for edge in _CLOCK_EDGE.finditer(line, pos, match.start()):
+                if edge[0] in _MATCH_CLOSE:
+                    stack.append((edge[0], headers, start))
+                    header = digests.digest(start, edge.end())
+                    headers = hashlib.sha256(f"{headers}\0{header}".encode("ascii")).hexdigest()
+                    start = _next_nonspace(line, edge.end())
+                elif edge[0] == ";" or (edge[0] == "," and stack and stack[-1][0] == "("):
+                    start = _next_nonspace(line, edge.end())
+                elif edge[0] in _CLOSERS and stack:
+                    _, headers, start = stack.pop()
+            pos, end = match.start(), match.end()
+            if match[0].startswith("bill") and match[0].endswith("("):
+                pos = end = _clock_call_end(line, end)
+            prefixes[f"{headers}\n{digests.digest(start, end)}"] += 1
     return prefixes
 
 
@@ -2121,6 +2119,30 @@ _ITEM_WORDS = frozenset(
 ) | {"extern", "macro", "macro_rules"}
 # A mutable local could later hold a function, unless it starts as one of these.
 _SCALAR_INIT = re.compile(r"-?(?:\d\w*(?:\.\d\w*)?|true|false);")
+_RUST_KEYWORDS = frozenset(
+    _WORD.findall(
+        "as async await break const continue dyn else enum extern fn for if impl in let loop"
+        " macro match mod move mut pub ref return static struct trait try type unsafe use where"
+        " while yield"
+    )
+)
+# Match arm bodies that start like this can end without a comma.
+_BLOCK_BODIES = frozenset(("if", "match", "while", "for", "loop", "unsafe", "const", "async")) | {
+    "try",
+    "'",
+    "#",
+}
+
+
+def _clock_name(view: _RustView, match: re.Match[str], group: int = 0) -> str:
+    """The matched word, marked if it is a raw identifier spelled like a keyword.
+
+    The mark is a word character that no Rust identifier can contain, so ``r#if``
+    is still a name but never looks like ``if``.
+    """
+    word = match[group]
+    raw = word in _RUST_KEYWORDS and view.source.startswith("r#", max(0, match.start(group) - 2))
+    return "\u00b2" + word if raw else word
 
 
 @dataclass
@@ -2132,40 +2154,101 @@ class _LocalScope:
     outer: str = ""
     name: str = ""
     declared: int = -1
-    arm: int = 0
+    arm: int = 0  # Where the current match arm, or its body, starts.
+    in_body: bool = False
     saved: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
 
 
-def _clock_barriers(tokens: list[str]) -> set[int]:
+def _clock_barriers(tokens: list[str]) -> tuple[set[int], dict[int, int]]:
     """Delimiters that directly hold an item, or a macro that could expand to one.
 
     Items are visible throughout their block, so they can shadow an outer local
-    even before the line that declares them.
+    even before the line that declares them. Also maps each delimiter to its partner.
     """
     barriers: set[int] = set()
+    pairs: dict[int, int] = {}
     stack = [-1]
     head = ""  # The token before the current path.
     for i, word in enumerate(tokens[:-4]):
-        if _WORD.fullmatch(word) and tokens[i - 1] != "::":
-            head = tokens[i - 1]
+        prev = tokens[i - 1]
+        # A path can also start with `::`.
+        if prev != "::" if _WORD.fullmatch(word) else word == "::" and not _WORD.fullmatch(prev):
+            head = prev
         if word in _ITEM_WORDS or (word == "!" and head in ("", "{", "}", ";", "]")):
             barriers.add(stack[-1])
         if word in _MATCH_CLOSE:
             stack.append(i)
         elif word in _CLOSERS:
-            stack.pop()
-    return barriers
+            pairs[i] = stack.pop()
+            pairs[pairs[i]] = i
+    return barriers, pairs
 
 
-def _clock_stop(tokens: list[str], start: int, stops: tuple[str, ...]) -> int:
+def _clock_stop(
+    tokens: list[str], pairs: dict[int, int], start: int, stops: tuple[str, ...]
+) -> int:
     """First of ``stops`` at this nesting level, or where the statement or group ends."""
-    depth = 0
-    for j in range(start, len(tokens) - 4):
+    j, end = start, len(tokens) - 4
+    while j < end:
         word = tokens[j]
-        if not depth and (word in stops or word == ";" or word in _CLOSERS):
+        if word in stops or word == ";" or word in _CLOSERS:
             return j
-        depth += (word in _MATCH_CLOSE) - (word in _CLOSERS)
-    return len(tokens) - 4
+        j = pairs.get(j, j) + 1  # Jump over nested groups.
+    return end
+
+
+def _clock_after_value(tokens: list[str], pairs: dict[int, int], i: int) -> bool:
+    """Whether the ``|`` at ``i`` surely follows a value, so it cannot open a closure.
+
+    A block may end a statement and ``>`` may end ``=>``, so neither counts.
+    """
+    prev = tokens[i - 1]
+    if prev == "]":
+        return tokens[pairs[i - 1] - 1] != "#"  # Closures can have attributes.
+    if _WORD.fullmatch(prev):
+        # `break 'a |x| x` returns a closure.
+        return tokens[i - 2] != "'" and (prev == "await" or prev not in _RUST_KEYWORDS)
+    return prev in (")", "?")
+
+
+def _clock_guard(tokens: list[str], pairs: dict[int, int], start: int, end: int) -> int:
+    """Where the guard of the match arm in ``tokens[start:end]`` begins, or ``end``.
+
+    A comma means type arguments, or part of the previous arm. Any ``if`` may
+    then belong to that arm, so keep everything.
+    """
+    guard = end
+    j = start + (tokens[start] == ",")  # Optional after a block body.
+    while j < end:
+        if tokens[j] == ",":
+            return end
+        if tokens[j] == "if" and guard == end:
+            guard = j
+        j = pairs.get(j, j) + 1
+    return guard
+
+
+def _clock_params(tokens: list[str], pairs: dict[int, int], i: int) -> set[str]:
+    """Names bound by the parameters of the ``fn`` at ``i``, without their types."""
+    names: set[str] = set()
+    j, end, depth = i + 2, len(tokens) - 4, 0
+    while j < end and (depth or tokens[j] == "<"):  # Skip generics, which can hold `Fn(T)`.
+        arrow = tokens[j - 1] in ("-", "=")
+        depth += (tokens[j] == "<") - (tokens[j] == ">" and not arrow)
+        j = pairs.get(j, j) + 1
+        if not depth:
+            break
+    if tokens[i + 1] == "(" or tokens[j] != "(":
+        return names  # A function pointer type binds nothing.
+    close, j, pattern = pairs[j], j + 1, True
+    while j < close:
+        after = pairs.get(j, j) + 1
+        if tokens[j] in (":", ","):
+            pattern = tokens[j] == ","
+        elif pattern:
+            names.update(tokens[j:after])
+        j = after
+    return names
 
 
 def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], list[str]]:
@@ -2182,7 +2265,7 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
     visible: dict[str, int] = {}
     ambiguous: set[str] = set()
     in_macros: set[str] = set()
-    barriers = _clock_barriers(tokens)
+    barriers, pairs = _clock_barriers(tokens)
     scope = _LocalScope()
     stack: list[_LocalScope] = []
     for i, word in enumerate(tokens[:-4]):
@@ -2190,7 +2273,7 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
         if scope.flow:
             flows[i] = scope.flow
         if word == "let":
-            end = _clock_stop(tokens, i + 1, ("=", "let"))
+            end = _clock_stop(tokens, pairs, i + 1, ("=", "let"))
             at = i + 1 + (nxt == "mut")
             if (
                 not scope.macro
@@ -2203,27 +2286,36 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
             else:
                 ambiguous.update(tokens[i + 1 : end])
         elif word == "for":
-            end = _clock_stop(tokens, i + 1, ("in", "for"))
+            end = _clock_stop(tokens, pairs, i + 1, ("in", "for"))
             if tokens[end] == "in":
                 ambiguous.update(tokens[i + 1 : end])
         elif word == "|":
-            end = _clock_stop(tokens, i + 1, ("|",))
-            if tokens[end] == "|":
-                ambiguous.update(tokens[i + 1 : end])
+            end = i
+            while end == i or tokens[end] == "||":  # In `|x||y| z`, `||` also opens a list.
+                if end == i and _clock_after_value(tokens, pairs, i):
+                    break
+                start, end = end + 1, _clock_stop(tokens, pairs, end + 1, ("|", "||"))
+                if tokens[end] in ("|", "||"):
+                    ambiguous.update(tokens[start:end])
         elif word == "=" and nxt == ">":
-            arm = tokens[scope.arm : i]
-            ambiguous.update(arm[: arm.index("if")] if "if" in arm else arm)
-            scope.arm = i + 2
+            # If the previous body has no clear end, the pattern has no clear start.
+            end = i if scope.in_body else _clock_guard(tokens, pairs, scope.arm, i)
+            ambiguous.update(tokens[scope.arm : end])
+            scope.arm, scope.in_body = i + 2, True
         elif word == ",":
-            scope.arm = i + 1
+            # Elsewhere this comma separates type arguments, as in `if size::<A, B>() > 0`.
+            if scope.in_body and tokens[scope.arm] not in _BLOCK_BODIES:
+                scope.arm, scope.in_body = i + 1, False
         elif word == ";":
             if scope.name:
                 scope.saved.append((scope.name, visible.get(scope.name, -1)))
                 visible[scope.name] = scope.declared
             scope.name, scope.flow, scope.floor = "", scope.outer, scope.base
-            scope.arm = i + 1
+            scope.arm, scope.in_body = i + 1, False
         elif word in _ITEM_WORDS:
             scope.floor = i
+            if word == "fn":
+                ambiguous.update(_clock_params(tokens, pairs, i))
         elif word in _MATCH_CLOSE:
             macro = (prev == "!" and bool(_WORD.fullmatch(tokens[i - 2]))) or (
                 tokens[i - 2] == "!" and tokens[i - 3] == "macro_rules"
@@ -2237,8 +2329,8 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
             for name, old in reversed(scope.saved):
                 visible[name] = old
             scope = stack.pop()
-            if word == "}" and nxt not in ("=", "|", "if"):
-                scope.arm = i + 1
+            if scope.in_body and pairs[i] == scope.arm and word == "}":
+                scope.arm, scope.in_body = i + 1, False
         elif scope.macro:
             in_macros.add(word)
         elif (
@@ -2258,10 +2350,11 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
 
 
 def _clock_references(view: _RustView) -> set[tuple[int, int]]:
-    matches = list(re.finditer(r"::|\w+|\S", view.code))
-    tokens = [m[0] for m in matches] + ["", "", "", ""]  # two sentinels on either side
-    bindings = {m.end() - 1: m[1] for m in _CLOCK_CLOSURE.finditer(view.code)}
-    bindings.update({m.end(): m[1] for m in _CLOCK_ALIAS.finditer(view.code)})
+    matches = list(re.finditer(r"::|\|\||\w+|\S", view.code))
+    # Two sentinels on either side.
+    tokens = [_clock_name(view, m) for m in matches] + ["", "", "", ""]
+    bindings = {m.end() - 1: _clock_name(view, m, 1) for m in _CLOCK_CLOSURE.finditer(view.code)}
+    bindings.update({m.end(): _clock_name(view, m, 1) for m in _CLOCK_ALIAS.finditer(view.code)})
     # A flag assignment is pinned, but parsing options is not a clock read.
     clocks = {m.start() for m in _CLOCKS.finditer(view.code) if not m[0].startswith("options")}
     # Each reference points to its innermost owner. A closure also belongs

@@ -1861,6 +1861,11 @@ def test_fp2_clock_context_cannot_be_wrapped(
         ("report(1, Instant::now());", "report(size(2, 3), Instant::now());", True),
         ("report(1, wrap(2, Instant::now()));", "report(3, wrap(4, Instant::now()));", True),
         ("report(1, bill::enter(1));", "report(2, bill::enter(1));", True),
+        ("report([0; 2], Instant::now());", "report([0; 3], Instant::now());", True),
+        ("if ok { f(1); Instant::now(); }", "if ok { f(2); Instant::now(); }", True),
+        ("if ok { f(1); Instant::now(); }", "loop { f(1); Instant::now(); }", False),
+        ("report([0; 2], Instant::now());", "report([0; 2], || Instant::now());", False),
+        ("report(1, bill::enter([0; 2]));", "report(1, bill::enter([0; 3]));", False),
         ("report(1, Instant::now());", "report(1, || Instant::now());", False),
         ("report(1, Instant::now());", "report(2, || Instant::now());", False),
         ("report(1, Instant::now());", "report(1, bill::enter(2));", False),
@@ -2012,6 +2017,15 @@ _SHADOWED = "fn sample() { Instant::now(); }\nfn main() {\nsample();\nwork();\n}
         "let main = 1; { let main = 2; consume(main); } consume(main);",
         "let main = 1; let next = || main + 1; consume(next());",
         "let sample = 1; consume(Pair { sample });",
+        # These pipes are operators, not closure parameters.
+        "let main = true; consume(false || main || false);",
+        "let main = 1; consume(main | main | main);",
+        "let main = 1; consume(jobs[0] | main | size() | main);",
+        "let main = true; let next = || main || false; consume(next());",
+        # Guards and arm bodies read the local.
+        "let main = 1; match n { 0 => 1, x if x > main => 2, _ => main, };",
+        "let main = 1; match n { 0 => { work(); } x if x > main => { work(); } _ => main, };",
+        "let main = 1; match n { 0 => { work(); }, x if { x > main } && ok => 2, _ => 3, };",
     ],
 )
 def test_clock_local_reads(edit: str) -> None:
@@ -2050,7 +2064,30 @@ def test_clock_local_reads(edit: str) -> None:
         "let sample = 1; let run = |n: [u8; 2], sample: fn()| { sample(); };",
         "let sample = 1; match timer { Pair { sample } => sample(), }",
         "let sample = 1; match timer { A => { work(); } Some(sample) if ok => sample(), }",
+        "let sample = 1; match timer { Some(sample) if { ok } && true => sample(), _ => {} }",
+        "let sample = 1; match timer { Some(sample) if if true { ok } else { false } => sample(), }",
+        "let sample = 1; match timer { Some(sample) if Foo { a: 1 }.ok() => sample(), _ => {} }",
+        "let sample = 1; match timer { Some(sample) if match 1 { _ => true } && ok => sample(), }",
+        "let sample = 1; match t { A => { if ok { work(); } } | Some(sample) => sample(), _ => {} }",
+        "let sample = 1; match timer { Pair { r#if: _, sample } => sample(), }",
+        "let sample = 1; match timer { r#if @ Some(sample) => sample(), }",
+        # The previous arm can end without a comma, or hold an extra one.
+        "let sample = 1; match t { A => if a { } else if b { } Some(sample) => sample(), _ => {} }",
+        "let sample = 1; match t { A => if f::<B, C>() { } else if b { } Some(sample) => sample(), }",
+        "let sample = 1; match t { A => f::<B, C>() + if b { 1 } else { 2 }, sample => sample(), }",
+        "let sample = 1; match timer { Some(sample) if size::<A, B>() > 0 => sample(), _ => {} }",
+        # An item or macro behind a global path can replace the local.
+        "let sample = 1; { let _ = sample(); ::ext::import!(); }",
+        "let sample = 1; { sample(); #[allow(unused)] ::ext::import!(); }",
+        # Closures in less common places.
+        "let sample = 1; let run = || |sample: fn()| sample();",
+        "let sample = 1; let run = |n: u8||sample: fn()| sample();",
+        "let sample = 1; let run = { if ok { } |sample: fn()| sample() };",
+        "let sample = 1; let run = 'a: { break 'a |sample: fn()| sample() };",
+        "let sample = 1; run(#[allow(unused)] |sample: fn()| sample());",
+        "let sample = 1; let run = match n { _ => |sample: fn()| sample(), };",
         "let sample = 1; for sample in timers { sample(); }",
+        "let sample = 1; for r#in @ sample in timers { sample(); }",
         "let sample = 1; bind!(sample); sample();",
     ],
 )
@@ -2064,6 +2101,38 @@ def test_clock_local_keeps_copied_timer(setup: str) -> None:
     before = _SHADOWED.replace("sample();\nwork", f"{setup}\nwork")
     after = before.replace("work();", "let main = jobs[0]; main();")
     assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "fn run(jobs: [fn(); 1])",
+        "fn run<F: Fn(u8) -> u8>(f: F, (n, jobs): (u8, [fn(); 1]))",
+        "fn run(n: Map<u8, u8>, mut jobs: [fn(); 1])",
+    ],
+)
+def test_clock_local_keeps_copied_parameter(header: str) -> None:
+    before = f"{_SHADOWED}\n{header} {{\nidle();\n}}"
+    after = before.replace("idle();", "let main = jobs[0]; main();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+    after = before.replace("idle();", "let main = 1; consume(main);")
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize("setup", ["fn r#if() { sample(); }", "let r#if = || sample();"])
+def test_clock_raw_keyword_names(setup: str) -> None:
+    before = _SHADOWED.replace("work();", f"{setup}\nwork();")
+    after = before.replace("work();", "r#if();")
+    assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+@pytest.mark.parametrize("unit", ["(a | ", "(| "])
+def test_clock_nested_pipe_growth(unit: str) -> None:
+    def scan(n: int) -> None:
+        source = f"fn main() {{ Instant::now(); let _ = {unit * n}1{')' * n}; }}"
+        assert _clock_sites(_RustView(source))
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
 
 
 def test_clock_local_growth() -> None:
