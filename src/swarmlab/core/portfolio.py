@@ -6,9 +6,8 @@ capabilities and global LLM inference headroom. Pure stdlib, no I/O or clocks.
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cmp_to_key
 from math import lcm
 from typing import Literal, cast
@@ -374,6 +373,14 @@ class AllocationPlan:
     total_allocated: int
     available_compute_by_hardware: Mapping[str, int]
     capped_by_inference: bool
+    # Fixed-point score fractions for charging successful phase-two dispatches.
+    credit_groups: tuple[Mapping[str, int], ...] = field(default=(), compare=False, repr=False)
+    # Phase-two winners in order. A member can share grants with zero-based
+    # index < its cutoff. This takes O(hills + grants), not O(hills * grants).
+    credit_grants: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    credit_until: Mapping[str, int] = field(
+        default_factory=lambda: _FrozenMapping[str, int]({}), compare=False, repr=False
+    )
 
 
 def _compare_hills(a: HillSpec, b: HillSpec) -> int:
@@ -402,7 +409,7 @@ def _available_inference_for_tier(
     Tracking ``(frontier_used, oss_used, any_used)`` separately guarantees a feasible
     bucket assignment exists iff ``frontier_used <= frontier_cap``,
     ``oss_used <= oss_cap``, and ``frontier_used + oss_used + any_used <= frontier_cap + oss_cap``.
-    Thus ``"any"`` hills never starve either ``"oss"``-only or ``"frontier"``-only hills.
+    This defers bucket choice for flexible hills; it does not promise service.
     """
     total_rem = (frontier_cap + oss_cap) - (frontier_used + oss_used + any_used)
     if total_rem <= 0:
@@ -546,13 +553,13 @@ def _try_assign_one_slot(
     assignments: dict[str, dict[str, int]],
     worker_to_hills: dict[str, dict[str, int]],
     spread_context: _SpreadContext | None,
-) -> bool:
-    """Grant +1 slot to ``hill_id`` via augmenting-path matching if feasible."""
+) -> tuple[str, bool] | None:
+    """Grant a slot and return (sink, shifted), or None if infeasible."""
     path = _find_augmenting_path(
         hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_context
     )
     if path is None:
-        return False
+        return None
 
     for idx, (cur_hill, next_worker) in enumerate(path):
         if idx > 0:
@@ -571,37 +578,138 @@ def _try_assign_one_slot(
 
     sink_worker = path[-1][1]
     worker_remaining[sink_worker] -= 1
-    return True
+    return sink_worker, len(path) > 1
 
 
-def _reachable_free_slots(
-    demand_hills: Iterable[HillSpec],
-    matching_by_hill: Mapping[str, tuple[str, ...]],
-    worker_remaining: Mapping[str, int],
-    worker_to_hills: Mapping[str, dict[str, int]],
-) -> int:
-    """Sum remaining slots across all workers reachable in the residual graph."""
-    visited_hills: set[str] = set()
-    visited_workers: set[str] = set()
-    queue: deque[str] = deque()
-    for hill in demand_hills:
-        if hill.hill_id not in visited_hills:
-            visited_hills.add(hill.hill_id)
-            queue.append(hill.hill_id)
+CREDIT_UNIT = 100_000_000_000
+CREDIT_LIMIT = 16384 * CREDIT_UNIT  # Absolute wire bound: supervisor tracked capacity.
 
-    total_free = 0
-    while queue:
-        hill_id = queue.popleft()
-        for worker_id in matching_by_hill[hill_id]:
-            if worker_id in visited_workers:
-                continue
-            visited_workers.add(worker_id)
-            total_free += worker_remaining[worker_id]
-            for assigned_hill_id in sorted(worker_to_hills[worker_id]):
-                if assigned_hill_id not in visited_hills:
-                    visited_hills.add(assigned_hill_id)
-                    queue.append(assigned_hill_id)
-    return total_free
+
+def credit_limit(group: Mapping[str, int], hills: Mapping[str, HillSpec]) -> int:
+    """One upcoming slot plus the group's held load after minimums.
+
+    Only hills whose minimum was met can still contend. Recompute on entry
+    so debt from a previously large group cannot monopolize a smaller one.
+    """
+    held = sum(max(hills[k].active_slots, hills[k].min_slots) for k in group)
+    return min(CREDIT_LIMIT, (held + 1) * CREDIT_UNIT)
+
+
+def valid_credit(value: object) -> int:
+    """Balances are optional hints, never grounds to reject an otherwise valid state."""
+    return value if type(value) is int and abs(value) <= CREDIT_LIMIT else 0
+
+
+def _shares(group: list[HillSpec]) -> Mapping[str, int]:
+    """One slot in fixed-point units. Preserve positive shares even below resolution."""
+    common = lcm(*(h.score_denominator for h in group))
+    weights = {h.hill_id: h.score_numerator * (common // h.score_denominator) for h in group}
+    total = sum(weights.values())
+    units = {k: max(1, w * CREDIT_UNIT // total) for k, w in weights.items()}
+    left = CREDIT_UNIT - sum(units.values())
+    if left < 0:
+        # Group order is descending score. At most 4096 hills in the daemon.
+        units[group[0].hill_id] += left
+    elif left:
+        for k in sorted(weights, key=lambda k: -(weights[k] * CREDIT_UNIT % total))[:left]:
+            units[k] += 1
+    return _FrozenMapping(units)
+
+
+def _blocked_hills(
+    eligible: set[str],
+    hill_ids: tuple[str, ...],
+    neighbors: Mapping[str, int],
+    remaining: Mapping[str, int],
+    assignments: Mapping[str, Mapping[str, int]],
+) -> set[str]:
+    """Reverse all augmenting paths in one traversal from the free workers.
+
+    A worker's neighbors form a bit set indexed by hill_ids. Merging dense
+    neighborhoods then needs no Python loop over every matching edge.
+    Even a hill at its maximum can move a slot to free its assigned worker.
+    """
+    reached = 0
+    for w, room in remaining.items():
+        if room:
+            reached |= neighbors[w]
+    blocked = {k for i, k in enumerate(hill_ids) if k in eligible and not (reached >> i) & 1}
+    pending = reached
+    while pending and blocked:
+        bit = pending & -pending
+        pending ^= bit
+        k = hill_ids[bit.bit_length() - 1]
+        blocked.discard(k)
+        for w in assignments[k]:
+            pending |= neighbors[w] & ~reached
+            reached |= neighbors[w]
+    return blocked
+
+
+def _credit_groups(
+    contenders: list[HillSpec],
+    matching: Mapping[str, tuple[str, ...]],
+    remaining: Mapping[str, int],
+    allocated: Mapping[str, int],
+    occupied: set[str],
+    frontier: int,
+    oss: int,
+    flexible_used: int,
+) -> tuple[Mapping[str, int], ...]:
+    """Freeze competitors before phase two. Only potentially binding tiers join workers."""
+    parent = {k: k for k in matching}
+
+    def root(k: str) -> str:
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    # Include hills with minimums already placed: their slots can move on a shift.
+    wanted = {h.hill_id for h in contenders}
+    owner: dict[str, str] = {}
+    for k, workers in matching.items():
+        if not allocated[k] and k not in wanted:
+            continue
+        for w in workers:
+            if remaining[w] or w in occupied:
+                parent[root(k)] = root(owner.setdefault(w, k))
+    room: dict[str, int] = {}
+    for w, k in owner.items():
+        r = root(k)
+        room[r] = room.get(r, 0) + remaining[w]
+    compute = {h.hill_id: root(h.hill_id) for h in contenders}
+
+    def link_if_scarce(members: list[HillSpec], cap: int) -> None:
+        # Each cut charges selected fixed tiers at their capacity and
+        # bounds the rest by compute. A tier with excess compute must not
+        # turn a slack total into a shared bottleneck.
+        demand: dict[str, dict[str, int]] = {}
+        for h in members:
+            by_tier = demand.setdefault(compute[h.hill_id], {})
+            t = h.inference_tier
+            by_tier[t] = by_tier.get(t, 0) + h.remaining_max_slots - allocated[h.hill_id]
+        bound = sum(min(room[r], sum(d.values())) for r, d in demand.items())
+        if len({h.inference_tier for h in members}) > 1:
+            for cut in ({"frontier"}, {"oss"}, {"frontier", "oss"}):
+                fixed = (frontier if "frontier" in cut else 0) + (oss if "oss" in cut else 0)
+                rest = sum(
+                    min(room[r], sum(n for tier, n in d.items() if tier not in cut))
+                    for r, d in demand.items()
+                )
+                bound = min(bound, fixed + rest)
+        if bound > cap:
+            for h in members[1:]:
+                parent[root(h.hill_id)] = root(members[0].hill_id)
+
+    for tier, cap in (("frontier", frontier), ("oss", oss)):
+        link_if_scarce([h for h in contenders if h.inference_tier == tier], cap)
+    if flexible_used or any(h.inference_tier == "any" for h in contenders):
+        link_if_scarce(contenders, frontier + oss - flexible_used)
+    groups: dict[str, list[HillSpec]] = {}
+    for h in contenders:
+        groups.setdefault(root(h.hill_id), []).append(h)
+    return tuple(_shares(group) for group in groups.values() if len(group) > 1)
 
 
 def allocate_portfolio(
@@ -609,9 +717,16 @@ def allocate_portfolio(
     workers: Iterable[WorkerCapability],
     headroom: PoolHeadroom,
     *,
+    credit: Mapping[str, int] | None = None,
+    total_limit: int | None = None,
     placement_strategy: Literal["spread", "pack"] = "spread",
 ) -> AllocationPlan:
     """Deterministically allocate new rollout slots across active hills.
+
+    ``total_limit`` optionally caps combined headroom (e.g. daemon reservation
+    space) without choosing which inference tier must give up the excess.
+    ``capped_by_inference`` is also true when only ``total_limit`` prevents
+    a further otherwise placeable grant.
 
     1. Excludes unhealthy, draining, and witness-only workers.
     2. Skips manual pauses, stalled hills and open infrastructure circuits.
@@ -619,12 +734,13 @@ def allocate_portfolio(
        minimum need ``max(0, min_slots - active_slots)`` and ceiling
        ``max(0, max_slots - active_slots)``.
     4. Enforces separate ``frontier`` vs ``oss`` inference headroom budgets via
-       exact 2-bucket feasibility bounds so flexible ``"any"`` hills never starve
-       either ``"oss"``-only or ``"frontier"``-only hills.
+       exact 2-bucket feasibility bounds without preassigning flexible hills.
     5. Uses deterministic augmenting-path matching over the hill-worker bipartite
        graph so overlapping worker tag sets never strand feasible hills.
     6. Satisfies remaining ``min_slots`` in effective-score descending order
-       (tie-break ``hill_id``), then proportionally water-fills remaining capacity.
+       (tie-break ``hill_id``), then orders feasible slots by (held + new + 1/2 - credit)
+       divided by effective score. Credit is in CREDIT_UNIT ticks per slot;
+       callers omitting it get zero, with no fairness across identical calls.
     7. Spreads across least-utilized workers by default. ``pack`` retains
        legacy fewest-tags-first, then worker ID placement.
     """
@@ -703,7 +819,11 @@ def allocate_portfolio(
     total_cap = frontier_cap + oss_cap
     frontier_used = 0
     oss_used = 0
-    any_used = 0
+    # Virtual flexible reservations reduce only the total Hall bound. Both
+    # tiers can still contend, including for the final tracked reservation.
+    any_used = (
+        0 if total_limit is None else max(0, total_cap - _require_int(total_limit, "total_limit"))
+    )
 
     # Phase 1: satisfy remaining min_slots in effective-score descending order.
     for hill in active_hills:
@@ -731,134 +851,116 @@ def allocate_portfolio(
             frontier_used, oss_used, any_used = next_usage
             allocated[hill.hill_id] += 1
 
-    # Phase 2: proportional water-filling up to remaining_max_slots and tier headroom.
-    while frontier_used + oss_used + any_used < total_cap:
-        demand_hills: list[HillSpec] = [
-            hill
-            for hill in active_hills
-            if allocated[hill.hill_id] < hill.remaining_max_slots
-            and _available_inference_for_tier(
-                hill.inference_tier,
-                frontier_cap=frontier_cap,
-                oss_cap=oss_cap,
-                frontier_used=frontier_used,
-                oss_used=oss_used,
-                any_used=any_used,
-            )
-            > 0
-            and _find_augmenting_path(
-                hill.hill_id,
-                matching_by_hill,
-                worker_remaining,
-                worker_to_hills,
-            )
-            is not None
-        ]
-        if not demand_hills:
-            break
+    # Phase 2: merge one-slot queues. The relative order of two hills does not
+    # depend on any other queue's budget. Once infeasible, a grant stays so:
+    # deleting later grants from a feasible matching would give an earlier one.
+    def inference(h: HillSpec) -> tuple[int, int, int] | None:
+        return _consume_inference_slot(
+            h.inference_tier,
+            frontier_cap=frontier_cap,
+            oss_cap=oss_cap,
+            frontier_used=frontier_used,
+            oss_used=oss_used,
+            any_used=any_used,
+        )
 
-        reachable_free = _reachable_free_slots(
-            demand_hills,
+    contenders = [
+        h
+        for h in active_hills
+        if allocated[h.hill_id] < h.remaining_max_slots
+        and inference(h) is not None
+        and _find_augmenting_path(h.hill_id, matching_by_hill, worker_remaining, worker_to_hills)
+        is not None
+    ]
+    groups = _credit_groups(
+        contenders,
+        matching_by_hill,
+        worker_remaining,
+        allocated,
+        {w for w, placed in worker_to_hills.items() if placed},
+        frontier_cap - frontier_used,
+        oss_cap - oss_used,
+        any_used,
+    )
+    by_id = {h.hill_id: h for h in contenders}
+    balances = dict.fromkeys(by_id, 0)
+    if credit is not None:
+        for group in groups:
+            limit = credit_limit(group, by_id)
+            for k in group:
+                balances[k] = max(-limit, min(limit, valid_credit(credit.get(k))))
+
+    def midpoint(h: HillSpec) -> int:
+        held = h.active_slots + allocated[h.hill_id]
+        return ((2 * held + 1) * CREDIT_UNIT - 2 * balances[h.hill_id]) * h.score_denominator
+
+    def compare(a: HillSpec, b: HillSpec) -> int:
+        diff = midpoint(a) * b.score_numerator - midpoint(b) * a.score_numerator
+        return diff or _compare_hills(a, b)
+
+    grants: list[str] = []
+    until: dict[str, int] = {}
+    eligible = {k for group in groups for k in group}
+    hill_ids = tuple(matching_by_hill)
+    neighbors = dict.fromkeys(worker_remaining, 0)
+    if eligible:
+        for i, k in enumerate(hill_ids):
+            bit = 1 << i
+            for w in matching_by_hill[k]:
+                neighbors[w] |= bit
+
+    queue = sorted(contenders, key=cmp_to_key(compare), reverse=True)
+    while queue and frontier_used + oss_used + any_used < total_cap:
+        hill = queue.pop()
+        next_usage = inference(hill)
+        if next_usage is None:
+            continue
+        placement = _try_assign_one_slot(
+            hill.hill_id,
             matching_by_hill,
             worker_remaining,
+            assignments,
             worker_to_hills,
+            spread_context,
         )
-        remaining_hill_headroom = sum(
-            hill.remaining_max_slots - allocated[hill.hill_id] for hill in demand_hills
-        )
-        total_rem = total_cap - (frontier_used + oss_used + any_used)
-        frontier_only_cap = min(
-            frontier_cap - frontier_used,
-            sum(
-                hill.remaining_max_slots - allocated[hill.hill_id]
-                for hill in demand_hills
-                if hill.inference_tier == "frontier"
-            ),
-        )
-        oss_only_cap = min(
-            oss_cap - oss_used,
-            sum(
-                hill.remaining_max_slots - allocated[hill.hill_id]
-                for hill in demand_hills
-                if hill.inference_tier == "oss"
-            ),
-        )
-        any_demand = sum(
-            hill.remaining_max_slots - allocated[hill.hill_id]
-            for hill in demand_hills
-            if hill.inference_tier == "any"
-        )
-        usable_inference = min(total_rem, frontier_only_cap + oss_only_cap + any_demand)
-        budget = min(usable_inference, reachable_free, remaining_hill_headroom)
-        if budget <= 0:
-            break
+        if placement is None:
+            continue
+        sink, shifted = placement
+        frontier_used, oss_used, any_used = next_usage
+        allocated[hill.hill_id] += 1
+        grants.append(hill.hill_id)
+        if allocated[hill.hill_id] == hill.remaining_max_slots and hill.hill_id in eligible:
+            until[hill.hill_id] = len(grants)
+            eligible.remove(hill.hill_id)
+        if (hill.inference_tier == "frontier" and frontier_used == frontier_cap) or (
+            hill.inference_tier == "oss" and oss_used == oss_cap
+        ):
+            for k in tuple(eligible):
+                if by_id[k].inference_tier == hill.inference_tier:
+                    until[k] = len(grants)
+                    eligible.remove(k)
+        # Moving a slot removes a backward edge from a full worker. Even
+        # with room at the sink, another hill may have lost its only path.
+        if (
+            eligible
+            and (shifted or not worker_remaining[sink])
+            and frontier_used + oss_used + any_used < total_cap
+        ):
+            for k in _blocked_hills(eligible, hill_ids, neighbors, worker_remaining, assignments):
+                until[k] = len(grants)
+                eligible.remove(k)
+        if allocated[hill.hill_id] < hill.remaining_max_slots:
+            lo, hi = 0, len(queue)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if compare(hill, queue[mid]) < 0:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            queue.insert(lo, hill)
 
-        common_den = lcm(*(hill.score_denominator for hill in demand_hills))
-        weights: dict[str, int] = {
-            hill.hill_id: hill.score_numerator * (common_den // hill.score_denominator)
-            for hill in demand_hills
-        }
-        total_weight = sum(weights.values())
-
-        grants: dict[str, int] = {}
-        remainders: dict[str, int] = {}
-        assigned_floor = 0
-        for hill in demand_hills:
-            scaled = budget * weights[hill.hill_id]
-            floor_share = scaled // total_weight
-            grants[hill.hill_id] = floor_share
-            remainders[hill.hill_id] = scaled % total_weight
-            assigned_floor += floor_share
-
-        leftover = budget - assigned_floor
-        if leftover > 0:
-            ranked_indices = sorted(
-                range(len(demand_hills)),
-                key=lambda idx: (
-                    -remainders[demand_hills[idx].hill_id],
-                    -weights[demand_hills[idx].hill_id],
-                    demand_hills[idx].hill_id,
-                ),
-            )
-            for idx in ranked_indices[:leftover]:
-                grants[demand_hills[idx].hill_id] += 1
-
-        progressed = False
-        for hill in demand_hills:
-            target = min(
-                grants[hill.hill_id],
-                hill.remaining_max_slots - allocated[hill.hill_id],
-            )
-            if target <= 0:
-                continue
-            granted_now = 0
-            while granted_now < target:
-                next_usage = _consume_inference_slot(
-                    hill.inference_tier,
-                    frontier_cap=frontier_cap,
-                    oss_cap=oss_cap,
-                    frontier_used=frontier_used,
-                    oss_used=oss_used,
-                    any_used=any_used,
-                )
-                if next_usage is None:
-                    break
-                if not _try_assign_one_slot(
-                    hill.hill_id,
-                    matching_by_hill,
-                    worker_remaining,
-                    assignments,
-                    worker_to_hills,
-                    spread_context,
-                ):
-                    break
-                frontier_used, oss_used, any_used = next_usage
-                allocated[hill.hill_id] += 1
-                granted_now += 1
-                progressed = True
-
-        if not progressed:
-            break
+    for k in sorted(eligible):
+        until[k] = len(grants)
 
     capped_by_inference = any(
         allocated[hill.hill_id] < hill.remaining_max_slots
@@ -892,4 +994,7 @@ def allocate_portfolio(
         total_allocated=sum(allocated.values()),
         available_compute_by_hardware=_FrozenMapping(available_compute_by_hardware),
         capped_by_inference=capped_by_inference,
+        credit_groups=groups,
+        credit_grants=tuple(grants),
+        credit_until=_FrozenMapping(dict(sorted(until.items()))),
     )

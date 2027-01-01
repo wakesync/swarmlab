@@ -394,23 +394,20 @@ def broken(case: Case, r: Result) -> set[str]:
             capped |= compute(more) and not inference(more)
     if r.capped != capped:
         bad.add("inv_capped_flag")
-    # Two hills only. A third hill on other workers or another tier enlarges the
-    # shared budget, and the allocator then no longer keeps this share.
+    # An exchange of a discretionary grant between interchangeable hills
+    # cannot lower the score-normalized midpoint of that grant.
     if len(running) == len(hills) == 2:
         a, b = running
-        extra = {h.hill_id: got[h.hill_id] - max(0, h.min_slots - h.active_slots) for h in running}
-        if (
-            a.inference_tier == b.inference_tier
-            and fits[a.hill_id] == fits[b.hill_id]
-            and min(extra.values()) >= 0
-            and any(
-                got[h.hill_id] < left[h.hill_id]
-                and extra[h.hill_id] + 1
-                <= sum(extra.values()) * score(h) / sum(score(g) for g in running)
-                for h in running
-            )
-        ):
-            bad.add("inv_proportional")
+        if a.inference_tier == b.inference_tier and fits[a.hill_id] == fits[b.hill_id]:
+            for h, g in ((a, b), (b, a)):
+                if got[h.hill_id] >= left[h.hill_id] or got[g.hill_id] <= max(
+                    0, g.min_slots - g.active_slots
+                ):
+                    continue
+                next_cost = (2 * (h.active_slots + got[h.hill_id]) + 1) / score(h)
+                last_cost = (2 * (g.active_slots + got[g.hill_id]) - 1) / score(g)
+                if next_cost < last_cost:
+                    bad.add("inv_proportional")
 
     # Like the allocator, count slots that hibernation holds back as used.
     def pressed(w: WorkerCapability, used: int) -> Fraction:

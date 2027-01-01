@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import os
+import random
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from swarmlab.cluster import registry as registry_mod
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.core.portfolio import (
+    CREDIT_UNIT,
     AllocationPlan,
     HillSpec,
     PoolHeadroom,
@@ -412,11 +414,9 @@ def test_priority_improvements_stalls_and_min_slots_ordering() -> None:
 
     plan = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=50, oss_slots=50))
     # Phase 1: min_slots -> hot=2, steady=1, cold=1 (4 used, 8 remaining).
-    # Phase 2 proportional on weights 40:20:5 = 8:4:1 (sum 13) over 8 slots:
-    # hot: 64/13 = 4 rem 12 -> +5 = 7
-    # steady: 32/13 = 2 rem 6 -> +2 = 3
-    # cold: 8/13 = 0 rem 8 -> +1 = 2
-    assert plan.slots_by_hill == {"h-cold": 2, "h-hot": 7, "h-steady": 3}
+    # Midpoints on all 12 slots: the fourth steady (3.5/4) precedes both
+    # the eighth hot (7.5/8) and the second cold (1.5/1).
+    assert plan.slots_by_hill == {"h-cold": 1, "h-hot": 7, "h-steady": 4}
     assert plan.total_allocated == 12
     assert plan.capped_by_inference is False
 
@@ -452,8 +452,8 @@ def test_inference_headroom_capping_phase1_and_phase2() -> None:
 
     # Phase 2 capped by inference headroom (total 8 < 20 demand and 28 compute).
     plan_p2 = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=3, oss_slots=5))
-    # Phase 1: h-cpu=2, h-gpu=2 (4 left). Phase 2 proportional 30:10 -> +3 cpu, +1 gpu.
-    assert plan_p2.slots_by_hill == {"h-cpu": 5, "h-gpu": 3}
+    # Phase 1: h-cpu=2, h-gpu=2 (4 left). Phase 2 reaches 30:10 over all eight slots.
+    assert plan_p2.slots_by_hill == {"h-cpu": 6, "h-gpu": 2}
     assert plan_p2.total_allocated == 8
     assert plan_p2.capped_by_inference is True
 
@@ -1560,3 +1560,228 @@ def test_core_portfolio_is_pure_stdlib_and_passes_arch_lint() -> None:
     spec.loader.exec_module(arch_lint)
     assert arch_lint.check_layer_imports(REPO_ROOT) == []
     assert arch_lint.check_public_hygiene(REPO_ROOT) == []
+
+
+@pytest.mark.parametrize("tier_limited", [False, True])
+@pytest.mark.parametrize(("slots", "a", "b"), [(2, 1, 1), (8, 51, 49)])
+def test_disjoint_portfolio_shares(tier_limited: bool, slots: int, a: int, b: int) -> None:
+    hills = [
+        HillSpec(k, k, "x", max_slots=slots, priority=p, inference_tier="frontier")
+        for k, p in [("a", a), ("b", b)]
+    ]
+    workers = [WorkerCapability("u", "x", frozenset(), 2 * slots if tier_limited else slots, 0)]
+    room = PoolHeadroom(slots, slots) if tier_limited else PoolHeadroom(20, 0)
+    before = allocate_portfolio(hills, workers, room)
+    hills.append(
+        HillSpec(
+            "c",
+            "c",
+            "y",
+            max_slots=1 if slots == 2 else slots,
+            priority=1 if slots == 2 else 50,
+            inference_tier="oss" if tier_limited else "frontier",
+        )
+    )
+    workers.append(WorkerCapability("v", "y", frozenset(), slots, 0))
+    after = allocate_portfolio(hills, workers, room)
+    assert before.slots_by_hill == {"a": slots // 2, "b": slots // 2}
+    assert after.slots_by_hill == {**before.slots_by_hill, "c": hills[-1].max_slots}
+    assert (
+        after.credit_groups
+        == before.credit_groups
+        == ({"a": CREDIT_UNIT * a // (a + b), "b": CREDIT_UNIT * b // (a + b)},)
+    )
+
+
+def test_held_slots_and_fixed_credit_move_the_midpoint() -> None:
+    hills = [HillSpec("a", "a", "x", active_slots=1), HillSpec("b", "b", "x")]
+    workers = [WorkerCapability("u", "x", frozenset(), 2, 1)]
+    room = PoolHeadroom(1, 0)
+    plan = allocate_portfolio(hills, workers, room)
+    assert plan.slots_by_hill == {"a": 0, "b": 1}
+    assert allocate_portfolio(hills, workers, room, credit={"a": 0}) == plan
+    assert allocate_portfolio(hills, workers, room, credit={"a": CREDIT_UNIT}).slots_by_hill == {
+        "a": 1,
+        "b": 0,
+    }
+
+
+def test_fixed_tier_contest_without_shared_workers() -> None:
+    hills = [HillSpec(k, k, k, inference_tier="oss") for k in "ab"]
+    workers = [WorkerCapability(k, k, frozenset(), 1, 0) for k in "ab"]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(10, 1), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+
+
+def test_occupied_minimum_bridges_compute_and_flexible_minimum_links_tiers() -> None:
+    workers = [WorkerCapability(k, "x", frozenset(k), 1, 0) for k in "uv"]
+    hills = [
+        HillSpec("a", "a", "x", frozenset("u")),
+        HillSpec("b", "b", "x", frozenset("v")),
+        HillSpec("m", "m", "x", min_slots=1, max_slots=1),
+    ]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(10, 10), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+    workers.append(WorkerCapability("w", "y", frozenset(), 1, 0))
+    tiers = [
+        replace(hills[0], inference_tier="frontier"),
+        replace(hills[1], inference_tier="oss"),
+        replace(hills[2], required_hardware="y"),
+    ]
+    plan = allocate_portfolio(tiers, workers, PoolHeadroom(1, 1), credit={"b": CREDIT_UNIT})
+    assert plan.credit_grants == ("b",)
+    assert plan.credit_until == {"a": 1, "b": 1}
+
+
+def test_incoming_credit_clips_to_current_held_load() -> None:
+    workers = [WorkerCapability("u", "x", frozenset(), 1, 0)]
+    hills = [HillSpec("a", "a", "x"), HillSpec("b", "b", "x")]
+    credit = {"a": CREDIT_UNIT, "b": 5 * CREDIT_UNIT}
+    assert allocate_portfolio(hills, workers, PoolHeadroom(1, 0), credit=credit).credit_grants == (
+        "a",
+    )
+    hills[1] = replace(hills[1], active_slots=2)
+    assert allocate_portfolio(
+        hills, workers, PoolHeadroom(1, 0), credit={"b": 5 * CREDIT_UNIT}
+    ).credit_grants == ("b",)
+
+
+def test_positive_score_below_credit_resolution() -> None:
+    hills = [HillSpec("a", "a", "x", recent_improvements=CREDIT_UNIT * 10), HillSpec("b", "b", "x")]
+    plan = allocate_portfolio(
+        hills, [WorkerCapability("u", "x", frozenset(), 1, 0)], PoolHeadroom(1, 0)
+    )
+    assert plan.credit_groups == ({"a": CREDIT_UNIT - 1, "b": 1},)
+
+
+def test_credit_cutoffs_against_all_worker_subsets() -> None:
+    """Brute-force Hall's condition for every possible extra grant, before every winner."""
+    rng = random.Random(1831)
+    checked = 0
+    for case in range(800):
+        # The first family forces a chain of moves: minimum i fits worker i
+        # and i+1; a high priority hill needs worker zero. The sink has slack.
+        n = rng.randint(2, 5)
+        workers = [
+            WorkerCapability(
+                str(i),
+                "x",
+                frozenset(
+                    {str(i), str(i - 1)}
+                    if case % 2
+                    else {str(j) for j in range(n) if rng.random() < 0.55}
+                ),
+                (1 if i < n - 1 else rng.randint(2, 4)) if case % 2 else rng.randint(1, 3),
+                0,
+            )
+            for i in range(n)
+        ]
+        if case % 2:
+            hills = [
+                HillSpec(
+                    f"m{i}",
+                    "p",
+                    "x",
+                    frozenset({str(i)}),
+                    min_slots=1,
+                    max_slots=1,
+                    priority=100 - i,
+                )
+                for i in range(n - 1)
+            ]
+            hills.append(HillSpec("y", "p", "x", frozenset({"-1"}), priority=99))
+            hills.extend(
+                HillSpec(k, "p", "x", frozenset({str(n - 1)}), priority=rng.randint(1, 9))
+                for k in "xz"
+            )
+            room = PoolHeadroom(20, 0)
+            limit = None
+        else:
+            hills = [
+                HillSpec(
+                    str(j),
+                    "p",
+                    "x",
+                    frozenset({str(rng.randrange(n))}),
+                    min_slots=rng.randrange(2),
+                    max_slots=rng.randint(1, 4),
+                    priority=rng.randint(1, 10),
+                    inference_tier=rng.choice(("oss", "frontier", "any")),
+                )
+                for j in range(rng.randint(2, 7))
+            ]
+            room = PoolHeadroom(rng.randrange(7), rng.randrange(7))
+            limit = rng.randint(1, 10)
+        plan = allocate_portfolio(
+            hills, workers, room, placement_strategy="pack", total_limit=limit
+        )
+        counts = {
+            k: nslots - plan.credit_grants.count(k) for k, nslots in plan.slots_by_hill.items()
+        }
+        members = {k for group in plan.credit_groups for k in group}
+        assert set(plan.credit_until) == members
+        # Every subset of workers must fit the demand confined to that subset.
+        cuts: list[tuple[set[str], int]] = []
+        for mask in range(1 << n):
+            inside = [w for i, w in enumerate(workers) if mask & (1 << i)]
+            confined = {
+                h.hill_id
+                for h in hills
+                if all(w in inside for w in workers if h.required_tags <= w.tags)
+            }
+            cuts.append((confined, sum(w.free_slots for w in inside)))
+        for index, winner in enumerate(plan.credit_grants):
+            for h in hills:
+                k = h.hill_id
+                if k not in members:
+                    continue
+                counts[k] += 1
+                feasible = (
+                    counts[k] <= h.remaining_max_slots
+                    and sum(counts.values())
+                    <= min(room.total_slots, limit if limit is not None else room.total_slots)
+                    and sum(counts[g.hill_id] for g in hills if g.inference_tier == "frontier")
+                    <= room.frontier_slots
+                    and sum(counts[g.hill_id] for g in hills if g.inference_tier == "oss")
+                    <= room.oss_slots
+                    and all(
+                        sum(counts[j] for j in confined) <= capacity for confined, capacity in cuts
+                    )
+                )
+                counts[k] -= 1
+                assert (index < plan.credit_until[k]) == feasible, (
+                    case,
+                    index,
+                    k,
+                    plan.credit_grants,
+                )
+                checked += 1
+            counts[winner] += 1
+    assert checked > 3000
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
+def test_credit_reaches_through_placed_minimums(length: int) -> None:
+    # After x fills its worker, y still competes with z: each minimum can
+    # shift from worker i to i + 1 even though its hill is at its maximum.
+    workers = [
+        WorkerCapability(f"w{i}", "x", frozenset({f"t{i - 1}", f"t{i}"}), 1, 0)
+        for i in range(length + 1)
+    ]
+    workers.append(WorkerCapability("wx", "x", frozenset({f"t{length}", "x"}), 1, 0))
+    hills = [
+        HillSpec(
+            f"m{i}", "p", "x", frozenset({f"t{i}"}), min_slots=1, max_slots=1, priority=100 - i
+        )
+        for i in range(length)
+    ]
+    hills += [
+        HillSpec("x", "p", "x", frozenset({"x"}), priority=50),
+        HillSpec("y", "p", "x", frozenset({"t-1"}), priority=5),
+        HillSpec("z", "p", "x", frozenset({f"t{length}"})),
+    ]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(9, 0), placement_strategy="pack")
+    assert plan.credit_grants == ("x", "y")
+    assert plan.credit_until == {"x": 1, "y": 2, "z": 2}
