@@ -7,6 +7,8 @@ Envoy and its image, e2fsprogs and rustc +nightly-2026-02-27. Run kvm as
 root with /dev/kvm and Firecracker/jailer, and hibernation separately as non-root.
 The fp2-mirror gate excludes test_indexer_bench.py: its pinned verifier uses
 SWARMLAB_FLASHPROVE_DIR, not FLASHPROVE_REPO, and requires PID namespaces.
+Check host cleanup after a timeout or interruption: os.killpg on pytest's
+process group cannot reach nested sessions started by firecracker.py or openswarm.py.
 """
 
 import argparse
@@ -51,13 +53,20 @@ def parse_report(path: Path) -> dict[str, int]:
     tests, failed, skipped, errors = (
         int(suite.attrib[key]) for key in ("tests", "failures", "skipped", "errors")
     )
-    # A failed call can also have a teardown error.
-    passed = max(0, tests - failed - skipped - errors)
-    if min(tests, failed, skipped, errors) < 0 or len(suite.findall("testcase")) != tests:
+    # pytest may split a failed call and teardown into two cases or fold a
+    # passing call into its teardown error. Count only clean cases as passes.
+    cases = suite.findall("testcase")
+    if (
+        min(tests, failed, skipped, errors) < 0
+        or not -min(failed, errors) <= tests - len(cases) <= errors
+    ):
         raise ValueError("inconsistent counts")
     for tag, count in (("failure", failed), ("skipped", skipped), ("error", errors)):
         if len(suite.findall(f"testcase/{tag}")) != count:
             raise ValueError("inconsistent outcomes")
+    passed = sum(
+        not any(child.tag in {"failure", "error", "skipped"} for child in case) for case in cases
+    )
     return dict(tests=tests, passed=passed, failed=failed, skipped=skipped, errors=errors)
 
 
@@ -86,20 +95,25 @@ def run_suite(name: str) -> dict[str, object]:
             )
             try:
                 result["exit_code"] = proc.wait(timeout=TIMEOUT)
-            except subprocess.TimeoutExpired:
+            except BaseException:
                 # Keep the leader unreaped until escalation to prevent PGID reuse.
                 try:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGTERM)
                         time.sleep(1)
-                        os.killpg(proc.pid, signal.SIGKILL)
                 finally:
-                    proc.wait()
+                    try:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    finally:
+                        proc.wait()
                 raise
             counts = parse_report(report)
             result.update(counts)
             result["ok"] = (
-                proc.returncode == 0 and counts["tests"] > 0 and counts["passed"] == counts["tests"]
+                proc.returncode == 0
+                and counts["tests"] > 0
+                and not any(counts[key] for key in ("failed", "errors", "skipped"))
             )
     except subprocess.TimeoutExpired:
         result["reason"] = "timeout"
@@ -107,6 +121,10 @@ def run_suite(name: str) -> dict[str, object]:
         result["reason"] = "execution failed or invalid JUnit report"
     result["duration_seconds"] = round(time.monotonic() - start, 3)
     return result
+
+
+def _terminate(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -140,10 +158,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     results: list[dict[str, object]] = []
-    for name in plan:
-        results.append(run_suite(name))
-        if results[-1].get("reason") == "timeout":
-            break
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        for name in plan:
+            results.append(run_suite(name))
+            if results[-1].get("reason") == "timeout":
+                break
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     ok = bool(results) and all(item["ok"] for item in results)
     if args.json:
         print(json.dumps({"ok": ok, "suites": results}))

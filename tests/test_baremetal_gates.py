@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -171,6 +172,33 @@ def test_failure_and_teardown_error(tmp_path: Path) -> None:
     assert gates.parse_report(path) == dict(tests=1, passed=0, failed=1, errors=1, skipped=0)
 
 
+@pytest.mark.parametrize("failed", [0, 1])
+def test_real_teardown_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], failed: int
+) -> None:
+    monkeypatch.setattr(gates, "ROOT", tmp_path)
+    monkeypatch.setattr(gates, "SUITES", {"tiny": ("test_tiny.py",)})
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    (tmp_path / "test_tiny.py").write_text(f"""
+import pytest
+@pytest.fixture
+def resource():
+    yield
+    raise RuntimeError('teardown')
+
+def test_call(resource):
+    assert not {failed}
+
+def test_clean():
+    pass
+""")
+    # Run the actual pytest command and parse its temporary report before cleanup.
+    assert gates.main(["tiny", "--json"]) == 1
+    item = json.loads(capfd.readouterr().out)["suites"][0]
+    assert item["ok"] is False
+    assert (item["failed"], item["errors"], item["passed"]) == (failed, 1, 1)
+
+
 def test_oversized_report(tmp_path: Path) -> None:
     path = tmp_path / "report.xml"
     with path.open("wb") as file:
@@ -190,9 +218,28 @@ def test_timeout_stops_group_and_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(gates, "ROOT", tmp_path)
-    monkeypatch.setattr(gates, "TIMEOUT", 2)
     monkeypatch.setattr(gates, "SUITES", {"first": ("pytest.py",), "later": ("later.py",)})
     (tmp_path / "later.py").touch()
+    write_sleepers(tmp_path)
+    wait = subprocess.Popen[bytes].wait
+
+    def synchronized_wait(proc: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if timeout is not None:
+            assert timeout == gates.TIMEOUT
+            sleeper_pids(tmp_path)
+            timeout = 0.05
+        return wait(proc, timeout=timeout)
+
+    with patch.object(subprocess.Popen, "wait", synchronized_wait):
+        assert gates.main(["all", "--json"]) == 1
+    items = json.loads(capfd.readouterr().out)["suites"]
+    assert len(items) == 1 and items[0]["reason"] == "timeout"
+    assert not (tmp_path / "later").exists()
+    for pid in sleeper_pids(tmp_path):
+        assert_dead(pid)
+
+
+def write_sleepers(tmp_path: Path) -> None:
     (tmp_path / "pytest.py").write_text("""
 import os, signal, sys, time
 from pathlib import Path
@@ -200,21 +247,53 @@ if sys.argv[-1] == "later.py":
     Path("later").touch()
 elif os.fork() == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    Path("pid").write_text(str(os.getpid()))
+    Path("pending").write_text(f"{os.getppid()} {os.getpid()}")
+    Path("pending").rename("pid")
     time.sleep(30)
 else:
     time.sleep(30)
 """)
-    assert gates.main(["all", "--json"]) == 1
-    items = json.loads(capfd.readouterr().out)["suites"]
-    assert len(items) == 1 and items[0]["reason"] == "timeout"
-    assert not (tmp_path / "later").exists()
-    stat = Path("/proc") / (tmp_path / "pid").read_text() / "stat"
+
+
+def sleeper_pids(tmp_path: Path) -> tuple[int, int]:
+    path = tmp_path / "pid"
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, "sleepers not ready"
+        time.sleep(0.01)
+    leader, child = path.read_text().split()
+    return int(leader), int(child)
+
+
+def assert_dead(pid: int) -> None:
+    stat = Path("/proc") / str(pid) / "stat"
     for _ in range(100):
         try:
-            if stat.read_text().split()[2] == "Z":
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
                 return  # Dead, awaiting reaping by init.
         except FileNotFoundError:
             return
         time.sleep(0.01)
-    pytest.fail("grandchild survived timeout")
+    pytest.fail(f"process {pid} survived cleanup")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux procfs")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_interruption_stops_group(tmp_path: Path, sig: signal.Signals) -> None:
+    runner = tmp_path / "scripts/run_baremetal_gates.py"
+    runner.parent.mkdir()
+    runner.write_bytes((gates.ROOT / "scripts/run_baremetal_gates.py").read_bytes())
+    test_file = tmp_path / gates.SUITES["noble"][0]
+    test_file.parent.mkdir()
+    test_file.touch()
+    write_sleepers(tmp_path)
+    with subprocess.Popen([sys.executable, str(runner), "noble"]) as proc:
+        try:
+            pids = sleeper_pids(tmp_path)
+            proc.send_signal(sig)
+            assert proc.wait(timeout=10) in (-sig, 128 + sig)
+            for pid in pids:
+                assert_dead(pid)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
