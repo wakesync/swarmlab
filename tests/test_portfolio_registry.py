@@ -1760,3 +1760,28 @@ def test_credit_cutoffs_against_all_worker_subsets() -> None:
                 checked += 1
             counts[winner] += 1
     assert checked > 3000
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
+def test_credit_reaches_through_placed_minimums(length: int) -> None:
+    # After x fills its worker, y still competes with z: each minimum can
+    # shift from worker i to i + 1 even though its hill is at its maximum.
+    workers = [
+        WorkerCapability(f"w{i}", "x", frozenset({f"t{i - 1}", f"t{i}"}), 1, 0)
+        for i in range(length + 1)
+    ]
+    workers.append(WorkerCapability("wx", "x", frozenset({f"t{length}", "x"}), 1, 0))
+    hills = [
+        HillSpec(
+            f"m{i}", "p", "x", frozenset({f"t{i}"}), min_slots=1, max_slots=1, priority=100 - i
+        )
+        for i in range(length)
+    ]
+    hills += [
+        HillSpec("x", "p", "x", frozenset({"x"}), priority=50),
+        HillSpec("y", "p", "x", frozenset({"t-1"}), priority=5),
+        HillSpec("z", "p", "x", frozenset({f"t{length}"})),
+    ]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(9, 0), placement_strategy="pack")
+    assert plan.credit_grants == ("x", "y")
+    assert plan.credit_until == {"x": 1, "y": 2, "z": 2}
