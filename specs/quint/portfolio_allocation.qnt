@@ -1,7 +1,7 @@
 // covered_files: src/swarmlab/core/portfolio.py, tests/test_itf_portfolio.py
-// last_checked_digest: 602d091406a594028f145f03c66f7c4f7ca66006ac6ae368432b3f76f6b09233
+// last_checked_digest: 18d5b5cb2ac0be763d617ef1abbe22942cf3586e3af6040316a5252ba39879c8
 // One call of allocate_portfolio: a step picks any input of domain and stores
-// it with its plan. Calls share no state, so neither do steps.
+// it with its placement plan. Incoming credit is zero on every step.
 // Bounds: hills a and b, workers u and v, at most 2 new slots per hill, at
 // most 2 free slots per worker. domain lists four complete products (20406
 // rows, 20244 distinct inputs), not one product of all fields.
@@ -10,10 +10,9 @@
 // predicates behind a hill or worker state, other tag requirements, input
 // order, and reassignment chains over more than one hill. The Python tests
 // sample the last three, hibernation and wider inputs without this model.
-// inv_proportional is about one call and two hills that share workers and
-// tier. It says nothing about three hills: one on other workers can change
-// the shares. It says nothing across calls: with room for one slot per call,
-// the same hill can get that slot every time.
+// inv_proportional checks held-plus-new midpoints for two hills sharing
+// workers and tier. Credit groups, nonzero balances, dispatch outcomes,
+// persistence and fairness over multiple calls are outside this model.
 module portfolio_allocation {
   type Hill = {min: int, max: int, active: int, num: int, den: int, tier: str, state: str}
   type Worker = {hw: str, tags: Set[str], max: int, active: int, bps: int, sat: bool, state: str}
@@ -91,33 +90,19 @@ module portfolio_allocation {
   }
   pure def grants(x: Input, n: Cells, h: str, k: int, bug: str): Cells =
     range(0, k).foldl(n, (acc, _) => grant(x, acc, h, bug))
-  // One round of proportional filling with largest remainders.
+  // One feasible slot per round. Compare next midpoints divided by score,
+  // cancelling the common denominator. The leader wins an exact tie.
   pure def fill(x: Input, n: Cells, bug: str): Cells = {
     val lead = leader(x)
+    val last = other(lead)
     val wants = H.filter(h => runs(x, h) and count(n, h) < maxLeft(x, h)
       and tierRoom(x, n, h) > 0 and placeable(x, n, h))
-    pure def want(h: str): int = maxLeft(x, h) - count(n, h)
-    pure def tierWant(t: str): int = sum(wants.filter(h => x.hills.get(h).tier==t), want)
-    val near = W.filter(w => wants.exists(h => fits(x, h, w)))
-    val linked = wants.union(H.filter(h => near.exists(w => n.get((h, w)) > 0)))
-    val reach = sum(W.filter(w => linked.exists(h => fits(x, h, w))), w => free(x, w) - load(n, w))
-    val inference = least(x.f + x.o - count(n, "a") - count(n, "b"),
-      least(x.f - tierUsed(x, n, "frontier"), tierWant("frontier"))
-      + least(x.o - tierUsed(x, n, "oss"), tierWant("oss")) + tierWant("any"))
-    val budget = least(least(inference, reach), sum(wants, want))
-    val all_ = sum(wants, h => weight(x, h))
-    pure def base(h: str): int = budget*weight(x, h) / all_
-    pure def rest(h: str): int = budget*weight(x, h) % all_
-    val spare = budget - sum(wants, base)
-    // With two hills at most one slot is left over. Equal remainders go to
-    // the higher score, then to the lower hill id, which is the leader.
-    pure def share(h: str): int =
-      if (bug=="strict") (if (h==lead) want(h) else 0)
-      else base(h) + (if (spare > 0 and (rest(h) > rest(other(h))
-        or (rest(h)==rest(other(h)) and h==lead))) 1 else 0)
-    if (wants==Set() or budget <= 0) n
-    else [lead, other(lead)].foldl(n, (acc, h) =>
-      if (wants.contains(h)) grants(x, acc, h, least(share(h), want(h)), bug) else acc)
+    pure def key(h: str): int =
+      (2*(x.hills.get(h).active + count(n, h)) + 1)*weight(x, other(h))
+    if (wants==Set()) n
+    else if (wants.contains(lead) and (bug=="strict" or not(wants.contains(last))
+      or key(lead) <= key(last))) grant(x, n, lead, bug)
+    else grant(x, n, last, bug)
   }
   pure def isCapped(x: Input, n: Cells): bool = H.exists(h => runs(x, h)
     and count(n, h) < maxLeft(x, h) and tierRoom(x, n, h) <= 0 and placeable(x, n, h))
@@ -276,15 +261,17 @@ module portfolio_allocation {
   }
   pure def exhausted(i: Input, n: Cells): bool = H.forall(h => open(i, n, h) implies
     not(inferenceOK(i, more(n, h)) and computeOK(i, more(n, h))))
-  // Hills that compete for the same tier and workers: one below its maximum
-  // is less than one slot short of its score share of the extra slots.
+  // No exchange can improve midpoint order. A held slot or a minimum is
+  // not transferable, nor can a full hill claim another slot.
   pure def proportional(i: Input, n: Cells): bool = {
-    val extra = H.mapBy(h => count(n, h) - minLeft(i, h))
     val same = i.hills.get("a").tier==i.hills.get("b").tier
       and W.forall(w => fits(i, "a", w)==fits(i, "b", w))
-    (same and H.forall(h => runs(i, h) and extra.get(h) >= 0)) implies
-      H.forall(h => open(i, n, h) implies
-        (extra.get(h) + 1)*sum(H, g => weight(i, g)) > sum(H, g => extra.get(g))*weight(i, h))
+    pure def held(h: str): int = i.hills.get(h).active + count(n, h)
+    (same and H.forall(h => runs(i, h))) implies H.forall(h => {
+      val g = other(h)
+      (open(i, n, h) and count(n, g) > minLeft(i, g)) implies
+        (2*held(h) + 1)*weight(i, g) >= (2*held(g) - 1)*weight(i, h)
+    })
   }
   // No slot sits on a worker while a better one for its hill has room.
   pure def placed(i: Input, n: Cells): bool = tuples(H, W).forall(((h, w)) => {
