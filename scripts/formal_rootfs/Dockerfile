@@ -105,6 +105,7 @@ RUN groupadd -g 1000 agent && useradd -m -u 1000 -g 1000 -s /bin/bash agent && m
     && chown -R 1000:1000 .
 
 COPY guest.env /etc/swarmlab-guest.env
+RUN [ -e /usr/bin/python3 ] || ln -s /usr/local/bin/python3 /usr/bin/python3
 COPY toolchain_lock.json /etc/swarmlab-formal-toolchain.json
 COPY --chmod=0755 swarm-guest-init /sbin/swarm-guest-init
 COPY --chmod=0755 swarm_vsock_agent.py /usr/local/bin/swarm-vsock-agent
