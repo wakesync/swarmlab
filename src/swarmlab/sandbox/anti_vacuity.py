@@ -2011,17 +2011,51 @@ class _RustView:
         return f"{digest}\n{self._source_digests.digest(start, end)}"
 
 
+_CLOCK_EDGE = re.compile(r"[(){}\[\],]")
+
+
+def _clock_call_end(code: str, pos: int) -> int:
+    """End of the call whose arguments start at ``pos``, or of an unclosed fragment."""
+    depth = 1
+    for edge in _CLOCK_EDGE.finditer(code, pos):
+        depth += (edge[0] in _MATCH_CLOSE) - (edge[0] in _CLOSERS)
+        if not depth:
+            return edge.end()
+    return len(code)
+
+
 def _clock_prefixes(code: str) -> Counter[str]:
-    """Screen edited lines even when a diff fragment lacks enclosing scopes."""
+    """Screen edited lines even when a diff fragment lacks enclosing scopes.
+
+    Like ``_ClockView``, key each clock by its enclosing headers and its own
+    argument. A comma whose opening parenthesis is not on the line stays strict.
+    """
     prefixes: Counter[str] = Counter()
     for line in _CLOCK_HINT.sub("", code).split("\n"):
         # Ignore unrelated trailing tuple fields and preceding statements.
-        for statement in line.split(";"):
-            end = 0
+        for part in line.split(";"):
+            statement = part.strip()
+            digests = _RangeDigests(statement)
+            headers, start, pos = "", 0, 0
+            stack: list[tuple[str, str, int]] = []
             for match in _CLOCKS.finditer(statement):
-                end = match.end()
-            if end:
-                prefixes[statement[:end].strip()] += 1
+                if match.start() < pos:
+                    continue  # Already pinned as part of a billing call.
+                for edge in _CLOCK_EDGE.finditer(statement, pos, match.start()):
+                    if edge[0] in _MATCH_CLOSE:
+                        stack.append((edge[0], headers, start))
+                        header = digests.digest(start, edge.end())
+                        headers = hashlib.sha256(f"{headers}\0{header}".encode("ascii")).hexdigest()
+                        start = _next_nonspace(statement, edge.end())
+                    elif edge[0] == ",":
+                        if stack and stack[-1][0] == "(":
+                            start = _next_nonspace(statement, edge.end())
+                    elif stack:
+                        _, headers, start = stack.pop()
+                pos, end = match.start(), match.end()
+                if match[0].startswith("bill") and match[0].endswith("("):
+                    pos = end = _clock_call_end(statement, end)
+                prefixes[f"{headers}\n{digests.digest(start, end)}"] += 1
     return prefixes
 
 

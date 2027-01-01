@@ -52,6 +52,7 @@ from swarmlab.sandbox.anti_vacuity import (
     _MAX_LEAN_SHEBANG_LINES,
     _MAX_RUST_DELIMITER_DEPTH,
     AntiVacuityConfig,
+    _clock_prefixes,
     _clock_sites,
     _external_mods,
     _has_bodyless_fn,
@@ -1851,6 +1852,55 @@ def test_fp2_clock_context_cannot_be_wrapped(
     assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_VACUOUS
     receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
     assert receipt.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "allowed"),
+    [
+        ("report(1, Instant::now());", "report(2, Instant::now());", True),
+        ("report(1, Instant::now());", "report(size(2, 3), Instant::now());", True),
+        ("report(1, wrap(2, Instant::now()));", "report(3, wrap(4, Instant::now()));", True),
+        ("report(1, bill::enter(1));", "report(2, bill::enter(1));", True),
+        ("report(1, Instant::now());", "report(1, || Instant::now());", False),
+        ("report(1, Instant::now());", "report(2, || Instant::now());", False),
+        ("report(1, Instant::now());", "report(1, bill::enter(2));", False),
+        ("report(1, Instant::now());", "report(1, loop { break Instant::now() });", False),
+        ("report(1, Instant::now());", "report(1, if ok { Instant::now() } else { t });", False),
+        ("report(1, Instant::now());", "report(1, retry(2, Instant::now()));", False),
+        ("report(1, Instant::now());", "for _ in 0..2 { report(1, Instant::now()); }", False),
+        ("report(1, Instant::now());", "if ok { report(1, Instant::now()); }", False),
+        ("report(1, Instant::now());", "let t = Instant::now(); report(1, t);", False),
+        ("report(1, Instant::now());", "report(Instant::now(), Instant::now());", False),
+        # A clock in an earlier argument keeps its own check.
+        ("report(Instant::now(), t.elapsed());", "report(|| Instant::now(), t.elapsed());", False),
+        ("report(1, bill::enter(1));", "report(1, bill::enter(2));", False),
+        ("report(1, bill::enter(f(1, 2)));", "report(1, bill::enter(f(3, 2)));", False),
+        ("bill::start(1, options.bill);", "bill::start(2, options.bill);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, true);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, !options.bill);", False),
+        ("bill::start(1, options.bill);", "bill::start(1, options.bill || true);", False),
+    ],
+)
+def test_clock_sibling_arguments(old: str, new: str, allowed: bool) -> None:
+    name = "verifier/src/main.rs"
+    before = f"fn main() {{\n    {old}\n}}\n"
+    after = f"fn main() {{\n    {new}\n}}\n"
+    diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    assert fp2_rust_policy_preserved(FP2_INDEX, name, before, after) == allowed
+    assert check_static_anti_vacuity(diff, policy).ok == allowed
+
+
+@pytest.mark.parametrize("unit", ["Instant::now() + ", "f(1, Instant::now(), ", "bill::enter("])
+def test_clock_prefix_growth(unit: str) -> None:
+    def scan(n: int) -> None:
+        assert _clock_prefixes(unit * n)
+
+    assert_scales(lambda: scan(500), lambda: scan(4000), ratio=20)
 
 
 @pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
