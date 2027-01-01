@@ -256,7 +256,7 @@ def check_content(name: str, document: Json, candidate: str, key_id: str) -> Jso
         f"{name}: not a sealed run",
     )
     _need(
-        not any("hostile" in key for key in (*envelope, *run)),
+        not any("hostile" in key.lower() for key in (*document, *envelope, *run)),
         f"{name}: hostile replay fields do not fit the {EVIDENCE_TIER} tier",
     )
     observed = observe_verifier_output(
@@ -309,12 +309,23 @@ def check_speedups(benches: Mapping[str, Json]) -> None:
     _need(f"{unpaired:.4f}" == UNPAIRED_SPEEDUP, "the unpaired speedup is wrong")
 
 
+# The signed host, worker and run names are withheld, so the report must say what that costs.
+WITHHELD_SIGNATURE_CAVEATS = (
+    "**No signature that a reader can check.** The envelopes are signed, "
+    "but these copies lack names that the signatures cover.",
+    "The host name, worker instance and run name were removed. "
+    "Those names are part of the signed bytes, "
+    "so **a reader cannot verify the signatures from these copies**.",
+)
+
+
 def check_fp2_report(text: str) -> None:
-    """The report must state the recomputed speedups and the evidence tier."""
+    """The report must state the speedups, the evidence tier and the signature limits."""
     for phrase in (
         f"multiply to {PAIRED_SPEEDUP}x",
         f"a factor of {UNPAIRED_SPEEDUP}",
         f"**Evidence tier: `{EVIDENCE_TIER}`.**",
+        *WITHHELD_SIGNATURE_CAVEATS,
     ):
         _need(phrase in text, f"{FP2_REPORT}: missing statement: {phrase}")
 

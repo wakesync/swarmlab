@@ -211,6 +211,22 @@ def test_altered_content_is_refused_without_signatures(
         verifier.verify(tree)
 
 
+@pytest.mark.parametrize("key", ["hostile_attestations", "Hostile_Attestations", "surfaceCHostile"])
+@pytest.mark.parametrize("level", ["document", "envelope", "runner"])
+def test_hostile_fields_are_refused_at_every_level(tree: Path, level: str, key: str) -> None:
+    path = tree / "fp2-envelopes" / "06-candidate-3b99d116.json"
+    document = json.loads(path.read_text())
+    levels = {
+        "document": document,
+        "envelope": document["envelope"],
+        "runner": document["envelope"]["runner"],
+    }
+    levels[level][key] = []
+    path.write_text(json.dumps(document))
+    with pytest.raises(verifier.ReceiptError, match="hostile replay fields"):
+        verifier.verify(tree)
+
+
 def test_missing_envelope_is_refused(tree: Path) -> None:
     (tree / "fp2-envelopes" / "06b-candidate-a9740a9c.json").unlink()
     with pytest.raises(verifier.ReceiptError, match="unexpected envelope files"):
@@ -275,6 +291,15 @@ def test_fp2_report_must_state_speedups_and_tier(tree: Path, old: str, new: str)
     path.write_text(text.replace(old, new), encoding="utf-8")
     with pytest.raises(verifier.ReceiptError, match="missing statement"):
         verifier.verify(tree)
+
+
+@pytest.mark.parametrize("caveat", verifier.WITHHELD_SIGNATURE_CAVEATS)
+def test_fp2_report_must_disclose_withheld_signatures(caveat: str) -> None:
+    text = (verifier.RECEIPTS / verifier.FP2_REPORT).read_text(encoding="utf-8")
+    verifier.check_fp2_report(text)
+    assert text.count(caveat) == 1
+    with pytest.raises(verifier.ReceiptError, match="missing statement"):
+        verifier.check_fp2_report(text.replace(caveat, ""))
 
 
 @pytest.mark.parametrize(
