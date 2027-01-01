@@ -1,8 +1,8 @@
-"""Audit closed Phase 1 directories, not Witness signatures or experimental provenance.
+"""Audit closed Phase 1 directories. By default scores are unverified telemetry.
 
-The input holds no receipts, so every score here is unverified telemetry, whatever
-evidence level it states. The verdict is INCONCLUSIVE or REFUSED, never a verified win
-or tie. If the records agree and the tests below pass, telemetry_outcome says
+With independent receipt pins and Witness keys, also validate each arm's private
+receipts.jsonl before upgrading a telemetry outcome. This does not authenticate
+experimental provenance. If records agree and the tests below pass, telemetry_outcome says
 UNVERIFIED_WIN or UNVERIFIED_TIE. In this text a win or TIE means only that outcome.
 A leg without a recorded evidence level or acceptance has no score.
 
@@ -148,7 +148,7 @@ import sqlite3
 import stat
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from decimal import Decimal
@@ -157,7 +157,15 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Never, cast
 
+from swarmlab.contracts import (
+    EvidenceLevel,
+    Verdict,
+    VerificationReceipt,
+    receipt_id_matches_content,
+)
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.invariants import TrustedPubkeys
+from swarmlab.contracts.models import receipt_evidence_supported
 from swarmlab.contracts.open_weight import is_closed_model
 from swarmlab.contracts.telemetry_stream import UNTRACKED, StreamCheck
 from swarmlab.rsi import _bounded
@@ -218,10 +226,12 @@ PUBLIC_NAMES = {
     "verified_pass_rate": "unverified_pass_rate",
     "best_verified_s": "best_unverified_s",
 }
-NOTE = (
+TELEMETRY_NOTE = (
     "All scores are unverified telemetry, whatever evidence level they state. This audit reads no receipts, so its verdict is never a verified win or tie. "
     "telemetry_outcome UNVERIFIED_WIN means unsigned records agree and both paired tests passed. A win or TIE below means only that outcome. "
     "No Witness signatures checked. Router deltas include other traffic; cost uses leg spend. "
+)
+COMMON_NOTE = (
     "Each delta is positive for improvement. C vs control divides the gain by C router dollars. "
     "Model identifiers are SHA-256 fingerprints, not names. Free-text verdict_detail is unchecked. "
     "A win or TIE requires both served_model and provider_model to name one identical model on every llm.turn (including escalation) and turns for every paid leg. "
@@ -236,6 +246,7 @@ NOTE = (
     "UNVERIFIED_TIE describes the observed scores and cost areas only; it does not show that the arms are equivalent. "
     "Fleet totals allow 1e-7 USD rounding error."
 )
+NOTE = TELEMETRY_NOTE + COMMON_NOTE
 RULE = (
     "UNVERIFIED_WIN and UNVERIFIED_TIE both require clear, identical model evidence as described in scope. "
     "C needs a better mean best score and one-sided sign-flip p <= 1/40 on direction-adjusted cost AUPC against each control (Bonferroni 5%). "
@@ -1425,6 +1436,72 @@ def _differences(reference: Any, score: Any, usd: Any, up: bool) -> Row:
     )
 
 
+type ReceiptPins = Mapping[tuple[str, str], str]
+
+
+def _verify_scores(
+    data: bytes,
+    run: str,
+    events: list[Row],
+    config: Row,
+    pins: ReceiptPins,
+    keys: TrustedPubkeys,
+    seen: set[str],
+) -> None:
+    """Require one independently pinned primary per scored Fleet attempt.
+
+    The Witness signs a replay, not the coordinator's attempt ID or arm assignment.
+    A pin from outside the export binds those fields. Never certify a multi-replay
+    median from just the primary, or an anonymous compact score.
+    """
+    _require(data.endswith(b"\n") and data.count(b"\n") <= MAX_ROWS)
+    receipts: dict[str, VerificationReceipt] = {}
+    for line in data.splitlines():
+        _require(len(line) <= 1024 * 1024)
+        wire = _parse(line)
+        receipt = VerificationReceipt.model_validate_json(line, strict=True)
+        aid = receipt.attempt_id
+        _require(aid not in receipts and receipt.receipt_id == pins[run, aid])
+        _require(receipt_id_matches_content(receipt))
+        _require(
+            receipt.problem_id == config["problem_id"]
+            and receipt.replayed_from_base_sha == config["base_sha"]
+        )
+        _require(receipt.verdict is Verdict.PASS and receipt.security_acceptance)
+        _require(receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE)
+        _require(_number(wire["metric_value"]) == Fraction(str(receipt.metric_value)))
+        _require(receipt_evidence_supported(receipt, trusted_pubkeys=keys, require_signed=True))
+        token = "signature:" + _text(receipt.signature_hex)
+        _require(token not in seen)
+        seen.add(token)
+        receipts[aid] = receipt
+    oracles = {
+        e["payload"]["attempt_id"]: e["payload"] for e in events if e["kind"] == "oracle.verdict"
+    }
+    for event in events:
+        if event["kind"] != "leg.completed":
+            continue
+        leg = event["payload"]
+        if leg.get("attempt_id") is None:
+            _require(leg["stop_reason"] != "verified" and not leg["promoted"])
+            continue
+        aid = leg["attempt_id"]
+        oracle = oracles[aid]
+        receipt = receipts.pop(aid)
+        metric = Fraction(str(receipt.metric_value))
+        _require(oracle["receipt_id"] == receipt.receipt_id and oracle["verdict"] == "pass")
+        _require(oracle["security_acceptance"] is True and _count(oracle["evidence_level"]) == 4)
+        _require(leg["stop_reason"] == "submitted" and oracle.get("run_id", run) == run)
+        _require(oracle["replicates"] == 1 and config.get("min_witness_replicates", 1) == 1)
+        _require(_number(oracle["metric_value"]) == metric == _number(leg["metric"]))
+        _require(leg.get("receipt_id", receipt.receipt_id) == receipt.receipt_id)
+        _require(
+            leg.get("verdict", "pass") == "pass" and leg.get("security_acceptance", True) is True
+        )
+        _require(_count(leg.get("evidence_level", 4)) == 4 and leg.get("verified", True) is True)
+    _require(not receipts)
+
+
 def _block(
     root: Path,
     index: int,
@@ -1437,6 +1514,8 @@ def _block(
     context: Row,
     disagreements: set[str],
     untracked: set[str],
+    receipt_pins: ReceiptPins | None,
+    trusted_pubkeys: TrustedPubkeys | None,
 ) -> list[Row]:
     block: list[Row] = []
     context.update(block=index, arm=None, file="report.json")
@@ -1470,7 +1549,10 @@ def _block(
             )
             seen.add(run)
             events = _events(fd, run, context, local, untracked)
-        event_file = context["file"]
+            event_file = context["file"]
+            context["file"] = "receipts.jsonl"
+            receipts = _read(fd, "receipts.jsonl") if receipt_pins is not None else None
+            context["file"] = event_file
         # Detect time-shifted copies of a whole block. Do not reject a single
         # repeated result, which can be common for short deterministic runs.
         relative.update(name.encode())
@@ -1495,6 +1577,11 @@ def _block(
             seen.add(fingerprint)
         context["file"] = "conditions"
         config = _conditions(status, meta, events, context)
+        if receipt_pins is not None and trusted_pubkeys is not None:
+            context["file"] = "receipts.jsonl"
+            _verify_scores(
+                receipts or b"", run, events, config, receipt_pins, trusted_pubkeys, seen
+            )
         configs.append(config)
         _require(
             config.get("direction", "maximize" if up else "minimize")
@@ -1697,7 +1784,9 @@ def _public(result: Row) -> Row:
     # Never expose raw reasons, niche identifiers, paths, models or exception text.
     for block in result["blocks"]:
         for arm in block:
-            for name, public in PUBLIC_NAMES.items():
+            for name, public in (
+                PUBLIC_NAMES.items() if result["score_evidence"] == SCORE_EVIDENCE else ()
+            ):
                 arm[public] = arm.pop(name)
             for point in arm["curve"]:
                 del point["stop_reason"], point["result_niche_key"]
@@ -1710,14 +1799,21 @@ def audit(
     direction: str,
     target: str | None = None,
     allow_unmatched: bool = False,
+    receipt_pins: ReceiptPins | None = None,
+    trusted_pubkeys: TrustedPubkeys | None = None,
 ) -> Row:
-    """Return deterministic, path-free JSON data. Fractions are rational strings."""
+    """Supply both trusted Witness keys and independent (fleet run, attempt) to
+    receipt ID pins for verified verdicts. Never derive pins from the audit input.
+    Each arm needs receipts.jsonl with one VerificationReceipt per submitted leg.
+    """
     label: Row = dict(score_evidence=SCORE_EVIDENCE, telemetry_outcome=None)
     result: Row = dict(verdict="REFUSED", **label, scope=NOTE, rule=RULE, blocks=[])
     context: Row = dict(file="arguments")
     disagreements: set[str] = set()
     try:
         _require(1 <= len(roots) <= 24 and direction in ("minimize", "maximize"))
+        _require((receipt_pins is None) == (trusted_pubkeys is None))
+        _require(not isinstance(trusted_pubkeys, str))
         up = direction == "maximize"
         score = _decimal(target) if target is not None else None
         configs: list[Row] = []
@@ -1740,6 +1836,8 @@ def audit(
                 context,
                 disagreements,
                 untracked,
+                receipt_pins,
+                trusted_pubkeys,
             )
             episodes += sum(arm["episodes_completed"] for arm in block)
             _require(episodes <= MAX_ROWS)
@@ -1788,6 +1886,19 @@ def audit(
                         for a, b in itertools.combinations(block, 2)
                     ):
                         result["telemetry_outcome"] = "UNVERIFIED_TIE"
+        if receipt_pins is not None:
+            _require(len(receipt_pins) == sum(arm["verified"] for arm in arms))
+            result["score_evidence"] = "verified_receipts"
+            result["scope"] = (
+                "Scores checked against pinned signed Witness receipts. Costs, model identity, "
+                "promotions and experimental conditions remain telemetry. Router deltas include other traffic. "
+                + COMMON_NOTE
+            )
+            if result["telemetry_outcome"]:
+                result["verdict"] = {
+                    "UNVERIFIED_WIN": "VERIFIED_WIN",
+                    "UNVERIFIED_TIE": "VERIFIED_TIE",
+                }[result["telemetry_outcome"]]
         return _public(result)
     except (
         ValueError,
@@ -1813,6 +1924,11 @@ def audit(
 def emit(out: Path, result: Row) -> None:
     """Publish both formats without replacing any existing file."""
     text = canonical(result)
+    evidence = (
+        "unverified telemetry"
+        if result["score_evidence"] == SCORE_EVIDENCE
+        else "verified receipts"
+    )
     lines: list[str] = []
     for name in ARMS[:2]:
         t = result.get("comparisons", {}).get(name)
@@ -1822,15 +1938,19 @@ def emit(out: Path, result: Row) -> None:
             )
         else:
             lines.append(
-                f"- C vs {name} (unverified telemetry): {t['wins']} wins, {t['losses']} losses, {t['ties']} ties, sign-flip p={t['sign_flip_p']}, mean best gain {t['mean_best_gain']}."
+                f"- C vs {name} ({evidence}): {t['wins']} wins, {t['losses']} losses, {t['ties']} ties, sign-flip p={t['sign_flip_p']}, mean best gain {t['mean_best_gain']}."
             )
     markdown = (
         "# Phase 1 audit: "
         + result["verdict"]
-        + "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
+        + (
+            "\n\n**Scores are unverified telemetry, not Witness evidence.** Telemetry outcome: "
+            if result["score_evidence"] == SCORE_EVIDENCE
+            else "\n\n**Scores backed by signed Witness receipts.** Telemetry outcome: "
+        )
         + (result["telemetry_outcome"] or "none")
         + ".\n\n"
-        + NOTE
+        + result["scope"]
         + "\n\n"
         + RULE
         + "\n\n"
