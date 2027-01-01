@@ -174,7 +174,7 @@ def test_ticket_round_trip(tmp_path: Path, ending: str) -> None:
 
 def test_unknown(tmp_path: Path) -> None:
     run = subprocess.run(
-        [sys.executable, "-I", "-m", "swarmlab.rlvr.gym_verify", "gym-" + "0" * 64],
+        [sys.executable, "-B", "-I", "-m", "swarmlab.rlvr.gym_verify", "gym-" + "0" * 64],
         cwd=tmp_path,
         capture_output=True,
         timeout=30,
