@@ -1,0 +1,39 @@
+{
+  "candidate": "baseline",
+  "command": "python3 -B scripts/bench_fp2_verifier.py --profile verifier-indexer --reps 5 --warmup 1 --json",
+  "envelope": {
+    "base_sha": "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf",
+    "envelope_signature_hex": "95d4760f2dc069d838a7ff72db5ddf416bcc86639260c0f9806dea8c62759058f1a794da268b152e0cdd6f6c30a7e2b69f39ecf6ad225bb983cee14f6076d206",
+    "environment_digest": "b3021e04444d872531446f6c6efdf090af83b4526ba3218a4bb1615de4e76120",
+    "mirror_tree_sha256": "5d716d7a59e76651cfa4c9307e8718ecfee34b7706e7948c3ffa89cdb8d274a4",
+    "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "problem_id": "fp2-verifier-indexer-cpu",
+    "request_nonce": "7fddad059e6c9489a590f8bf3f72e30b",
+    "runner": {
+      "exit_code": 0,
+      "firecracker_rc": 0,
+      "guest_uid": 1000,
+      "network_interfaces": 0,
+      "network_mode": "none",
+      "rootfs_read_only": true,
+      "stderr": "",
+      "stdout": "{\"fp2_schema\":1,\"bench_reps\":5,\"pinned\":1,\"j1_cpus\":1,\"j8_cpus\":1,\"alike_ok\":0,\"corpus_cases\":3,\"honest_verified\":3,\"differential_identical\":3,\"peak_rss_kib\":861356,\"build_wall_s\":115.708425874,\"altered_rejected\":374,\"verify_wall_s\":2.10272765399975,\"verify_wall_min_s\":2.1009506269999747,\"verify_wall_max_s\":2.103204168000218,\"verifier_batch_wall_s\":2.10272765399975,\"compile_circuit_wall_s\":2.7421656950000397}\n",
+      "timed_out": false
+    },
+    "security_acceptance": true,
+    "signature_hex": "537c09da81e6fa4fb48d1f03ca30abab1b019ffbd196dbc4825f976893aaff4acecfb4149eea546255806e537e8e5294c9080c3ccbfe4137b8040bf3400b850b",
+    "signed_metric_value": 2.10272765399975,
+    "verify_cmd_sha256": "08530406ac280c7811a655f142fa18a8a0d47c439a2803958dfb10829b844bee"
+  },
+  "finished": "2026-12-29T12:07:36.610436+00:00",
+  "key_id": "node-03-a",
+  "node_alias": "node-03",
+  "schema": "swarmlab.redacted-witness-envelope.v1",
+  "started": "2026-12-29T11:57:54.829242+00:00",
+  "withheld": [
+    "host name",
+    "worker instance",
+    "run"
+  ],
+  "worker_commit": "0f23fa8687436314aa500b974629fafd59163cd9"
+}

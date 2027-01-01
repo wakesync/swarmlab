@@ -1,0 +1,39 @@
+{
+  "candidate": "2b6e55cd",
+  "command": "python3 -B scripts/bench_fp2_verifier.py --profile verifier-indexer --reps 5 --warmup 1 --json",
+  "envelope": {
+    "base_sha": "12e02cc2c09834385fe202cb0fd27a4ec8ac4adf",
+    "envelope_signature_hex": "45e59217bdc71b500d47a3f2a927292354214e1eb8c2d51f33082172fac9edde132f62004f892923ddb871eca8df6b26bd74b76ad14f141f9af38f2d2a458a01",
+    "environment_digest": "b3021e04444d872531446f6c6efdf090af83b4526ba3218a4bb1615de4e76120",
+    "mirror_tree_sha256": "5d716d7a59e76651cfa4c9307e8718ecfee34b7706e7948c3ffa89cdb8d274a4",
+    "patch_sha256": "db6cc2558a5f80812564a0e584af1a1c40f766e96ee29b5ba3b66b2396bbec99",
+    "problem_id": "fp2-verifier-indexer-cpu",
+    "request_nonce": "35feb7fa7ca752577a2b5c55e390cf98",
+    "runner": {
+      "exit_code": 0,
+      "firecracker_rc": 0,
+      "guest_uid": 1000,
+      "network_interfaces": 0,
+      "network_mode": "none",
+      "rootfs_read_only": true,
+      "stderr": "",
+      "stdout": "{\"fp2_schema\":1,\"bench_reps\":5,\"pinned\":1,\"j1_cpus\":1,\"j8_cpus\":1,\"alike_ok\":0,\"corpus_cases\":3,\"honest_verified\":3,\"differential_identical\":3,\"peak_rss_kib\":861528,\"build_wall_s\":118.893755118,\"altered_rejected\":374,\"verify_wall_s\":1.4437770239997008,\"verify_wall_min_s\":1.4426481169997487,\"verify_wall_max_s\":1.4495096089997332,\"verifier_batch_wall_s\":1.4437770239997008,\"compile_circuit_wall_s\":2.6347351699998853}\n",
+      "timed_out": false
+    },
+    "security_acceptance": true,
+    "signature_hex": "cf0e1c980c8f4a2e8557bff8f4438e03610811dce47fd8d4a9685f7a71bb84b52c19f8c402317f96f23a4b7f529db5d0af05930abbabe95a536949ec90398501",
+    "signed_metric_value": 1.4437770239997008,
+    "verify_cmd_sha256": "08530406ac280c7811a655f142fa18a8a0d47c439a2803958dfb10829b844bee"
+  },
+  "finished": "2026-12-31T19:58:08.957986+00:00",
+  "key_id": "node-03-b",
+  "node_alias": "node-03",
+  "schema": "swarmlab.redacted-witness-envelope.v1",
+  "started": "2026-12-31T19:46:49.537039+00:00",
+  "withheld": [
+    "host name",
+    "worker instance",
+    "run"
+  ],
+  "worker_commit": "178fbfa0ae75ef300ad83e58e36027c718317817"
+}
