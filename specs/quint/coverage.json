@@ -16,6 +16,7 @@
     "src/swarmlab/sandbox/thin_storage.py"
   ],
   "durable_recovery": [
+    "src/swarmlab/cluster/recovery_bundle.py",
     "src/swarmlab/cluster/resume.py",
     "src/swarmlab/core/durable_recovery.py"
   ],
@@ -30,11 +31,15 @@
     "src/swarmlab/core/firecracker_thin_handoff.py",
     "src/swarmlab/core/thin_storage.py",
     "src/swarmlab/sandbox/firecracker.py",
+    "src/swarmlab/sandbox/hibernation_adapter.py",
     "src/swarmlab/sandbox/thin_storage.py"
   ],
   "fleet_runner_lifecycle": [
     "src/swarmlab/cluster/fleet_runner.py",
-    "src/swarmlab/core/fleet_runner.py"
+    "src/swarmlab/cluster/witness_admission.py",
+    "src/swarmlab/contracts/ledger_db.py",
+    "src/swarmlab/core/fleet_runner.py",
+    "src/swarmlab/harness/live_agent.py"
   ],
   "gateway_lease_lifecycle": [
     "src/swarmlab/cluster/gateway_lease.py",
@@ -72,7 +77,8 @@
   "multi_host_witness_quorum": [
     "src/swarmlab/cluster/witness_admission.py",
     "src/swarmlab/cluster/witness_quorum_audit.py",
-    "src/swarmlab/core/multi_host_witness_quorum.py"
+    "src/swarmlab/core/multi_host_witness_quorum.py",
+    "src/swarmlab/mcp/witness.py"
   ],
   "relay_lineage": [
     "src/swarmlab/core/relay.py",

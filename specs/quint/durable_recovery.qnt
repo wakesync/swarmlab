@@ -1,5 +1,5 @@
-// covered_files: src/swarmlab/core/durable_recovery.py, src/swarmlab/cluster/resume.py
-// last_checked_digest: 3b193d768f9fc88e167a5e56cfc58c8968ff9c090b057570ef5d89b4ea8e6462
+// covered_files: src/swarmlab/core/durable_recovery.py, src/swarmlab/cluster/resume.py, src/swarmlab/cluster/recovery_bundle.py
+// last_checked_digest: ea4b61ea279d6c8fb57adc39214d9d9e9cb17c9b687a523672d2aa6f2d37c547
 // The offline round journal (RoundJournal) and its private checkpoint bundles. Only
 // "swarmlab resume" and "verify --bundle" use them. No live fleet run does.
 // Two agents. An accepted request appends to the log and folds the same event into the

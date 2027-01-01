@@ -1572,3 +1572,11 @@ def test_empty_python_version_bypasses_warm_sidecar_cache(tmp_path: Path) -> Non
         assert len(warm_rows) == 1
         assert run("")["cache_hit"] is False
         assert db.execute(query).fetchall() == warm_rows
+
+
+def test_test_and_quint_targets_track_specs_and_problems() -> None:
+    package = (SIDECAR_DIR / "PACKAGE.ts").read_text()
+    sources = package.split("const test = S.Filegroup({", 1)[1].split("});", 1)[0]
+    assert 'S.glob("//specs/**")' in sources
+    assert 'S.glob("//problems/**")' in sources
+    assert "quint: test" in package.split("targets:", 1)[1]

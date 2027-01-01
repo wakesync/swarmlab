@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -318,6 +319,60 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {SRPS_RSI} inv_earlier_regression_sticky step=buggyStickyHoldStep seed=35 exit=1",
         f"PASS counterexample {SRPS_RSI} inv_retired_artifacts_excluded step=buggyRetiredBaselineStep seed=35 exit=1",
     }
+
+
+def test_critical_drift_inputs_are_pinned() -> None:
+    # Independent floors catch coordinated pruning of the manifest and model headers.
+    coverage = json.loads((SPECS / "coverage.json").read_text())
+    required = {
+        "durable_recovery": {
+            "src/swarmlab/cluster/recovery_bundle.py",
+            "src/swarmlab/cluster/resume.py",
+            "src/swarmlab/core/durable_recovery.py",
+        },
+        "firecracker_thin_handoff": {
+            "src/swarmlab/cluster/worker_daemon.py",
+            "src/swarmlab/core/firecracker_thin_handoff.py",
+            "src/swarmlab/core/thin_storage.py",
+            "src/swarmlab/sandbox/firecracker.py",
+            "src/swarmlab/sandbox/hibernation_adapter.py",
+            "src/swarmlab/sandbox/thin_storage.py",
+        },
+        "fleet_runner_lifecycle": {
+            "src/swarmlab/cluster/fleet_runner.py",
+            "src/swarmlab/cluster/witness_admission.py",
+            "src/swarmlab/contracts/ledger_db.py",
+            "src/swarmlab/core/fleet_runner.py",
+            "src/swarmlab/harness/live_agent.py",
+        },
+        "gateway_lease_lifecycle": {
+            "src/swarmlab/cluster/gateway_lease.py",
+            "src/swarmlab/core/gateway_lease.py",
+        },
+        "jobticket_lifecycle": {
+            "src/swarmlab/cluster/redemption.py",
+            "src/swarmlab/cluster/ticket_issuer.py",
+            "src/swarmlab/cluster/worker_ticket.py",
+            "src/swarmlab/core/jobticket.py",
+            "tests/test_itf_jobticket.py",
+        },
+        "multi_host_witness_quorum": {
+            "src/swarmlab/cluster/witness_admission.py",
+            "src/swarmlab/cluster/witness_quorum_audit.py",
+            "src/swarmlab/core/multi_host_witness_quorum.py",
+            "src/swarmlab/mcp/witness.py",
+        },
+        "relay_lineage": {
+            "src/swarmlab/core/relay.py",
+            "tests/test_relay_itf.py",
+        },
+        "rlvr_session_lifecycle": {
+            "src/swarmlab/core/rlvr_session.py",
+            "src/swarmlab/rlvr/env_server.py",
+        },
+    }
+    for model, paths in required.items():
+        assert paths <= set(coverage[model]), model
 
 
 def test_drift_rejects_changed_source(tmp_path: Path) -> None:
