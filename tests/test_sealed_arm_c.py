@@ -1,3 +1,4 @@
+from collections import deque
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -242,12 +243,14 @@ def test_decode_limits(monkeypatch: pytest.MonkeyPatch) -> None:
         match(m, [*b, spare], d)
 
 
-def test_nonfinite_bridge() -> None:
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_bridge(number: float) -> None:
     m, b, d = inputs()
     spare = draw(40, model="deepseek-r1")
-    spare["messages"][-1]["content"] = {"bad": float("nan")}
+    spare["extra"] = {"bad": number}
     assert match(m, [*b, spare], d) == match(m, b, d)
-    spare.update(root_attempt_id=b[0]["attempt_id"], parent_attempt_id=REPO[0]["attempt_id"])
+    spare["root_attempt_id"] = b[0]["attempt_id"]
+    spare["messages"][-1]["content"] = REPO[0]["diff"]
     with pytest.raises(ValueError, match="infeasible"):
         match(m, [*b, spare], d)
 
@@ -278,35 +281,41 @@ def test_missing_scalar_request() -> None:
         match(m, b, d)
 
 
-def test_circular_bridge() -> None:
+@pytest.mark.parametrize("kind", ["bytes", "deque", "tuple_key", "cycle"])
+def test_unserializable_bridge(kind: str) -> None:
     m, b, d = inputs()
     spare = draw(40, model="deepseek-r1")
-    spare["cycle"] = spare
-    assert match(m, [*b, spare], d) == match(m, b, d)
-    spare["metadata"] = {"parent_attempt_id": REPO[0]["attempt_id"]}
     spare["root_attempt_id"] = b[0]["attempt_id"]
-    with pytest.raises(ValueError, match="decode_limit: a row linked to held-out data"):
+    if kind == "bytes":
+        spare["diff"] = REPO[0]["diff"].encode()
+    elif kind == "deque":
+        spare["messages"] = deque(REPO[0]["messages"])
+    elif kind == "tuple_key":
+        spare["extra"] = {("hidden",): REPO[0]["diff"]}
+    else:
+        spare["cycle"] = spare
+    with pytest.raises(ValueError, match=r"^unserializable b_rows entry$"):
         match(m, [*b, spare], d)
 
 
-@pytest.mark.parametrize("field", ["messages", "repo_id", "diff", "split"])
-def test_circular_bridge_blocks_linked_b(field: str) -> None:
-    m, b, d = inputs()
-    b.append(draw(15, model="deepseek-r1"))
-    spare = draw(40, model="deepseek-r1")
-    spare.update(cycle=spare, root_attempt_id=b[0]["attempt_id"])
-    spare[field] = "held_out" if field == "split" else REPO[0][field]
-    assert match(m, [*b, spare], d).arms[s.B] == match(m, b[1:], d).arms[s.B]
-
-
-def test_deep_spare_stays_in_firewall() -> None:
+@pytest.mark.parametrize("depth", [128, 991, 1500])
+def test_deep_spare_stays_in_firewall(depth: int) -> None:
     m, b, d = inputs()
     spare = draw(40, model="deepseek-r1")
     nested: object = None
-    for _ in range(1500):
+    for _ in range(depth):
         nested = [nested]
     spare["extra"] = nested
-    assert match(m, [*b, spare], d) == match(m, b, d)
+    assert not s._within_depth(spare)
+    try:
+        result = match(m, [*b, spare], d)
+    except ValueError as exc:
+        assert depth >= 991 and str(exc) == "unserializable b_rows entry"
+        assert isinstance(exc.__cause__, RecursionError)
+        return
+    assert result == match(m, b, d)
+    with pytest.raises(ValueError, match="infeasible"):
+        match(m, [*b[1:], spare], d)
     spare.update(root_attempt_id=m.arm_c[0]["attempt_id"], parent_attempt_id=REPO[0]["attempt_id"])
     with pytest.raises(ValueError, match=r"held_out_firewall_link|decode_limit: a row linked"):
         match(m, [*b, spare], d)

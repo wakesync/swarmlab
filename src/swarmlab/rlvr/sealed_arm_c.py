@@ -202,23 +202,29 @@ def _check_reserve(task: str, rows: list[Row], n: int, minimum: int) -> None:
         raise ValueError(f"inconsistent problem_family: {task}")
 
 
-def _shallow_ids(part: Row) -> Row:
-    ids: Row = {}
-    fields = (*am._LINEAGE, *am._OTHER_IDS, "request_id", "request_ids", "ancestor_attempt_ids")
-    for field in (*fields, "lineage_attempt_ids"):
-        value = part.get(field)
-        if isinstance(value, str):
-            ids[field] = value
-        elif isinstance(value, list):
-            ids[field] = [v for v in cast(list[object], value) if isinstance(v, str)]
-    return ids
+MAX_ROW_DEPTH = 128
+
+
+def _within_depth(value: object, max_depth: int = MAX_ROW_DEPTH) -> bool:
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children = cast(Row, node).values()
+        elif isinstance(node, (list, tuple)):
+            children = cast(list[object] | tuple[object, ...], node)
+        else:
+            continue
+        if depth >= max_depth:
+            return False
+        stack.extend((child, depth + 1) for child in children)
+    return True
 
 
 def _blocked(
     rows: list[Row],
     held: dict[str, list[Row]],
     events: list[Row],
-    extra_unread: set[int] | None = None,
 ) -> dict[str, str]:
     am._check_held_out(held, events)
     external = held["repo"] + held["harness"]
@@ -230,9 +236,7 @@ def _blocked(
     for i, row in enumerate(rows):
         if am._mark(row) or firewall.overlap(row) or internal.overlap(row):
             sources.add(links.full[i])
-    unread = set(links.unread)
-    if extra_unread:
-        unread.update(extra_unread)
+    unread = links.unread
     unread_groups = {links.full[i] for i in unread}
     if unread_groups & sources:
         raise ValueError("decode_limit: a row linked to held-out data cannot be read in full")
@@ -677,24 +681,20 @@ def match_arms_against_sealed_c(
         )
 
     bridges: list[Row] = []
-    extra_unread: set[int] = set()
     for candidate in raw:
         try:
             canonical(candidate)
         except (TypeError, ValueError, RecursionError):
-            # Keep readable links but never export a repaired copy.
+            # Only normalize nonfinite numbers. Dropping other data could hide links.
             try:
-                payload = json.dumps(candidate, default=lambda _: None, skipkeys=True)
+                payload = json.dumps(candidate, allow_nan=True)
                 bridges.append(json.loads(payload, parse_constant=lambda _: None))
-            except (TypeError, ValueError, RecursionError):
-                # ID-only bridges cannot establish that the original content was clean.
-                extra_unread.add(len(reserves) + len(bridges))
-                bridge = _shallow_ids(candidate)
-                if isinstance(candidate.get("metadata"), dict):
-                    bridge["metadata"] = _shallow_ids(candidate["metadata"])
-                bridges.append(bridge)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ValueError("unserializable b_rows entry") from exc
             continue
         bridges.append(candidate)
+        if not _within_depth(candidate):
+            continue
         try:
             if (
                 not isinstance(candidate.get("metadata", {}), dict)
@@ -706,7 +706,10 @@ def match_arms_against_sealed_c(
                 flat.append(candidate)
         except (AttributeError, KeyError, ValueError, TypeError, RecursionError):
             continue
-    blocked = _blocked([*reserves, *bridges], held, router_events, extra_unread)
+    try:
+        blocked = _blocked([*reserves, *bridges], held, router_events)
+    except RecursionError as exc:
+        raise ValueError("unserializable b_rows entry") from exc
     for row in c:
         if not unique_requests(row):
             raise ValueError("request_id_reused: sealed C")
