@@ -281,6 +281,36 @@ def test_missing_scalar_request() -> None:
         match(m, b, d)
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {1: REPO[0]["diff"], "1": "safe"},
+        {True: REPO[0]["diff"], "true": "safe"},
+        {None: REPO[0]["diff"], "null": "safe"},
+        {float("nan"): REPO[0]["diff"], float("nan"): "safe"},
+        {1: REPO[0]["diff"]},
+    ],
+)
+def test_non_string_bridge_keys(extra: object) -> None:
+    m, b, d = inputs()
+    spare = dict(draw(40, model="deepseek-r1"), extra=extra)
+    with pytest.raises(ValueError, match=r"^unserializable b_rows entry$"):
+        match(m, [*b, spare], d)
+
+
+@pytest.mark.parametrize("field", ["messages", "lineage_attempt_ids", "request_ids"])
+def test_tuple_bridge_fields(field: str) -> None:
+    m, b, d = inputs()
+    spare = draw(40, model="deepseek-r1")
+    spare[field] = {
+        "messages": tuple(REPO[0]["messages"]),
+        "lineage_attempt_ids": (REPO[0]["attempt_id"],),
+        "request_ids": (b[0]["request_id"],),
+    }[field]
+    with pytest.raises(ValueError, match=r"^unserializable b_rows entry$"):
+        match(m, [*b, spare], d)
+
+
 @pytest.mark.parametrize("kind", ["bytes", "deque", "tuple_key", "cycle"])
 def test_unserializable_bridge(kind: str) -> None:
     m, b, d = inputs()
@@ -306,7 +336,7 @@ def test_deep_spare_stays_in_firewall(depth: int) -> None:
     for _ in range(depth):
         nested = [nested]
     spare["extra"] = nested
-    assert not s._within_depth(spare)
+    assert s._sanitize_b_row(spare)[2] == depth + 1
     try:
         result = match(m, [*b, spare], d)
     except ValueError as exc:

@@ -12,7 +12,7 @@ import math
 import os
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
@@ -205,20 +205,53 @@ def _check_reserve(task: str, rows: list[Row], n: int, minimum: int) -> None:
 MAX_ROW_DEPTH = 128
 
 
-def _within_depth(value: object, max_depth: int = MAX_ROW_DEPTH) -> bool:
-    stack = [(value, 0)]
+def _sanitize_b_row(candidate: Row) -> tuple[Row, bool, int]:
+    """Copy JSON trees without coercing keys or losing firewall links."""
+    error = "unserializable b_rows entry"
+    if type(candidate) is not dict:
+        raise ValueError(error)
+    result: Row = {}
+    active = {id(candidate)}
+    stack: list[tuple[int, Iterator[tuple[Any, object]], Row | list[Any]]] = [
+        (id(candidate), iter(candidate.items()), result)
+    ]
+    had_nonfinite = False
+    max_depth = nodes = 1
     while stack:
-        node, depth = stack.pop()
-        if isinstance(node, dict):
-            children = cast(Row, node).values()
-        elif isinstance(node, (list, tuple)):
-            children = cast(list[object] | tuple[object, ...], node)
-        else:
+        ancestor, entries, target = stack[-1]
+        entry = next(entries, None)
+        if entry is None:
+            active.remove(ancestor)
+            stack.pop()
             continue
-        if depth >= max_depth:
-            return False
-        stack.extend((child, depth + 1) for child in children)
-    return True
+        key, value = entry
+        nodes += 1
+        if nodes > 1_000_000 or (isinstance(target, dict) and type(key) is not str):
+            raise ValueError(error)
+        copied: Any = value
+        kind = type(value)
+        if kind is dict or kind is list:
+            if id(value) in active or len(stack) >= 10_000:
+                raise ValueError(error)
+            active.add(id(value))
+            if kind is dict:
+                copied = {}
+                stack.append((id(value), iter(cast(Row, value).items()), copied))
+            else:
+                copied = []
+                stack.append((id(value), enumerate(cast(list[Any], value)), copied))
+            max_depth = max(max_depth, len(stack))
+        elif kind is float:
+            if not math.isfinite(cast(float, value)):
+                copied = None
+                had_nonfinite = True
+        elif value is not None and kind is not bool and kind is not int and kind is not str:
+            raise ValueError(error)
+        if isinstance(target, dict):
+            target[key] = copied
+        else:
+            target.append(copied)
+    return result, had_nonfinite, max_depth
 
 
 def _blocked(
@@ -662,11 +695,17 @@ def match_arms_against_sealed_c(
     }
     # Excluded draws leave only audit reasons, not bridge payloads. Keep every
     # retained reserve in the graph, including failed D and unselected C.
-    raw = [r for r in b_rows if isinstance(cast(object, r), dict)]
+    bridges: list[Row] = []
+    eligible: list[Row] = []
+    for source in b_rows:
+        sanitized, had_nonfinite, max_depth = _sanitize_b_row(source)
+        bridges.append(sanitized)
+        if not had_nonfinite and max_depth <= MAX_ROW_DEPTH:
+            eligible.append(sanitized)
     reserves = [*data["c_reserve"], *reserve]
     claims = Counter(
         key
-        for row in (*raw, *reserves, *held_out_repo, *held_out_harness)
+        for row in (*bridges, *reserves, *held_out_repo, *held_out_harness)
         for kind, key in am._id_links(row)
         if kind == "request"
     )
@@ -680,21 +719,7 @@ def match_arms_against_sealed_c(
             and all(claims[key] == 1 for kind, key in am._id_links(row) if kind == "request")
         )
 
-    bridges: list[Row] = []
-    for candidate in raw:
-        try:
-            canonical(candidate)
-        except (TypeError, ValueError, RecursionError):
-            # Only normalize nonfinite numbers. Dropping other data could hide links.
-            try:
-                payload = json.dumps(candidate, allow_nan=True)
-                bridges.append(json.loads(payload, parse_constant=lambda _: None))
-            except (TypeError, ValueError, RecursionError) as exc:
-                raise ValueError("unserializable b_rows entry") from exc
-            continue
-        bridges.append(candidate)
-        if not _within_depth(candidate):
-            continue
+    for candidate in eligible:
         try:
             if (
                 not isinstance(candidate.get("metadata", {}), dict)
