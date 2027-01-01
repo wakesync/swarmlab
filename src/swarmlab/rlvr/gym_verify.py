@@ -5,13 +5,16 @@ but the remote driver distinguishes a missing metric from a nonzero rejection.
 """
 
 import argparse
+import contextlib
 import difflib
 import importlib
+import io
 import json
 import math
 import os
 import stat
 import sys
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -47,9 +50,18 @@ def read_candidate(root: Path, name: str, limit: int) -> str:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
             raise Rejected
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             current = os.fstat(fd)
-            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or current.st_nlink != 1
+                or not os.path.samestat(info, current)
+            ):
                 raise Rejected
             data = stream.read(limit + 1)
             if len(data) > limit or len(data) != current.st_size or b"\0" in data:
@@ -110,15 +122,24 @@ def grade(
                 or any(type(s) is not int or not 0 <= s < 2**63 for s in replay_seeds)
             ):
                 raise ValueError("invalid seeds")
-            result = verify(
-                dest,
-                source,
-                expected_task_id=task.name,
-                allow_held_out=task.held_out,
-                replay_seeds=replay_seeds,
-            )
+            run = partial(verify, dest, expected_task_id=task.name, allow_held_out=task.held_out)
+            result = run(source, replay_seeds=replay_seeds)
             if result.conclusive is not True:
                 raise RuntimeError
+            if result.verdict == "fail":
+                # Public tests report a failed worker launch like a wrong answer.
+                probe = partial(run, reps=1, replay_seeds=replay_seeds[:2])
+                if not result.error and result.public_passed is False:
+                    again = probe(source)
+                    if (
+                        again.verdict != "fail"
+                        or again.error
+                        or again.public_passed is not False
+                        or again.conclusive is not True
+                    ):
+                        raise RuntimeError
+                if probe((dest / task.filename).read_text()).verdict != "pass":
+                    raise RuntimeError
         else:
             result = verify(dest, source, reps=9, paired=True, expected_task_id=task.name)
             if result.infra_error is not None:
@@ -137,7 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=Path("."))
     args = parser.parse_args(argv)
     try:
-        metrics = grade(resolve(args.problem_id), args.workspace)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            metrics = grade(resolve(args.problem_id), args.workspace)
     except Rejected:
         sys.stderr.write('{"error":"rejected"}\n')
         return EXIT_FAIL

@@ -62,6 +62,8 @@ def test_contract(
     clean: list[bool] = []
 
     def check(path: Path | str, *args: object, **kwargs: object) -> object:
+        print("secret")
+        print("secret", file=sys.stderr)
         if isinstance(path, Path):
             clean.append(
                 path != tmp_path
@@ -70,6 +72,8 @@ def test_contract(
             )
         if case == "exception":
             raise RuntimeError("secret")
+        if pack == gv.ALGO and kwargs.get("reps") == 1 and args[0] == task.source:
+            return adapter.Result(verdict="pass", conclusive=True)
         return result
 
     verify = Mock(side_effect=check)
@@ -80,11 +84,12 @@ def test_contract(
     if pack == OSS:
         verify.assert_called_once_with(task.name, gv.ticket_diff(task, source), allow_held_out=True)
     else:
-        assert clean == [True]
+        probes = pack == gv.ALGO and case == "wrong"
+        assert clean == [True] * (3 if probes else 1)
         dest = verify.call_args.args[0]
         assert not dest.exists()
         if pack == gv.ALGO:
-            verify.assert_called_once_with(
+            verify.assert_any_call(
                 dest,
                 source,
                 expected_task_id=task.name,
@@ -92,9 +97,7 @@ def test_contract(
                 replay_seeds=binding.replay_seeds,
             )
         else:
-            verify.assert_called_once_with(
-                dest, source, expected_task_id=task.name, reps=9, paired=True
-            )
+            verify.assert_any_call(dest, source, expected_task_id=task.name, reps=9, paired=True)
     obs = observe_verifier_output(
         out,
         exit_code=code,
@@ -219,3 +222,34 @@ def test_signed_remote_mapping(jailed_env: Any, code: int, stdout: str, expected
     assert receipt.verdict is expected, receipt.failure_reason
     if expected == Verdict.ERROR:
         assert receipt.failure_reason == "replay error: ValueError"
+
+
+def test_real_public_failure_and_baseline(tmp_path: Path) -> None:
+    task = task_for(gv.ALGO)
+    (tmp_path / task.filename).write_text("def solve(seq):\n    return []\n")
+    # Rejection requires two public failures and a measured, passing pinned baseline.
+    with pytest.raises(gv.Rejected):
+        gv.grade(task, tmp_path)
+
+
+@pytest.mark.parametrize("transient", [True, False])
+def test_public_launch_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    transient: bool,
+) -> None:
+    task = task_for(gv.ALGO)
+    source = task.source + "# valid edit\n"
+    (tmp_path / task.filename).write_text(source)
+    adapter = importlib.import_module(PACKS[gv.ALGO].adapter)
+    failed = adapter.Result(conclusive=True)
+    passed = adapter.Result(verdict="pass", public_passed=True, conclusive=True)
+    verify = Mock(side_effect=[failed, passed] if transient else [failed, failed, failed])
+    monkeypatch.setattr(adapter, "verify_candidate", verify)
+    assert gv.main([gym_fleet._problem_id(task.problem_id), "--workspace", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"error": "inconclusive"}
+    probes = verify.call_args_list[1:]
+    assert [call.args[1] for call in probes] == ([source] if transient else [source, task.source])
+    for call in probes:
+        assert call.kwargs["reps"] == 1 and len(call.kwargs["replay_seeds"]) == 2
