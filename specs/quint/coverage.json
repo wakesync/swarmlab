@@ -151,7 +151,8 @@
     "tests/test_hibernation_runtime.py"
   ],
   "remote_witness_lifecycle": [
-    "src/swarmlab/core/remote_witness.py"
+    "src/swarmlab/core/remote_witness.py",
+    "src/swarmlab/harness/live_agent.py"
   ],
   "witness_attempt": [
     "src/swarmlab/core/sandbox_witness.py",
