@@ -17,10 +17,11 @@ import stat
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from swarmlab.core import snapshot_tiers as core
+from swarmlab.core.snapshot_tiers import Tier
 from swarmlab.sandbox import _bounded as bounds
 
 SPACE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
@@ -61,12 +62,17 @@ class StorageSpaceError(CheckpointError):
 
 
 MAX_QUOTA_BYTES = (1 << 63) - 1
+_ERRORS: dict[str, type[CheckpointError]] = {
+    "pinned": PinInUseError,
+    "integrity": IntegrityError,
+    "quota": QuotaExceededError,
+}
 
 
-class Tier(StrEnum):
-    L1 = "L1"
-    L2 = "L2"
-    L3 = "L3"
+def accept[T](outcome: T | core.Refusal) -> T:
+    if isinstance(outcome, core.Refusal):
+        raise _ERRORS[outcome.kind](outcome.text)
+    return outcome
 
 
 @dataclass(frozen=True)
@@ -262,22 +268,34 @@ class SnapshotStore:
     def path(self, k: str) -> Path:
         return self.roots[Tier(self.entries[k].tier)] / k
 
+    def adopt(self, changes: core.Changes) -> None:
+        """Apply a decision in place: callers may hold entries and their lease dicts."""
+        for k, change in changes.items():
+            if change is None:
+                del self.entries[k]
+                continue
+            entry = self.entries[k]
+            if "ended" in change:
+                del entry.leases[change["ended"]]
+            for name, value in change.items():
+                if name != "ended":
+                    setattr(entry, name, value)
+
+    def erase(self, k: str) -> None:
+        # Include an obsolete copy left by an interrupted demotion.
+        for root in self.roots.values():
+            path = root / k
+            if path.exists():
+                secure_dir(path)
+                shutil.rmtree(path)
+            sync(root)
+
     def pins(self, k: str) -> int:
-        return self.entries[k].mappings + sum(e.parent == k for e in self.entries.values())
+        return core.pins(self.entries, k)
 
     def check_unmapped(self, k: str, *, ignore_lease: tuple[str, str] | None = None) -> None:
-        target = self.entries[k]
-        for eid, mapped in self.entries.items():
-            count = mapped.mappings
-            if ignore_lease and ignore_lease[0] == eid and ignore_lease[1] in mapped.leases:
-                count -= 1
-            if count <= 0:
-                continue
-            ancestor = mapped
-            while ancestor is not target and ancestor.parent:
-                ancestor = self.entries[ancestor.parent]
-            if ancestor is target:
-                raise PinInUseError(k)
+        if core.mapped(self.entries, k, ignore=ignore_lease):
+            raise PinInUseError(k)
 
     @contextmanager
     def operation(self, *, sweep: bool = False) -> Generator[None]:
@@ -297,19 +315,10 @@ class SnapshotStore:
             raise IntegrityError("storage IO") from exc
 
     def remove(self, k: str, *, attested: bool = False) -> None:
-        e = self.entries[k]
-        if self.pins(k) or e.staging or e.moving or (e.fenced and not attested):
-            raise PinInUseError(k)
-        e.deleting = True
+        self.adopt(accept(core.condemn(self.entries, k, attested=attested)))
         self.save()
         self.fault("mid-delete")
-        # Include an obsolete copy left by an interrupted demotion.
-        for root in self.roots.values():
-            path = root / k
-            if path.exists():
-                secure_dir(path)
-                shutil.rmtree(path)
-            sync(root)
+        self.erase(k)
         del self.entries[k]
         self.save()
 
@@ -325,50 +334,32 @@ class SnapshotStore:
     ) -> None:
         if tier not in self.roots:
             raise StorageSpaceError("tier unavailable")
-        limits = self.limits
-        if tenant and not move:
-            owned = [e for e in self.entries.values() if e.tenant == tenant]
-            if sum(e.charge for e in owned) + size > limits.tenant or (
-                attempt
-                and sum(e.charge for e in owned if e.attempt == attempt) + size > limits.attempt
-            ):
-                raise QuotaExceededError("private quota")
+        quota = core.Quota(
+            self.limits.capacity, self.limits.attempt, self.limits.tenant, self.limits.scratch
+        )
+        if (
+            tenant
+            and not move
+            and not core.within_quota(self.entries, tenant, attempt, size, quota)
+        ):
+            raise QuotaExceededError("private quota")
         root = self.roots[tier]
         same = root.stat().st_dev == self.roots[Tier.L3].stat().st_dev
-        candidates = sorted(
-            (e.cache_owner != tenant, e.touched, k)
-            for k, e in self.entries.items()
-            if e.tier == Tier.L3
-            and not self.pins(k)
-            and not (e.fenced or e.staging or e.deleting)
-            and k != protect
-        )
+        idle = core.evictable(self.entries, tenant, protect)
         while True:
             usage = shutil.disk_usage(root)
-            pending = sum(
-                e.charge
-                for e in self.entries.values()
-                if (e.staging or e.moving)
-                and self.roots[Tier.L2 if e.moving else Tier(e.tier)].stat().st_dev
-                == root.stat().st_dev
-            )
-            needed_free = size + pending + limits.scratch + min(limits.capacity, usage.total) // 5
-            short = usage.free < needed_free
-            total = sum(e.charge * (1 + int(e.moving)) for e in self.entries.values()) + size
-            cap_limit = (limits.capacity * 4 // 5) - limits.scratch
-            if not move:
-                cap_limit = min(cap_limit, (7 * limits.capacity) // 10)
-            if not short and total <= cap_limit:
+            # Ask only the devices that matter: a fault on another one must not refuse this write.
+            waiting = [
+                k
+                for k, e in self.entries.items()
+                if (end := core.destination(e)) is not None
+                and self.roots[end].stat().st_dev == root.stat().st_dev
+            ]
+            room = core.Room(usage.free, usage.total, same, waiting)
+            victim = accept(core.make_room(self.entries, size, room, quota, idle, move=move))
+            if victim is None:
                 return
-            evictable = sum(self.entries[k].charge for _, _, k in candidates)
-            if (
-                not candidates
-                or (short and not same)
-                or (short and usage.free + evictable < needed_free)
-                or total - evictable > cap_limit
-            ):
-                raise QuotaExceededError("host or filesystem reserve")
-            self.remove(candidates.pop(0)[2])
+            self.remove(idle.pop(0))
 
     def prepare(
         self,
@@ -380,29 +371,9 @@ class SnapshotStore:
     ) -> None:
         with self.transaction():
             moving = k in self.entries
-            if not moving and entry.tier == Tier.L2:
-                raise IntegrityError("demotion source disappeared")
-            if moving:
-                current = self.entries[k]
-                if (
-                    current.moving
-                    or current.deleting
-                    or current.fenced
-                    or current.tier != Tier.L1
-                    or entry.tier != Tier.L2
-                    or current.digest != entry.digest
-                ):
-                    raise PinInUseError(k)
-                self.check_unmapped(k, ignore_lease=release_lease)
-            if entry.parent:
-                parent = self.entries[entry.parent]
-                if parent.fenced or parent.deleting or parent.staging or parent.digest != base:
-                    raise IntegrityError("parent unavailable")
-                anc = parent
-                while anc.parent:
-                    anc = self.entries[anc.parent]
-                    if anc.fenced or anc.deleting or anc.staging:
-                        raise IntegrityError("parent unavailable")
+            refusal = core.admit(self.entries, k, entry, base, release_lease)
+            if refusal is not None:
+                accept(refusal)
             self.reserve(
                 Tier(entry.tier),
                 entry.tenant,
@@ -412,16 +383,10 @@ class SnapshotStore:
                 move=moving,
             )
             if release_lease is not None:
-                gid, tok = release_lease
-                leased_entry = self.entries.get(gid)
-                if leased_entry and tok in leased_entry.leases:
-                    del leased_entry.leases[tok]
-                    leased_entry.mappings -= 1
-            if moving:
-                self.entries[k].moving = True
-            else:
-                entry.staging = True
+                self.adopt(core.release(self.entries, release_lease))
+            if not moving:
                 self.entries[k] = entry
+            self.adopt(core.reserve(k, move=moving))
             self.save()
 
     def publish(self, k: str, entry: Entry, files: dict[str, bytes]) -> None:
@@ -452,20 +417,9 @@ class SnapshotStore:
             sync(root)
             self.fault("pre-commit")
             with self.transaction():
-                current = self.entries[k]
-                if current.parent:
-                    ancestor = self.entries[current.parent]
-                    if ancestor.fenced or ancestor.deleting:
-                        raise IntegrityError("parent fenced")
-                    ancestor.touched = entry.touched
-                    if ancestor.tier == Tier.L3:
-                        ancestor.cache_owner = entry.tenant
-                if moving:
-                    if current.fenced or not current.moving:
-                        raise IntegrityError("move invalidated")
-                    self.check_unmapped(k)
-                current.tier = entry.tier
-                current.staging = current.moving = False
+                # Two steps: a refused move has still marked its base as used in memory.
+                self.adopt(accept(core.renew(self.entries, k, entry)))
+                self.adopt(accept(core.publish(self.entries, k, entry.tier, move=moving)))
                 self.save()
             self.fault("post-rename")
             if moving:
@@ -492,38 +446,28 @@ class SnapshotStore:
             self.publish(k, entry, files)
         except BaseException:
             with self.transaction():
-                current = self.entries.get(k)
-                if current and (current.staging or current.moving):
-                    dest = self.roots[Tier(entry.tier)] / k
-                    if dest.exists():
-                        secure_dir(dest)
-                        shutil.rmtree(dest)
-                        sync(dest.parent)
-                    if current.staging:
-                        del self.entries[k]
+                undo = core.undo(self.entries, k, entry.tier)
+                if undo is not None:
+                    # Free space before saving, so that this works even under real ENOSPC.
+                    if undo.everywhere:
+                        self.erase(k)
                     else:
-                        current.moving = False
-                    self.save()
-                elif current and current.fenced and entry.tier == Tier.L1 and not self.pins(k):
-                    # No teardown has been requested yet. Free dest before saving so
-                    # rollback succeeds even under real ENOSPC.
-                    for root in self.roots.values():
-                        path = root / k
-                        if path.exists():
-                            secure_dir(path)
-                            shutil.rmtree(path)
-                        sync(root)
-                    del self.entries[k]
+                        dest = self.roots[Tier(entry.tier)] / k
+                        if dest.exists():
+                            secure_dir(dest)
+                            shutil.rmtree(dest)
+                            sync(dest.parent)
+                    self.adopt(undo.changes)
                     self.save()
             raise
 
     def sweep(self) -> None:
-        live = {self.path(k) for k in self.entries}
-        for root in self.roots.values():
+        # A row without a place stops the sweep before anything is deleted.
+        for k in self.entries:
+            self.path(k)
+        for tier, root in self.roots.items():
             for path in bounds.entries(root):
-                if path not in live:
-                    if not re.fullmatch("(?:stage-)?[a-f0-9]{64}", path.name):
-                        raise IntegrityError("unexpected artifact")
+                if accept(core.orphaned(self.entries, tier, path.name)):
                     secure_dir(path)
                     shutil.rmtree(path)
             sync(root)
