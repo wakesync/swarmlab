@@ -94,6 +94,7 @@ class PinnedPublicKey(_Record):
     key_id: KeyId
     public_key_hex: Digest
     status: Literal["active", "revoked"]
+    node_alias: Annotated[str, Field(pattern=r"^node-(?:0[1-9]|[1-9][0-9])$")] | None = None
 
     @field_validator("public_key_hex")
     @classmethod
@@ -114,6 +115,11 @@ class PinnedKeyring(_Record):
             {k.public_key_hex for k in self.keys}
         ) != len(self.keys):
             raise ValueError("duplicate pin")
+        aliases = [
+            k.node_alias for k in self.keys if k.status == "active" and k.node_alias is not None
+        ]
+        if len(set(aliases)) != len(aliases):
+            raise ValueError("duplicate active signer alias")
         return self
 
     def resolve(self, key_id: str) -> PinnedPublicKey:
@@ -217,7 +223,15 @@ def verify_public_witness_receipt(
     elif isinstance(receipt_or_bytes, PublicWitnessReceipt):
         data = _wire_fields(receipt_or_bytes)
     receipt = _validate(PublicWitnessReceipt, data)
-    pin = PinnedKeyring.model_validate(keyring).resolve(receipt.key_id)
+    ring = PinnedKeyring.model_validate(keyring)
+    pin = ring.resolve(receipt.key_id)
+    if (pin.node_alias is not None and receipt.node_alias != pin.node_alias) or any(
+        other.status == "active"
+        and other.key_id != pin.key_id
+        and other.node_alias == receipt.node_alias
+        for other in ring.keys
+    ):
+        raise ValueError("signer alias mismatch")
     if not ed25519.verify(
         bytes.fromhex(pin.public_key_hex),
         public_receipt_signing_bytes(receipt),

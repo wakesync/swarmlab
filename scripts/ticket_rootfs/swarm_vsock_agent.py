@@ -1,14 +1,16 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -IS
 """Guest command server: one JSON request and one JSON reply per connection.
 
 It speaks the protocol of ``FirecrackerInteractiveSession`` in
 ``src/swarmlab/sandbox/firecracker.py``. It runs as root only so it can drop each
-command to uid 1000 and reseed the kernel random generator after a restore.
+command to uid 1000, answer warm-snapshot CRNG reseeds, and cooperate with the
+separate privileged hibernation helper on port 5001 via a root-only Unix socket.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -19,7 +21,9 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -32,7 +36,55 @@ MAX_TIMEOUT = 18000 if os.environ.get("SWARMLAB_FORMAL_GUEST") == "1" else 3600
 # Same text as TRUNCATION_MARKER in src/swarmlab/sandbox/protocol.py.
 TRUNCATION_MARKER = "swarm-vsock-agent: output truncated"
 ENV_FILE = Path("/etc/swarmlab-guest.env")
+CTL_DIR = Path("/run/swarm-hibernation")
+CTL_SOCK = CTL_DIR / "agent-ctl.sock"
+REQUIRED_CTL_UID = 0
 DROP = ("setpriv", "--reuid=1000", "--regid=1000", "--init-groups", "--no-new-privs")
+NONCE_RE = re.compile(r"^[0-9a-f]{32}\Z")
+SEED_HEX_RE = re.compile(r"^[0-9a-f]{128}\Z")
+_SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+_CTL_OPS = frozenset({"idle_barrier", "hold_barrier", "rebind", "status"})
+
+
+def _read_line_with_deadline(
+    conn: socket.socket,
+    *,
+    max_bytes: int,
+    timeout: float,
+) -> bytes:
+    """Read one newline-terminated frame within a single monotonic total deadline."""
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while len(buf) <= max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("read deadline exceeded")
+        conn.settimeout(remaining)
+        chunk = conn.recv(min(4096, max_bytes + 1 - len(buf)))
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            buf.extend(chunk[: nl + 1])
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _write_all_with_deadline(conn: socket.socket, data: bytes, *, timeout: float) -> None:
+    """Send all bytes within a single monotonic total deadline."""
+    deadline = time.monotonic() + timeout
+    view = memoryview(data)
+    sent = 0
+    while sent < len(view):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("write deadline exceeded")
+        conn.settimeout(remaining)
+        written = conn.send(view[sent:])
+        if written <= 0:
+            raise OSError("short socket write")
+        sent += written
 
 
 def guest_env(path: Path = ENV_FILE) -> dict[str, str]:
@@ -73,22 +125,26 @@ def _measure_process_uid(pid: int) -> int | None:
     privilege drops or setuid escalations never pass as an unprivileged UID.
     """
     try:
-        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{pid}/status").read_bytes()
     except OSError:
         return None
-    for line in status.splitlines():
-        if line.startswith("Uid:"):
-            parts = line.split()[1:]
-            if len(parts) < 4:
-                return None
-            try:
-                uids = [int(part) for part in parts[:4]]
-            except ValueError:
-                return None
-            if len(set(uids)) != 1:
-                return None
-            return uids[0]
-    return None
+    uid_lines = [line for line in raw.split(b"\n") if line.startswith(b"Uid:")]
+    if len(uid_lines) != 1:
+        return None
+    uid_line = uid_lines[0]
+    if not uid_line.startswith((b"Uid:\t", b"Uid: ")):
+        return None
+    parts = uid_line[4:].split()
+    if len(parts) != 4:
+        return None
+    uids: list[int] = []
+    for part in parts:
+        if not part.isascii() or not part.isdigit():
+            return None
+        uids.append(int(part))
+    if len(set(uids)) != 1:
+        return None
+    return uids[0]
 
 
 def _wait_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> bool:
@@ -163,7 +219,7 @@ def run_command(
 
 
 def reseed(seed_hex: str, nonce: str) -> dict[str, object]:
-    if not re.fullmatch(r"[0-9a-f]{128}", seed_hex) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+    if not SEED_HEX_RE.fullmatch(seed_hex) or not NONCE_RE.fullmatch(nonce):
         raise ValueError("invalid reseed request")
     seed = bytes.fromhex(seed_hex)
     fd = os.open("/dev/urandom", os.O_WRONLY)
@@ -180,14 +236,213 @@ def reseed(seed_hex: str, nonce: str) -> dict[str, object]:
     }
 
 
-def handle(raw: bytes, env: dict[str, str]) -> dict[str, object]:
+def _open_vsock_listener() -> socket.socket:
+    last_err: OSError | None = None
+    for _ in range(20):
+        sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        try:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((socket.VMADDR_CID_ANY, PORT))
+            sock.listen(8)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_err = exc
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            time.sleep(0.01)
+    assert last_err is not None
+    raise last_err
+
+
+class _BridgeState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.in_flight = False
+        self.held_closed = False
+        self.fresh_bridge = False
+        self.pending: tuple[str, threading.Event, dict[str, object]] | None = None
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        self._closed = False
+
+    def close(self) -> None:
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+        for fd in (self.wake_r, self.wake_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _clear_pending(self, done: threading.Event) -> None:
+        if self.pending is not None and self.pending[1] is done:
+            self.pending = None
+
+    def submit_ctl(self, op: str, timeout: float = 2.5) -> dict[str, object]:
+        # Queue status behind any timed-out transition still running in the
+        # listener thread. A cached snapshot could falsely attest closure.
+        done = threading.Event()
+        result: dict[str, object] = {}
+        with self.lock:
+            if self._closed:
+                return {"ok": False, "error": "closed"}
+            if op in ("idle_barrier", "hold_barrier") and self.in_flight:
+                return {"ok": False, "error": "busy"}
+            if self.pending is not None:
+                return {"ok": False, "error": "ctl_busy"}
+            self.pending = (op, done, result)
+            os.write(self.wake_w, b"1")
+        if not done.wait(timeout):
+            with self.lock:
+                self._clear_pending(done)
+            return {"ok": False, "error": "timeout"}
+        return result
+
+
+def _handle_ctl_conn(conn: socket.socket, state: _BridgeState) -> None:
+    cred = conn.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
+    _, peer_uid, _ = struct.unpack("3i", cred)
+    if peer_uid != REQUIRED_CTL_UID:
+        _write_all_with_deadline(conn, b'{"ok":false,"error":"unauthorized"}\n', timeout=3.0)
+        return
+    raw = _read_line_with_deadline(conn, max_bytes=4096, timeout=3.0)
+    reply: dict[str, object]
+    try:
+        if not raw or len(raw) > 4096 or not raw.endswith(b"\n"):
+            raise ValueError("bad control request")
+        parsed: object = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("invalid control keys")
+        ctl_req = cast(dict[str, object], parsed)
+        if set(ctl_req) != {"ctl"}:
+            raise ValueError("invalid control keys")
+        op = ctl_req["ctl"]
+        if not isinstance(op, str) or op not in _CTL_OPS:
+            raise ValueError("unsupported control op")
+        reply = state.submit_ctl(op)
+    except Exception as exc:
+        reply = {"ok": False, "error": type(exc).__name__}
+    _write_all_with_deadline(conn, json.dumps(reply).encode("utf-8") + b"\n", timeout=3.0)
+
+
+def _serve_ctl(
+    state: _BridgeState,
+    ready: threading.Event,
+    *,
+    stop: threading.Event | None = None,
+) -> None:
+    if CTL_DIR.is_symlink():
+        raise RuntimeError("hibernation control directory must not be a symlink")
+    CTL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(CTL_DIR, 0o700)
+    with contextlib.suppress(FileNotFoundError):
+        CTL_SOCK.unlink()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(CTL_SOCK))
+        os.chmod(CTL_SOCK, 0o600)
+        srv.listen(4)
+        if stop is not None:
+            srv.settimeout(0.2)
+        ready.set()
+        while stop is None or not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            with conn, contextlib.suppress(OSError, TimeoutError):
+                _handle_ctl_conn(conn, state)
+
+
+def _apply_ctl_op(
+    op: str,
+    state: _BridgeState,
+    server: socket.socket | None,
+    open_listener: Callable[[], socket.socket],
+) -> tuple[socket.socket | None, dict[str, object]]:
+    try:
+        if op == "status":
+            with state.lock:
+                return server, {
+                    "ok": True,
+                    "held_closed": state.held_closed,
+                    "listener_open": server is not None,
+                    "fresh_bridge": state.fresh_bridge,
+                    "in_flight": state.in_flight,
+                }
+        if op == "idle_barrier":
+            # Keep port 5000 bound throughout idle_barrier so uid 1000 can never
+            # race to claim the port during a close/reopen window. Single-threaded
+            # dispatch guarantees zero commands are in flight here.
+            with state.lock:
+                if state.in_flight:
+                    return server, {"ok": False, "error": "busy"}
+                if server is None or state.held_closed:
+                    return server, {"ok": False, "error": "not_active"}
+            return server, {"ok": True, "drained": True, "bridge_closed": True}
+        if op == "hold_barrier":
+            with state.lock:
+                if state.in_flight:
+                    return server, {"ok": False, "error": "busy"}
+                if server is None and state.held_closed:
+                    return server, {"ok": False, "error": "not_active"}
+                if server is None:
+                    # Self-heal any unexpected (server=None, held_closed=False) state.
+                    state.held_closed = True
+                    state.fresh_bridge = False
+                    return None, {"ok": True, "drained": True, "bridge_closed": True}
+            try:
+                server.close()
+            finally:
+                server = None
+                with state.lock:
+                    state.held_closed = True
+                    state.fresh_bridge = False
+            return server, {"ok": True, "drained": True, "bridge_closed": True}
+        if op == "rebind":
+            with state.lock:
+                if server is not None or not state.held_closed:
+                    return server, {"ok": False, "error": "old_not_closed"}
+            new_server = open_listener()
+            server = new_server
+            with state.lock:
+                state.held_closed = False
+                state.fresh_bridge = True
+            return server, {"ok": True, "old_closed": True, "fresh_bridge": True}
+        return server, {"ok": False, "error": "unknown_op"}
+    except Exception as exc:
+        with state.lock:
+            if server is None:
+                state.held_closed = True
+        return server, {"ok": False, "error": type(exc).__name__}
+
+
+def handle(raw: bytes, env: dict[str, str], state: _BridgeState | None = None) -> dict[str, object]:
     if len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):
         raise ValueError("oversized or truncated request")
     parsed: object = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError("expected a JSON object")
     request = cast(dict[str, object], parsed)
-    if request.get("action") == "reseed_crng":
+    action = request.get("action")
+    if action == "bridge_probe":
+        if set(request) != {"action", "nonce"}:
+            raise ValueError("invalid bridge_probe request")
+        nonce = request["nonce"]
+        if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+            raise ValueError("invalid bridge_probe nonce")
+        fresh = False
+        if state is not None:
+            with state.lock:
+                fresh = state.fresh_bridge and not state.held_closed
+        return {
+            "ok": True,
+            "nonce": nonce,
+            "fresh_bridge": fresh,
+            "guest_uid": 1000,
+        }
+    if action == "reseed_crng":
         return reseed(str(request["seed_hex"]), str(request["nonce"]))
     cmd, cwd, timeout = request["cmd"], request.get("cwd", "/work"), request.get("timeout", 120)
     if not isinstance(cmd, str) or not isinstance(cwd, str):
@@ -202,29 +457,80 @@ def handle(raw: bytes, env: dict[str, str]) -> dict[str, object]:
     return run_command(cmd, cwd, timeout, env)
 
 
-def respond(raw: bytes, env: dict[str, str]) -> dict[str, object]:
+def respond(
+    raw: bytes, env: dict[str, str], state: _BridgeState | None = None
+) -> dict[str, object]:
     """Answer one request. A bad one must never stop the server."""
     try:
-        return handle(raw, env)
+        return handle(raw, env, state)
     except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
         # Not a valid command reply, so the host reports a transport error.
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _serve_loop(
+    env: dict[str, str],
+    state: _BridgeState,
+    open_listener: Callable[[], socket.socket],
+    *,
+    stop: threading.Event | None = None,
+) -> None:
+    server: socket.socket | None = open_listener()
+    try:
+        while stop is None or not stop.is_set():
+            watch: list[int | socket.socket] = [state.wake_r]
+            if server is not None:
+                watch.append(server)
+            timeout = 0.2 if stop is not None else None
+            readable, _, _ = select.select(watch, [], [], timeout)
+            if state.wake_r in readable:
+                with contextlib.suppress(BlockingIOError):
+                    while os.read(state.wake_r, 64):
+                        pass
+                with state.lock:
+                    req = state.pending
+                    state.pending = None
+                if req is not None:
+                    op, done, result = req
+                    try:
+                        server, outcome = _apply_ctl_op(op, state, server, open_listener)
+                        result.update(outcome)
+                    finally:
+                        done.set()
+                continue
+
+            if server is not None and server in readable:
+                conn, _ = server.accept()
+                with conn, contextlib.suppress(OSError, TimeoutError):
+                    with state.lock:
+                        state.in_flight = True
+                    try:
+                        raw = _read_line_with_deadline(conn, max_bytes=MAX_REQUEST, timeout=10.0)
+                        reply = respond(raw, env, state)
+                        payload = json.dumps(reply).encode("utf-8") + b"\n"
+                        _write_all_with_deadline(conn, payload, timeout=30.0)
+                    finally:
+                        with state.lock:
+                            state.in_flight = False
+    finally:
+        if server is not None:
+            server.close()
+
+
 def main() -> None:
     env = guest_env()
-    with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as server:
-        server.bind((socket.VMADDR_CID_ANY, PORT))
-        server.listen(8)
-        while True:
-            conn, _ = server.accept()
-            with conn, contextlib.suppress(OSError):
-                conn.settimeout(10)
-                with conn.makefile("rb") as stream:
-                    raw = stream.readline(MAX_REQUEST + 1)
-                reply = respond(raw, env)
-                conn.settimeout(30)
-                conn.sendall(json.dumps(reply).encode() + b"\n")
+    state = _BridgeState()
+    try:
+        ctl_ready = threading.Event()
+        ctl_thread = threading.Thread(
+            target=_serve_ctl, args=(state, ctl_ready), name="hibernation-ctl", daemon=True
+        )
+        ctl_thread.start()
+        if not ctl_ready.wait(2.0):
+            raise RuntimeError("hibernation control socket failed to bind")
+        _serve_loop(env, state, _open_vsock_listener)
+    finally:
+        state.close()
 
 
 if __name__ == "__main__":

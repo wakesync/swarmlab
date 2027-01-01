@@ -2,7 +2,7 @@
 """Tamper-evident deterministic gate runner for SwarmLab.
 
 Inspired by dmarzzz/OpenSwarm's receipt-verified gate pattern:
-- Hashes src/, tests/, scripts/, and root manifests before and after each gate.
+- Hashes src/, tests/, scripts/, specs/, problems/, and root manifests before and after each gate.
 - Fails if a gate mutates source trees or writes __pycache__ / bytecode into them.
 - Emits structured JSON receipts under .runs/gates/.
 
@@ -37,9 +37,9 @@ from types import FrameType
 from typing import Any, Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
-WATCHED_DIRS = ("src", "tests", "scripts", "specs/quint")
+WATCHED_DIRS = ("src", "tests", "scripts", "specs", "problems")
 QUINT_TEST = "tests/test_quint_specs.py::test_lifecycle_simulations"
-WATCHED_FILES = ("pyproject.toml", "AGENTS.md", "README.md")
+WATCHED_FILES = ("pyproject.toml", "uv.lock", "AGENTS.md", "README.md")
 FORBIDDEN_ARTIFACTS = ("__pycache__", ".pytest_cache", ".ruff_cache")
 SIDECAR = ROOT / ".smithers"
 # Exit codes of .smithers/gate-runner.ts that mean it ran the gates to completion.
@@ -56,14 +56,18 @@ LOST_STATUS = -(2**31)
 # Hosted runner seconds: sum JUnit testcase times per file across junit-shard-*.xml,
 # then take the median of green runs 52629193918, 52630093519, 52632836320, 52632871354,
 # 52633743724, 52634936226 and 52636947128 (of those that have the file), rounded to tenths
-# with a positive floor.
+# with a positive floor. Files added later use the same method over green runs 53037866871,
+# 53075907598, 53077941484, 53079112401, 53083654339, 53084390490 and 53085272500.
 DEFAULT_TEST_SECONDS = 3
 TEST_SECONDS: dict[str, float] = {
     "tests/test_ab_power_audit.py": 23.4,
+    "tests/test_ab_report_receipts.py": 7.5,
     "tests/test_ab_report_referee.py": 123.7,
     "tests/test_ab_report_verifier.py": 177.4,
+    "tests/test_adapter_eval_tigerstyle_bounds.py": 2.7,
     "tests/test_adapters_tigerstyle_bounds.py": 7.3,
     "tests/test_algo_opt_pack.py": 52.4,
+    "tests/test_algo_process_safety.py": 0.5,
     "tests/test_anti_vacuity.py": 29.5,
     "tests/test_anytime_aupc.py": 139.7,
     "tests/test_arch_lint.py": 8.5,
@@ -74,6 +78,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_arena_canary_audit.py": 28.5,
     "tests/test_arena_submission_bundle.py": 101.2,
     "tests/test_arm_matcher.py": 82.6,
+    "tests/test_asr_bounds_tiger24.py": 2.0,
     "tests/test_asr_turn_taking_fleet_pack.py": 59.2,
     "tests/test_asr_turn_taking_pack.py": 39.5,
     "tests/test_asr_turn_taking_standalone.py": 57.7,
@@ -84,10 +89,13 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_board_consistency_audit.py": 15.2,
     "tests/test_board_split_receipts.py": 22.3,
     "tests/test_board_tasks_schema.py": 0.1,
+    "tests/test_bounded_helpers_tigerstyle_bounds.py": 0.1,
+    "tests/test_bounded_io_common.py": 0.1,
     "tests/test_cedar_policies.py": 0.2,
     "tests/test_checkpoint_eval_diff.py": 43.2,
     "tests/test_cli.py": 1.3,
     "tests/test_cli_e2e.py": 2.0,
+    "tests/test_cluster_ops_tigerstyle_bounds.py": 11.0,
     "tests/test_cluster_runtime.py": 5.8,
     "tests/test_cluster_tickets_tigerstyle_bounds.py": 1.3,
     "tests/test_cohort.py": 0.1,
@@ -107,6 +115,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_corpus_bridge_r9.py": 2.4,
     "tests/test_corpus_manifest.py": 0.7,
     "tests/test_cpu_perf_regression.py": 107.5,
+    "tests/test_cpu_scaling.py": 0.1,
     "tests/test_cyber_range.py": 0.5,
     "tests/test_dafny_bench.py": 2.5,
     "tests/test_dashboard.py": 14.6,
@@ -135,7 +144,11 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_fleet_budget.py": 13.9,
     "tests/test_fleet_deferral.py": 50.7,
     "tests/test_fleet_dvr_board.py": 40.9,
+    "tests/test_fleet_exit_codes.py": 8.1,
+    "tests/test_fleet_telemetry_close.py": 3.3,
+    "tests/test_formal_bench_tigerstyle_bounds.py": 1.9,
     "tests/test_formal_rootfs_and_packs.py": 1.5,
+    "tests/test_fp2_hostile_replay.py": 61.7,
     "tests/test_fp2_packs.py": 106.1,
     "tests/test_freehand_harness.py": 0.1,
     "tests/test_frontier_eval_harness.py": 4.7,
@@ -145,6 +158,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_gate_shards.py": 2.5,
     "tests/test_gateway_idempotency.py": 1.9,
     "tests/test_gateway_lease.py": 5.3,
+    "tests/test_gateway_prefix_routing_control.py": 9.9,
     "tests/test_gpu_worker_isolation.py": 7.1,
     "tests/test_gym_eval.py": 70.2,
     "tests/test_gym_eval_card.py": 67.2,
@@ -156,6 +170,8 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_harness_tigerstyle_bounds.py": 1.4,
     "tests/test_harness_trajectories.py": 6.8,
     "tests/test_heldout_eval_packs.py": 17.6,
+    "tests/test_hibernation_adapter.py": 0.7,
+    "tests/test_hibernation_runtime.py": 11.1,
     "tests/test_host_pressure_scheduling.py": 0.1,
     "tests/test_host_telemetry.py": 0.1,
     "tests/test_hostile_sandbox.py": 5.8,
@@ -169,12 +185,15 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_itf_durable_recovery.py": 75.0,
     "tests/test_itf_fleet_runner.py": 2.1,
     "tests/test_itf_gateway_lease.py": 5.9,
+    "tests/test_itf_gpu_slot_pool.py": 13.2,
     "tests/test_itf_harness_grounding.py": 27.5,
     "tests/test_itf_harness_turns.py": 12.6,
     "tests/test_itf_inference_gateway.py": 15.1,
     "tests/test_itf_jobticket.py": 22.0,
     "tests/test_itf_multi_host_witness_quorum.py": 3.3,
     "tests/test_itf_network_grants.py": 13.1,
+    "tests/test_itf_portfolio.py": 110.0,
+    "tests/test_itf_referee.py": 9.0,
     "tests/test_itf_replay.py": 1.4,
     "tests/test_itf_rlvr_env.py": 74.3,
     "tests/test_itf_sandbox_witness.py": 85.0,
@@ -189,6 +208,8 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_jobticket_issuer.py": 2.2,
     "tests/test_jobticket_redemption.py": 0.1,
     "tests/test_kernel_bench.py": 3.6,
+    "tests/test_kernel_endpoint_bounds_tiger24.py": 0.1,
+    "tests/test_lane_check.py": 5.1,
     "tests/test_lean4_bench.py": 0.8,
     "tests/test_ledger_patch_audit.py": 9.8,
     "tests/test_ledger_stops.py": 5.5,
@@ -196,6 +217,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_liquid_fuzzer.py": 53.8,
     "tests/test_live_agent.py": 0.1,
     "tests/test_live_agent_and_rlvr.py": 218.2,
+    "tests/test_live_artifact_recovery.py": 2.9,
     "tests/test_live_cluster_integration.py": 11.9,
     "tests/test_live_gate_itf.py": 27.6,
     "tests/test_llm_turn_served_model.py": 126.1,
@@ -208,9 +230,13 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_map_elites.py": 0.7,
     "tests/test_map_elites_fleet.py": 4.4,
     "tests/test_mcp_airgap.py": 3.3,
+    "tests/test_mcp_cli_tigerstyle_bounds.py": 0.4,
     "tests/test_mcp_join_cli.py": 9.2,
     "tests/test_mcp_server.py": 15.5,
+    "tests/test_mcp_timed_identity.py": 9.2,
     "tests/test_metal_receipt.py": 4.9,
+    "tests/test_mission_control_contract.py": 1.8,
+    "tests/test_mission_pulse_export.py": 1.5,
     "tests/test_model_adapter_subreaper.py": 9.1,
     "tests/test_multiblock_planner.py": 4.8,
     "tests/test_network_pep.py": 0.4,
@@ -228,10 +254,16 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_portfolio_cli.py": 2.0,
     "tests/test_portfolio_daemon.py": 1.2,
     "tests/test_portfolio_registry.py": 9.3,
+    "tests/test_portfolio_swarm_tigerstyle_bounds.py": 10.2,
     "tests/test_preemptible_resume.py": 4.6,
+    "tests/test_public_exhibit_receipt_wiring.py": 7.5,
+    "tests/test_public_mission_export.py": 7.7,
+    "tests/test_public_receipts_20261231.py": 8.0,
+    "tests/test_public_witness_receipt.py": 0.2,
     "tests/test_publication.py": 13.0,
     "tests/test_quint_specs.py": 0.1,
     "tests/test_reconcile_e2e.py": 11.9,
+    "tests/test_redemption_delta.py": 4.6,
     "tests/test_redteam_p0_regression.py": 86.1,
     "tests/test_referee.py": 0.1,
     "tests/test_referee_cost.py": 8.4,
@@ -263,6 +295,8 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_rsi_rollback_guard.py": 8.4,
     "tests/test_rsi_tigerstyle_bounds.py": 1.6,
     "tests/test_run1_staging.py": 40.4,
+    "tests/test_runner_late_results.py": 145.2,
+    "tests/test_runner_takeover.py": 20.3,
     "tests/test_rust_perf_pack.py": 75.6,
     "tests/test_s5_control.py": 0.5,
     "tests/test_s5_engine.py": 26.1,
@@ -271,6 +305,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_sandbox_witness.py": 96.3,
     "tests/test_scan_growth.py": 4.2,
     "tests/test_scan_lifetime.py": 2.1,
+    "tests/test_science_tigerstyle_bounds.py": 0.2,
     "tests/test_scrub_multiline.py": 96.1,
     "tests/test_session_affinity.py": 0.5,
     "tests/test_sft_export.py": 11.8,
@@ -282,6 +317,10 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_spot_gpu_bridge.py": 1.0,
     "tests/test_stale_patch.py": 51.7,
     "tests/test_storage_hygiene.py": 3.5,
+    "tests/test_store_commit_cleanup.py": 0.6,
+    "tests/test_stress_combined.py": 1.8,
+    "tests/test_stress_gateway.py": 7.2,
+    "tests/test_stress_sandboxes.py": 0.1,
     "tests/test_student_error_analysis.py": 16.6,
     "tests/test_swarm_ci_runner.py": 83.5,
     "tests/test_swarm_experiments.py": 16.6,
@@ -289,6 +328,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_task_board.py": 0.6,
     "tests/test_telemetry.py": 3.4,
     "tests/test_telemetry_publish_cli.py": 0.2,
+    "tests/test_telemetry_support_tigerstyle_bounds.py": 0.4,
     "tests/test_telemetry_tigerstyle_bounds.py": 2.4,
     "tests/test_thin_storage.py": 11.8,
     "tests/test_ticket_agent.py": 105.9,
@@ -300,13 +340,17 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_ticket_verifier.py": 7.8,
     "tests/test_ticket_wave_planner.py": 7.8,
     "tests/test_trace_bundle.py": 1.7,
+    "tests/test_trace_evidence.py": 112.4,
     "tests/test_trace_harvester.py": 9.7,
+    "tests/test_training_mission_contract.py": 2.2,
     "tests/test_triage_shadow.py": 1.3,
     "tests/test_turn0_brief.py": 2.4,
     "tests/test_turn_endpoint.py": 10.5,
     "tests/test_turn_endpoint_pack.py": 2.3,
     "tests/test_two_stage_witness.py": 80.0,
+    "tests/test_vast_preflight.py": 0.9,
     "tests/test_wedge_preflight.py": 7.8,
+    "tests/test_wg_peer_manager.py": 0.3,
     "tests/test_witness_admission.py": 43.3,
     "tests/test_witness_decision.py": 131.1,
     "tests/test_witness_lane.py": 3.6,
@@ -316,6 +360,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_worker_build_sha.py": 0.7,
     "tests/test_worker_daemon_pmu.py": 0.1,
     "tests/test_worker_ticket_enforce.py": 10.0,
+    "tests/test_yukon_adapters_tigerstyle_bounds.py": 0.1,
     "tests/test_yukon_commit_golf.py": 18.3,
     "tests/test_yukon_consensus_fast.py": 10.9,
     "tests/test_yukon_proximity_prize.py": 1.1,
@@ -415,6 +460,9 @@ class GateResult(TypedDict, total=False):
     tree_clean: bool
     artifact_violations: list[str]
     commands: list[CommandResult]
+    # Absent when a pytest command left no summary, so the number of skips is unknown.
+    skipped_count: int
+    skipped_tests: list[str]
     timestamp_utc: str
 
 
@@ -446,7 +494,7 @@ def _tree_digest() -> tuple[str, list[str]]:
 
 
 def _gate_commands() -> dict[str, list[list[str]]]:
-    gates: dict[str, list[list[str]]] = {
+    return {
         "lint": [
             ["uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"],
             ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"],
@@ -461,20 +509,17 @@ def _gate_commands() -> dict[str, list[list[str]]]:
         "test": [
             ["uv", "run", "--locked", "pytest"],
         ],
-    }
-    if (ROOT / "scripts" / "arch_lint.py").exists():
-        gates["arch"] = [
+        # Never conditional on the script: a missing one must fail its gate, not drop it.
+        "arch": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"],
-        ]
-    if (ROOT / "scripts" / "docs_check.py").exists():
-        gates["docs"] = [
+        ],
+        "docs": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"],
-        ]
-    if (ROOT / "scripts" / "spec_lock.py").exists():
-        gates["locks"] = [
+        ],
+        "locks": [
             ["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"],
-        ]
-    return gates
+        ],
+    }
 
 
 def _parse_shard(spec: str) -> tuple[int, int]:
@@ -933,6 +978,87 @@ def _merge_shards(parts: list[GateResult]) -> GateResult:
     return merged
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PYTEST_STATUS_TOKEN = r"passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|reruns?"
+_PYTEST_COUNT_EXPR = rf"[0-9]+ (?:{_PYTEST_STATUS_TOKEN})"
+_PYTEST_DURATION_EXPR = (
+    r"(?:[0-9]+h )?(?:[0-9]+m )?[0-9]+(?:\.[0-9]+)?s"
+    r"(?: \((?:[0-9]+ days?, )?[0-9]+:[0-9]{2}:[0-9]{2}\))?"
+)
+_PYTEST_TOTALS_LINE_RE = re.compile(
+    rf"^(?:(?P<bar>=+) )?(?P<counts>no tests ran|{_PYTEST_COUNT_EXPR}(?:, {_PYTEST_COUNT_EXPR})*)"
+    rf" in {_PYTEST_DURATION_EXPR}(?(bar) =+)$"
+)
+_SKIPPED_LINE_RE = re.compile(r"^SKIPPED \[([0-9]+)\] (.+)$", re.MULTILINE)
+
+
+def _is_str_list(raw: object) -> bool:
+    return isinstance(raw, list) and all(isinstance(part, str) for part in cast(list[object], raw))
+
+
+def _valid_commands(raw: object) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for entry in cast(list[object], raw):
+        if not isinstance(entry, dict):
+            return False
+        cmd_dict = cast(dict[str, object], entry)
+        if (
+            not _is_str_list(cmd_dict.get("cmd"))
+            or not isinstance(cmd_dict.get("stdout"), str)
+            or not isinstance(cmd_dict.get("stderr", ""), str)
+        ):
+            return False
+    return True
+
+
+def _parse_pytest_skips(stdout: str) -> tuple[int, list[str]] | None:
+    """Skip count and ``[n] path:line: reason`` entries, or None without a terminal totals line.
+
+    This reads the output and not the JUnit file, which an unsharded run does not write and a
+    cached run does not refresh. Pytest folds skips that share a location and a reason.
+    """
+    # Captured output may contain earlier totals. Only trust the final nonblank line.
+    prefix, _, last_line = _ANSI_RE.sub("", stdout).rstrip().rpartition("\n")
+    totals = _PYTEST_TOTALS_LINE_RE.fullmatch(last_line.strip())
+    if totals is None:
+        return None
+    match = re.search(r"\b([0-9]+) skipped\b", totals["counts"])
+    if match is None:
+        return 0, []
+    _, sep, report = prefix.rpartition(" short test summary info ")
+    entries = [f"[{n}] {where}" for n, where in _SKIPPED_LINE_RE.findall(report)] if sep else []
+    return int(match[1]), entries
+
+
+def _record_skips(result: GateResult) -> None:
+    """Add the skip fields to a gate that ran pytest. Never changes the verdict."""
+    if not _valid_commands(result.get("commands")):
+        return
+    outputs = [
+        c.get("stdout", "") for c in result.get("commands", []) if "pytest" in c.get("cmd", [])
+    ]
+    parsed = [_parse_pytest_skips(stdout) for stdout in outputs]
+    known = [skips for skips in parsed if skips is not None]
+    if not known or len(known) != len(parsed):
+        return
+    result["skipped_count"] = sum(count for count, _ in known)
+    result["skipped_tests"] = [entry for _, entries in known for entry in entries]
+
+
+def _skip_summary(result: GateResult) -> str | None:
+    """One line with the skips per test file, or None if nothing was skipped."""
+    count = result.get("skipped_count", 0)
+    if not count:
+        return None
+    per_file: dict[str, int] = {}
+    for entry in result.get("skipped_tests", []):
+        if (match := re.match(r"\[([0-9]+)\] (.+?)(?::[0-9]+)?(?:: |:$|$)", entry)) is not None:
+            per_file[match[2]] = per_file.get(match[2], 0) + int(match[1])
+    files = ", ".join(f"{name} ({n})" for name, n in sorted(per_file.items()))
+    return f"  skipped: {count}" + (f" in {files}" if files else "")
+
+
 def _run_gates_parallel(
     targets: list[str], gates: dict[str, list[list[str]]], timeout_seconds: float, jobs: int
 ) -> list[GateResult]:
@@ -1074,6 +1200,7 @@ def _parse_runner_gates(stdout: str, targets: list[str]) -> list[GateResult] | N
             or gate.get("ok") != (verdict == "PASSED")
             or not isinstance(gate.get("cache_hit"), bool)
             or not isinstance(gate.get("input_digest"), str)
+            or not _valid_commands(gate.get("commands"))
         ):
             return None
         result = cast(GateResult, gate)
@@ -1285,6 +1412,9 @@ def main(argv: list[str] | None = None) -> int:
         cached = " [cached]" if result.get("cache_hit", False) else ""
         name = result.get("gate", "?")
         print(f"[gate:{name}] {verdict} ({result.get('duration_seconds', 0.0)}s){cached}")
+        _record_skips(result)
+        if (skips := _skip_summary(result)) is not None:
+            print(skips)
         if not is_ok:
             if "error" in result:
                 print(f"  error: {result['error']}")
@@ -1292,6 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"  tree mutated or bytecode left behind: violations={result.get('artifact_violations')}"
                 )
+            if not _valid_commands(result.get("commands")):
+                continue
             for c in result.get("commands", []):
                 if c.get("returncode", 1) != 0:
                     print(f"  cmd failed ({c.get('returncode')}): {' '.join(c.get('cmd', []))}")

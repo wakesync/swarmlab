@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
-// last_checked_digest: 7fe3543d47117c8047f142868109657e810a552eba4831ddda0cba78c8165f52
+// last_checked_digest: ac199df41720d6d2cfe6b16ba143a18f8615001d4ffb069bb5c56690c529df67
 // budget models exhaustion. Only the CLI reports a replacement, an overrun or
 // another failure reason as exit 1; rank and reasons are tested in Python. code is the lifecycle
 // jail check; after it passes, the CLI reports overrun or unavailable final
@@ -158,4 +158,8 @@ module fleet_runner_lifecycle {
     s' = { ...s, visible: 2, receipts: s.receipts + 1, late: 2 } else step
   action buggyLeakStep = if (s.phase == "draining_normal" and pending)
     s' = s.with("phase", "stopped") else step
+  action buggyUnownedCloseStep = if (s.pipe_open and s.reader_owner == "none")
+    s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } else step
+  action buggyUncountedCloseStep = if (s.pipe_open and s.reader_owner == "dispatcher")
+    s' = s.with("pipe_open", false) else step
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 from collections.abc import Callable
 
@@ -12,10 +13,18 @@ ROUNDS = 3
 def best_cpu(check: Callable[[], object], samples: int = SAMPLES) -> float:
     """Fastest CPU time of this thread. Noise only ever adds time."""
     best = float("inf")
-    for _ in range(samples):
-        start = time.thread_time()
-        check()
-        best = min(best, time.thread_time() - start)
+    # Only the large input may trigger a gen-2 sweep of unrelated prior-test objects.
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.disable()
+    try:
+        for _ in range(samples):
+            start = time.thread_time()
+            check()
+            best = min(best, time.thread_time() - start)
+    finally:
+        if was_enabled:
+            gc.enable()
     return best
 
 

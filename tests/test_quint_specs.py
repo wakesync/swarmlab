@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -25,7 +26,12 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
+    "portfolio_allocation",
+    "gpu_slot_pool_lifecycle",
+    "referee_two_gate",
+    "map_elites_archive",
     "task_ownership",
     "harness_turns",
     OUTBOX,
@@ -51,6 +57,7 @@ LIFECYCLES = (
     COORD,
     GROUNDING,
     SRPS_RSI,
+    REMOTE,
 )
 
 
@@ -94,6 +101,40 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample portfolio_allocation inv_worker_room step=overbook seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_hill_max step=overfill seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_inference step=crossTier seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_eligible step=wakePaused seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_eligible step=useDrained seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_totals step=miscount seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_minimums step=lowFirst seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_exhausted step=oneRound seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_proportional step=strict seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_placement step=firstFit seed=35 exit=1",
+        "PASS counterexample portfolio_allocation inv_capped_flag step=flagFull seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_reserve step=reuseDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_refusal step=partial seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_release step=splitLease seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_teardown step=forgetDirty seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_quarantine step=skipActive seed=35 exit=1",
+        "PASS counterexample gpu_slot_pool_lifecycle inv_clear step=clearLive seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_two_gate step=uncertain seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_disabled step=forceDisabled seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_single step=dropStop seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_minimums step=early seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_advisory step=trustBench seed=35 exit=1",
+        "PASS counterexample referee_two_gate inv_streak step=resetIgnored seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_bin step=binStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_capacity step=overflowStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_history step=forgetStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_duplicate step=reuseStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_baseline step=baselineStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_dominance step=weakStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_victim step=victimStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_champion step=tieStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_counters step=creditStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_parents step=excludeStep seed=35 exit=1",
+        "PASS counterexample map_elites_archive inv_parents step=reserveStep seed=35 exit=1",
         "PASS counterexample task_ownership inv_create step=overwrite seed=35 exit=1",
         "PASS counterexample task_ownership inv_claim step=steal seed=35 exit=1",
         "PASS counterexample task_ownership inv_complete step=foreign seed=35 exit=1",
@@ -179,6 +220,8 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {FLEET} inv_strict_jail_precedence step=buggyMaskStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_no_double_reader_close step=buggyCloseStep seed=35 exit=1",
         f"PASS counterexample {FLEET} inv_stopped_clean step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUnownedCloseStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_reader_accounted step=buggyUncountedCloseStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_capacity step=buggyCapacityStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_binding step=buggyBindingStep seed=35 exit=1",
         "PASS counterexample multi_host_witness_quorum inv_independence step=buggyIndependenceStep seed=35 exit=1",
@@ -193,6 +236,10 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {RLVR} inv_shutdown_drained step=buggyStopStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyLeakStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggyOverbookStep seed=35 exit=1",
+        f"PASS counterexample {RLVR} inv_capacity_bounds step=buggySelfGradeStep seed=35 exit=1",
         f"PASS counterexample {ENV} inv_one_rpc step=unlocked seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=closing seed=35 exit=1",
         f"PASS counterexample {ENV} inv_no_late_work step=thaw seed=35 exit=1",
@@ -204,6 +251,10 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_at_most_one_launch step=retryLaunchStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_no_release_after_commit step=refundCommittedStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_capacity_accounting step=leakSlotStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_deadlines step=extendDeadlineStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_bounded_tokens_and_debt step=buggyLogicalStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_unique_runnable_owner step=buggyDualOwnerStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyStaleThawStep seed=35 exit=1",
@@ -317,7 +368,70 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {SRPS_RSI} inv_rollback_guard_anchored step=buggyUnanchoredRollbackStep seed=35 exit=1",
         f"PASS counterexample {SRPS_RSI} inv_earlier_regression_sticky step=buggyStickyHoldStep seed=35 exit=1",
         f"PASS counterexample {SRPS_RSI} inv_retired_artifacts_excluded step=buggyRetiredBaselineStep seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_deadline step=lateRetry seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_reservation step=changedHost seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_nonce step=reuseNonce seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_parent step=swapParent seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_mirror step=skipMirror seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_signature step=skipSignature seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_hostile step=countAccepted seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_cap step=promote seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_receipt step=trustDraft seed=35 exit=1",
     }
+
+
+def test_critical_drift_inputs_are_pinned() -> None:
+    # Independent floors catch coordinated pruning of the manifest and model headers.
+    coverage = json.loads((SPECS / "coverage.json").read_text())
+    required = {
+        "durable_recovery": {
+            "src/swarmlab/cluster/recovery_bundle.py",
+            "src/swarmlab/cluster/resume.py",
+            "src/swarmlab/core/durable_recovery.py",
+        },
+        "firecracker_thin_handoff": {
+            "src/swarmlab/cluster/worker_daemon.py",
+            "src/swarmlab/core/firecracker_thin_handoff.py",
+            "src/swarmlab/core/thin_storage.py",
+            "src/swarmlab/sandbox/firecracker.py",
+            "src/swarmlab/sandbox/hibernation_adapter.py",
+            "src/swarmlab/sandbox/thin_storage.py",
+        },
+        "fleet_runner_lifecycle": {
+            "src/swarmlab/cluster/fleet_runner.py",
+            "src/swarmlab/cluster/witness_admission.py",
+            "src/swarmlab/contracts/ledger_db.py",
+            "src/swarmlab/core/fleet_runner.py",
+            "src/swarmlab/harness/live_agent.py",
+        },
+        "gateway_lease_lifecycle": {
+            "src/swarmlab/cluster/gateway_lease.py",
+            "src/swarmlab/core/gateway_lease.py",
+        },
+        "jobticket_lifecycle": {
+            "src/swarmlab/cluster/redemption.py",
+            "src/swarmlab/cluster/ticket_issuer.py",
+            "src/swarmlab/cluster/worker_ticket.py",
+            "src/swarmlab/core/jobticket.py",
+            "tests/test_itf_jobticket.py",
+        },
+        "multi_host_witness_quorum": {
+            "src/swarmlab/cluster/witness_admission.py",
+            "src/swarmlab/cluster/witness_quorum_audit.py",
+            "src/swarmlab/core/multi_host_witness_quorum.py",
+            "src/swarmlab/mcp/witness.py",
+        },
+        "relay_lineage": {
+            "src/swarmlab/core/relay.py",
+            "tests/test_relay_itf.py",
+        },
+        "rlvr_session_lifecycle": {
+            "src/swarmlab/core/rlvr_session.py",
+            "src/swarmlab/rlvr/env_server.py",
+        },
+    }
+    for model, paths in required.items():
+        assert paths <= set(coverage[model]), model
 
 
 def test_drift_rejects_changed_source(tmp_path: Path) -> None:
@@ -339,3 +453,24 @@ def test_drift_rejects_changed_source(tmp_path: Path) -> None:
     (tmp_path / "src/swarmlab/core/rlvr_session.py").write_text("# changed")
     with pytest.raises(ValueError, match="covered files changed"):
         verify(tmp_path, spec)
+
+
+@pytest.mark.parametrize("spec", sorted(SPECS.glob("*.qnt")), ids=lambda path: path.stem)
+def test_drift_rejects_rehashed_subset(spec: Path, tmp_path: Path) -> None:
+    import hashlib
+    import runpy
+    import shutil
+
+    directory = shutil.copytree(SPECS, tmp_path / "quint")
+    source = "src/swarmlab/core/relay.py"
+    digest = hashlib.sha256(source.encode() + b"\0" + (ROOT / source).read_bytes() + b"\0")
+    changed = directory / spec.name
+    changed.write_text(
+        f"// covered_files: {source}\n// last_checked_digest: {digest.hexdigest()}\n"
+    )
+    verify = runpy.run_path(str(ROOT / "scripts/check_spec_drift.py"))["verify"]
+    with pytest.raises(ValueError, match="drift inputs differ"):
+        verify(ROOT, changed)
+    changed.unlink()
+    with pytest.raises(ValueError, match="Quint coverage mismatch"):
+        verify(ROOT, next(directory.glob("*.qnt")))

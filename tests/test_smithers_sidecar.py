@@ -76,6 +76,11 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
     ):
         shutil.copy2(REPO_ROOT / rel, repo / rel)
 
+    # The real script needs every problem pack.
+    (repo / "scripts" / "spec_lock.py").write_text('"""Minimal lock check."""\n', encoding="utf-8")
+    (repo / "problems" / "demo").mkdir(parents=True)
+    (repo / "problems" / "demo" / "lock.json").write_text("{}\n", encoding="utf-8")
+
     (repo / "README.md").write_text(
         "# Temp SwarmLab\n\nSee [Architecture](docs/ARCHITECTURE.md) and [Guide](docs/GUIDE.md).\n",
         encoding="utf-8",
@@ -105,6 +110,7 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
 
     (repo / "specs/quint").mkdir(parents=True)
     digest = hashlib.sha256(b"uv.lock\0" + (repo / "uv.lock").read_bytes() + b"\0").hexdigest()
+    (repo / "specs/quint/coverage.json").write_text(json.dumps({"minimal": ["uv.lock"]}))
     (repo / "specs/quint/minimal.qnt").write_text(
         f"// covered_files: uv.lock\n// last_checked_digest: {digest}\nmodule minimal {{}}\n"
     )
@@ -194,7 +200,7 @@ def test_no_smithers_python_fallback(tmp_path: Path) -> None:
     assert receipt["orchestrator"] == "python-fallback"
 
     by_name = _gates_by_name(receipt)
-    assert set(by_name.keys()) == {"lint", "types", "test", "quint", "arch", "docs"}
+    assert set(by_name.keys()) == {"lint", "types", "test", "quint", "arch", "docs", "locks"}
     for gate in by_name.values():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "python-fallback"
@@ -232,7 +238,7 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     assert (flows_dir / "step-cache.sqlite").is_file()
 
     gates1 = _gates_by_name(receipt1)
-    assert set(gates1.keys()) == {"lint", "types", "test", "quint", "arch", "docs"}
+    assert set(gates1.keys()) == {"lint", "types", "test", "quint", "arch", "docs", "locks"}
     node = "tests/test_quint_specs.py::test_lifecycle_simulations"
     assert "scripts/check_spec_drift.py" in gates1["quint"]["commands"][0]["cmd"]
     assert gates1["quint"]["commands"][1]["cmd"].count(node) == 1
@@ -1571,3 +1577,11 @@ def test_empty_python_version_bypasses_warm_sidecar_cache(tmp_path: Path) -> Non
         assert len(warm_rows) == 1
         assert run("")["cache_hit"] is False
         assert db.execute(query).fetchall() == warm_rows
+
+
+def test_test_and_quint_targets_track_specs_and_problems() -> None:
+    package = (SIDECAR_DIR / "PACKAGE.ts").read_text()
+    sources = package.split("const test = S.Filegroup({", 1)[1].split("});", 1)[0]
+    assert 'S.glob("//specs/**")' in sources
+    assert 'S.glob("//problems/**")' in sources
+    assert "quint: test" in package.split("targets:", 1)[1]
