@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/cluster/redemption.py, src/swarmlab/cluster/worker_ticket.py, src/swarmlab/cluster/ticket_issuer.py, src/swarmlab/core/jobticket.py, tests/test_itf_jobticket.py
-// last_checked_digest: 7a2ae07be1bc6022155ff3c714f45907703680707df1312275901403bf3e024e
+// last_checked_digest: 3013c93b819d41baa8a76ad8f27c2a373e3a8d7bd00e84ebb3d51ff8158c9caf
 // JobTicket v2: one durable writer, two different nonces, one execution slot.
 // Sampled safety only. Trust durable storage and witness continuity (no rollback).
 // Defer multi-party issuer accounting, unused-grant expiry reconciliation and
@@ -152,9 +152,24 @@ module jobticket_lifecycle {
       .union(s.receipts.map(r => deliver(r, mode)))
   }
 
-  // Sample distinct successor states, not weighted fault or key draws.
+  // Keep long-lived executions in the sample without dropping any edge.
+  // Prefer commit, dispatch and completion, then advance the VM clock. A
+  // crash just before expiry exercises the offline supervisor as well.
+  def progress(n: State): bool =
+    if (s.vms != Set())
+      n.now > s.now or s.vms.exists(k => {
+        val t = s.tickets.get(k)
+        (t.phase == "committed" and n.tickets.get(k).phase == "running") or
+        (s.online and not(n.online) and s.now + 1 == t.deadline)
+      })
+    else n.vms != Set() or n.pending.size() > s.pending.size() or
+      s.slots.exists(k => s.tickets.get(k).phase == "held" and n.tickets.get(k).phase == "committed")
+
   action stepWith(mode: str): bool = {
-    nondet nextState = successors(mode).oneOf()
+    val choices = successors(mode)
+    val focus = choices.filter(n => progress(n))
+    nondet draw = 1.to(4).oneOf()
+    nondet nextState = (if (draw < 4 and focus != Set()) focus else choices).oneOf()
     s' = nextState
   }
   action step = stepWith("fixed")

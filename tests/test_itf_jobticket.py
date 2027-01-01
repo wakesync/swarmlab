@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -303,6 +304,7 @@ def test_quint_successors(tmp_path: Path) -> None:
     assert len(paths) == 50
     machine = Lifecycle()
     covered: set[str] = set()
+    positions: Counter[str] = Counter()
     for path in paths:
         text = path.read_text()
         trace = json.loads(text)
@@ -316,11 +318,30 @@ def test_quint_successors(tmp_path: Path) -> None:
         assert len(states) == 41
         for state, row in zip(states[:-1], load_itf_trace(text)[1:], strict=True):
             actions = list(machine.actions(state))
+            due = state.now + 1
+            if state.online and any(
+                t.phase in ("committed", "running") and t.deadline == due for t in state.tickets
+            ):
+                positions["ticket_due"] += 1
+            for k in state.vms:
+                ticket = state.get(k)
+                if ticket.deadline == due:
+                    positions["online_due" if state.online else "offline_due"] += 1
+                if ("restart", 0) in actions and ticket.phase in ("running", "committed"):
+                    positions[f"restart_{ticket.phase}"] += 1
             covered.update(op for op, _ in actions)
             candidates = {machine.step(state, a) for a in actions}
             projected = [machine.project(candidate) for candidate in candidates]
             expected = load_itf_trace(json.dumps({"vars": ["s"], "states": projected}))
             assert frozenset(item["s"] for item in expected) == row["edges"], state
+    print(f"Sampled source positions: {positions}")
+    assert set(positions) == {
+        "ticket_due",
+        "online_due",
+        "offline_due",
+        "restart_running",
+        "restart_committed",
+    }
     assert covered == {
         "idle",
         "tick",
