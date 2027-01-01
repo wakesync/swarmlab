@@ -352,6 +352,8 @@ class FirecrackerHibernationAdapter[R]:
                 return
             _require(s.phase in ("paused", "sealed") and self._layout(vm) == s.layout)
             s.phase = "uncertain"
+            # The guest may run from here on, even if a request fails. Never wake the old image.
+            s.sealed = False
             vm.api("PATCH", "/vm", {"state": "Resumed"})
             self._rebind(vm)
             self._activate(vm, s)
