@@ -26,6 +26,7 @@ COORD = "cluster_coordinator_lifecycle"
 GROUNDING = "harness_grounding_lifecycle"
 SRPS_RSI = "srps_harness_rsi_lifecycle"
 OUTBOX = "ticket_issuer_outbox_lifecycle"
+REMOTE = "remote_witness_lifecycle"
 LIFECYCLES = (
     "task_ownership",
     "harness_turns",
@@ -52,6 +53,7 @@ LIFECYCLES = (
     COORD,
     GROUNDING,
     SRPS_RSI,
+    REMOTE,
 )
 
 
@@ -318,6 +320,15 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {SRPS_RSI} inv_rollback_guard_anchored step=buggyUnanchoredRollbackStep seed=35 exit=1",
         f"PASS counterexample {SRPS_RSI} inv_earlier_regression_sticky step=buggyStickyHoldStep seed=35 exit=1",
         f"PASS counterexample {SRPS_RSI} inv_retired_artifacts_excluded step=buggyRetiredBaselineStep seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_deadline step=lateRetry seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_reservation step=changedHost seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_nonce step=reuseNonce seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_parent step=swapParent seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_mirror step=skipMirror seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_signature step=skipSignature seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_hostile step=countAccepted seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_cap step=promote seed=35 exit=1",
+        f"PASS counterexample {REMOTE} inv_receipt step=trustDraft seed=35 exit=1",
     }
 
 
