@@ -866,6 +866,7 @@ def test_validate_score_accepts_genuine_signed_firecracker_pass() -> None:
         signed_receipt=receipt,
         expected_patch_bytes=patch.encode("utf-8"),
         expected_env_id="f" * 32,
+        session_host="worker-a.internal",
         seen_nonces=nonces,
     )
 
@@ -924,6 +925,7 @@ def test_validate_score_accepts_verified_oracle_with_embedded_hostile_attestatio
         signed_receipt=receipt,
         expected_patch_bytes=patch.encode("utf-8"),
         expected_hostile_commands=(HOSTILE_CMD,),
+        session_host="worker-a.internal",
         min_evidence_level=EvidenceLevel.VERIFIED_ORACLE,
     )
 
@@ -1370,6 +1372,7 @@ def test_validate_score_preserves_genuine_fail_despite_pass_evidence_floor() -> 
         ledger_attempt=attempt,
         signed_receipt=fail_rcpt,
         expected_patch_bytes=patch.encode("utf-8"),
+        session_host="worker-a.internal",
         min_evidence_level=EvidenceLevel.VERIFIED_ORACLE,
     )
 
@@ -1417,6 +1420,7 @@ def test_validate_score_accepts_deterministic_policy_failures_not_as_witness_pas
             "verdict": None,
             "reward": 0.0,
             "learning_reward": 0.0,
+            "metric_value": None,
             "trainable": True,
             "anti_vacuity": {"checked": False, "state": "not_run", "ok": None},
         },
@@ -1430,6 +1434,29 @@ def test_validate_score_accepts_deterministic_policy_failures_not_as_witness_pas
     assert res_no_patch.classification is ScoreClassification.POLICY_FAILURE
     assert res_no_patch.policy_failure_kind is PolicyFailureKind.NO_PATCH
     assert res_no_patch.reward == 0.0
+
+    # sensitive_patch
+    res_sensitive = validate_score(
+        {
+            "env_id": "f" * 32,
+            "status": "sensitive_patch",
+            "verdict": None,
+            "reward": -1.0,
+            "learning_reward": -1.0,
+            "metric_value": None,
+            "evidence_level": 0,
+            "trainable": True,
+            "anti_vacuity": {"checked": False, "state": "not_run", "ok": None},
+        },
+        binding=binding,
+        trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
+    )
+    assert res_sensitive.valid is True
+    assert res_sensitive.positive_eligible is False
+    assert res_sensitive.invalid_group is False
+    assert res_sensitive.classification is ScoreClassification.POLICY_FAILURE
+    assert res_sensitive.policy_failure_kind is PolicyFailureKind.SENSITIVE_PATCH
+    assert res_sensitive.reward == -1.0
 
     # Static patch-guard rejection (genuine hostile patch touching test_public.py, valid hex64 id)
     patch = _sample_patch("test_public.py")
@@ -1563,7 +1590,7 @@ def test_run_episode_truncates_at_max_turns_and_closes_on_reset_mismatch() -> No
     assert client_bad_pid.close_calls == ["8" * 32]
 
 
-def test_validate_score_timeout_valid_and_rejected_vacuous_requires_corroboration() -> None:
+def test_validate_score_timeout_valid_and_witness_rejected_vacuous_fail_closed() -> None:
     binding = _make_binding()
     patch = _sample_patch(binding.filename)
     attempt = _make_attempt(binding, patch)
@@ -1593,8 +1620,8 @@ def test_validate_score_timeout_valid_and_rejected_vacuous_requires_corroboratio
     assert res_timeout.reward is not None and math.isclose(res_timeout.reward, -0.5, abs_tol=1e-9)
     assert res_timeout.signature_verified is True
 
-    # 2. Signed FAIL relabeled as REJECTED_VACUOUS without corroborated anti-vacuity evidence
-    # MUST be rejected fail-closed (signed outcome "fail" cannot distinguish FAIL vs VACUOUS).
+    # 2. Signed FAIL relabeled as REJECTED_VACUOUS MUST be rejected fail-closed
+    # (signed outcome "fail" cannot distinguish FAIL from REJECTED_VACUOUS).
     genuine_fail = _sign_receipt(
         binding,
         attempt,
@@ -1619,12 +1646,16 @@ def test_validate_score_timeout_valid_and_rejected_vacuous_requires_corroboratio
     assert res_relabeled.positive_eligible is False
     assert res_relabeled.invalid_group is True
     assert res_relabeled.classification is ScoreClassification.INVALID
-    assert any("corroborated" in r for r in res_relabeled.reasons)
+    assert any("cannot distinguish" in r for r in res_relabeled.reasons)
 
-    # 3. Corroborated REJECTED_VACUOUS (bound verifier_stdout + gate.check_verifier_output) passes.
-    vacuous_stdout = "VACUOUS_MARKER_FAIL\n"
+    # 3. Witness-stage REJECTED_VACUOUS is STILL rejected fail-closed (invalid_group=True)
+    # EVEN when bound verifier_stdout and an expected_targets gate are supplied, because
+    # ordinary failing output also lacks expected targets and signed "fail" cannot
+    # distinguish REJECTED_VACUOUS from FAIL without a distinct signed outcome/exit code.
+    expected_targets = ("test_expected_target",)
+    failing_stdout = "FAILED: assertion error before expected targets ran\n"
 
-    class _VacuousGate:
+    class _ExpectedTargetsGate:
         @property
         def hostile_commands(self) -> tuple[str, ...]:
             return ()
@@ -1633,49 +1664,66 @@ def test_validate_score_timeout_valid_and_rejected_vacuous_requires_corroboratio
             return GateDecision(ok=True, touched_paths=problem.allowed_paths)
 
         def check_verifier_output(self, stdout: str) -> str | None:
-            return "vacuous output marker" if "VACUOUS_MARKER_FAIL" in stdout else None
+            missing = [t for t in expected_targets if t not in stdout]
+            return f"missing expected targets: {missing}" if missing else None
 
-    corroborated_rcpt = _sign_receipt(
+    vacuous_rcpt = _sign_receipt(
         binding,
         attempt,
         verdict=Verdict.REJECTED_VACUOUS,
         metric_value=None,
         evidence_level=EvidenceLevel.UNTESTED,
         security_acceptance=True,
-        stdout_override=vacuous_stdout,
+        stdout_override=failing_stdout,
     )
-    res_corroborated = validate_score(
-        _make_score_payload(binding, attempt, corroborated_rcpt),
+    res_vacuous_with_gate = validate_score(
+        _make_score_payload(binding, attempt, vacuous_rcpt),
         binding=binding,
         trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
         ledger_attempt=attempt,
-        signed_receipt=corroborated_rcpt,
+        signed_receipt=vacuous_rcpt,
         expected_patch_bytes=patch.encode("utf-8"),
-        gate=_VacuousGate(),
-        verifier_stdout=vacuous_stdout,
+        gate=_ExpectedTargetsGate(),
+        verifier_stdout=failing_stdout,
     )
-    assert res_corroborated.valid is True
-    assert res_corroborated.positive_eligible is False
-    assert res_corroborated.invalid_group is False
-    assert res_corroborated.classification is ScoreClassification.VERIFIED_NEGATIVE
-    assert res_corroborated.verdict is Verdict.REJECTED_VACUOUS
-    assert res_corroborated.reward is not None and math.isclose(
-        res_corroborated.reward, -1.0, abs_tol=1e-9
-    )
+    assert res_vacuous_with_gate.valid is False
+    assert res_vacuous_with_gate.positive_eligible is False
+    assert res_vacuous_with_gate.invalid_group is True
+    assert res_vacuous_with_gate.classification is ScoreClassification.INVALID
+    assert any("cannot distinguish" in r for r in res_vacuous_with_gate.reasons)
 
-    # Wrong verifier_stdout (sha256 does not match signed receipt) -> rejected fail-closed.
-    res_wrong_stdout = validate_score(
-        _make_score_payload(binding, attempt, corroborated_rcpt),
+    # Relabeled genuine FAIL with the exact same failing stdout + expected_targets gate
+    # is also rejected fail-closed as invalid_group=True.
+    fail_with_stdout = _sign_receipt(
+        binding,
+        attempt,
+        verdict=Verdict.FAIL,
+        metric_value=None,
+        evidence_level=EvidenceLevel.UNTESTED,
+        security_acceptance=True,
+        stdout_override=failing_stdout,
+    )
+    relabeled_with_stdout = fail_with_stdout.model_copy(
+        update={"verdict": Verdict.REJECTED_VACUOUS}
+    )
+    relabeled_with_stdout = relabeled_with_stdout.model_copy(
+        update={"receipt_id": compute_receipt_id(relabeled_with_stdout)}
+    )
+    res_relabeled_with_gate = validate_score(
+        _make_score_payload(binding, attempt, relabeled_with_stdout),
         binding=binding,
         trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
         ledger_attempt=attempt,
-        signed_receipt=corroborated_rcpt,
+        signed_receipt=relabeled_with_stdout,
         expected_patch_bytes=patch.encode("utf-8"),
-        gate=_VacuousGate(),
-        verifier_stdout="VACUOUS_MARKER_FAIL forged\n",
+        gate=_ExpectedTargetsGate(),
+        verifier_stdout=failing_stdout,
     )
-    assert res_wrong_stdout.valid is False
-    assert res_wrong_stdout.invalid_group is True
+    assert res_relabeled_with_gate.valid is False
+    assert res_relabeled_with_gate.positive_eligible is False
+    assert res_relabeled_with_gate.invalid_group is True
+    assert res_relabeled_with_gate.classification is ScoreClassification.INVALID
+    assert any("cannot distinguish" in r for r in res_relabeled_with_gate.reasons)
 
 
 # ---------------------------------------------------------------------------
@@ -1934,6 +1982,22 @@ def test_validate_score_accepts_distinct_raw_session_host_and_witness() -> None:
     assert res.positive_eligible is True
     assert res.distinct_hosts_verified is True
 
+    # Without raw session_host, slug-only comparison still runs fail-closed for collisions,
+    # but distinct_hosts_verified MUST remain False (never overstated from a lossy slug).
+    res_slug_only = validate_score(
+        score,
+        binding=binding,
+        trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
+        ledger_attempt=attempt,
+        signed_receipt=receipt,
+        expected_patch_bytes=patch.encode("utf-8"),
+        session_host=None,
+        require_distinct_hosts=True,
+    )
+    assert res_slug_only.valid is True
+    assert res_slug_only.positive_eligible is True
+    assert res_slug_only.distinct_hosts_verified is False
+
 
 def test_validate_score_tightens_static_rejection_and_no_patch() -> None:
     binding = _make_binding()
@@ -2026,6 +2090,42 @@ def test_validate_score_tightens_static_rejection_and_no_patch() -> None:
     assert res_nopatch_with_att.invalid_group is True
     assert any("ledger_attempt" in r for r in res_nopatch_with_att.reasons)
 
+    # 6. Contradictory no_patch / sensitive_patch payloads fail closed as invalid_group=True.
+    for unverified_status, penalty in (("no_patch", 0.0), ("sensitive_patch", -1.0)):
+        base_payload: dict[str, object] = {
+            "env_id": "f" * 32,
+            "status": unverified_status,
+            "verdict": None,
+            "reward": penalty,
+            "learning_reward": penalty,
+            "metric_value": None,
+            "evidence_level": None,
+            "trainable": True,
+            "anti_vacuity": {"checked": False, "state": "not_run", "ok": None},
+        }
+        contradictory_variants: list[dict[str, object]] = [
+            {**base_payload, "receipt_id": "a" * 64},
+            {**base_payload, "attempt_id": "b" * 64},
+            {**base_payload, "metric_value": 1.25},
+            {**base_payload, "evidence_level": 1},
+            {**base_payload, "evidence_level": False},
+            {**base_payload, "anti_vacuity": {"checked": True, "state": "not_run"}},
+            {**base_payload, "anti_vacuity": {"checked": False, "state": "ok"}},
+            {**base_payload, "anti_vacuity": None},
+            {k: v for k, v in base_payload.items() if k != "learning_reward"},
+            {**base_payload, "learning_reward": penalty + 0.5},
+            {**base_payload, "trainable": False},
+        ]
+        for bad_payload in contradictory_variants:
+            res_bad_unverified = validate_score(
+                bad_payload,
+                binding=binding,
+                trusted_witness_pubkeys=(WITNESS_KEY.public_key_hex,),
+            )
+            assert res_bad_unverified.valid is False, bad_payload
+            assert res_bad_unverified.invalid_group is True, bad_payload
+            assert res_bad_unverified.classification is ScoreClassification.INVALID, bad_payload
+
 
 def test_run_episode_model_output_bounds_return_malformed_action_without_stepping() -> None:
     binding = _make_binding()
@@ -2089,6 +2189,88 @@ def test_run_episode_model_output_bounds_return_malformed_action_without_steppin
     assert res_deep_dict.closed is True
     assert client_deep_dict.step_calls == []
     assert client_deep_dict.close_calls == ["3" * 32]
+
+    # 4. Over-nested PolicyTurn.action (> MAX_ACTION_NESTING_DEPTH) -> MALFORMED_ACTION,
+    # zero steps, env closed (must not abort episode with ValueError).
+    deep_40: dict[str, object] = {"leaf": 1}
+    for _ in range(40):
+        deep_40 = {"nested": deep_40}
+    client_deep_turn_action = _FakeEnvClient(env_id="4" * 32)
+    res_deep_turn_action = run_episode(
+        client_deep_turn_action,
+        binding,
+        lambda _m: PolicyTurn(
+            message={"content": "x"},
+            action={"tool": "read_file", "args": deep_40},
+        ),
+        retry_backoff_s=0.0,
+    )
+    assert res_deep_turn_action.outcome is EpisodeOutcome.POLICY_FAILURE
+    assert res_deep_turn_action.policy_failure_kind is PolicyFailureKind.MALFORMED_ACTION
+    assert res_deep_turn_action.malformed_action_count == 1
+    assert res_deep_turn_action.score_payload is None
+    assert res_deep_turn_action.closed is True
+    assert res_deep_turn_action.tool_calls == ()
+    assert client_deep_turn_action.step_calls == []
+    assert client_deep_turn_action.score_calls == []
+    assert client_deep_turn_action.close_calls == ["4" * 32]
+
+    # 5. Over-nested PolicyTurn.message.tool_calls (> MAX_ACTION_NESTING_DEPTH) ->
+    # MALFORMED_ACTION, zero steps, env closed.
+    client_deep_turn_msg = _FakeEnvClient(env_id="a" * 32)
+    res_deep_turn_msg = run_episode(
+        client_deep_turn_msg,
+        binding,
+        lambda _m: PolicyTurn(
+            message={
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": deep_40}},
+                ]
+            }
+        ),
+        retry_backoff_s=0.0,
+    )
+    assert res_deep_turn_msg.outcome is EpisodeOutcome.POLICY_FAILURE
+    assert res_deep_turn_msg.policy_failure_kind is PolicyFailureKind.MALFORMED_ACTION
+    assert res_deep_turn_msg.malformed_action_count == 1
+    assert res_deep_turn_msg.score_payload is None
+    assert res_deep_turn_msg.closed is True
+    assert res_deep_turn_msg.tool_calls == ()
+    assert client_deep_turn_msg.step_calls == []
+    assert client_deep_turn_msg.score_calls == []
+    assert client_deep_turn_msg.close_calls == ["a" * 32]
+
+    # 6. Unrelated ValueError raised inside policy MUST NOT be swallowed (still closes env).
+    client_policy_bug = _FakeEnvClient(env_id="b" * 32)
+
+    def buggy_policy(_messages: Sequence[Mapping[str, object]]) -> PolicyTurn:
+        raise ValueError("unrelated policy bug")
+
+    with pytest.raises(ValueError, match="unrelated policy bug"):
+        run_episode(client_policy_bug, binding, buggy_policy, retry_backoff_s=0.0)
+    assert client_policy_bug.step_calls == []
+    assert client_policy_bug.close_calls == ["b" * 32]
+
+    # 7. Explicit PolicyTurn.action MUST NOT bypass MAX_ACTIONS_PER_TURN on message.tool_calls.
+    client_explicit_action_bypass = _FakeEnvClient(env_id="c" * 32)
+    res_explicit_bypass = run_episode(
+        client_explicit_action_bypass,
+        binding,
+        lambda _m: PolicyTurn(
+            message={"role": "assistant", "content": None, "tool_calls": too_many_calls},
+            action={"tool": "finish", "args": {"summary": "bypass"}},
+        ),
+        retry_backoff_s=0.0,
+    )
+    assert res_explicit_bypass.outcome is EpisodeOutcome.POLICY_FAILURE
+    assert res_explicit_bypass.policy_failure_kind is PolicyFailureKind.MALFORMED_ACTION
+    assert res_explicit_bypass.malformed_action_count == 1
+    assert res_explicit_bypass.score_payload is None
+    assert res_explicit_bypass.closed is True
+    assert res_explicit_bypass.tool_calls == ()
+    assert client_explicit_action_bypass.step_calls == []
+    assert client_explicit_action_bypass.score_calls == []
+    assert client_explicit_action_bypass.close_calls == ["c" * 32]
 
 
 def test_validate_score_non_finite_receipt_metric_returns_invalid_group_not_exception() -> None:

@@ -15,10 +15,10 @@ Provides two decoupled building blocks for V1-E-06 env_server rollouts:
   verifies RFC 8032 Ed25519 signatures via Layer-0 contract helpers, enforces
   strict positive-grade / Arm-D acceptance criteria, checks top-level
   ``reward`` against ``learning_reward`` (ignoring ``info.frontier_reward`` and
-  promotion bookkeeping), preserves conclusive ``FAIL`` / ``TIMEOUT`` (and
-  corroborated ``REJECTED_VACUOUS``) verdicts as valid negative grades without
-  applying the ``PASS`` evidence floor, and marks infrastructure errors or
-  broken proofs ``invalid_group=True``.
+  promotion bookkeeping), preserves conclusive ``FAIL`` / ``TIMEOUT`` verdicts
+  as valid negative grades without applying the ``PASS`` evidence floor, marks
+  Witness-stage ``REJECTED_VACUOUS`` fail-closed as ``invalid_group=True``, and
+  marks infrastructure errors or broken proofs ``invalid_group=True``.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ _LOGPROB_EPS = 1e-8
 _NO_PATCH_PENALTY = 0.0
 _SENSITIVE_PATCH_PENALTY = -1.0
 _STATIC_REJECT_PENALTY = compute_reward_scalar(Verdict.REJECTED_HOSTILE)
-_CONCLUSIVE_NEGATIVE_VERDICTS = frozenset((Verdict.FAIL, Verdict.TIMEOUT, Verdict.REJECTED_VACUOUS))
+_CONCLUSIVE_NEGATIVE_VERDICTS = frozenset((Verdict.FAIL, Verdict.TIMEOUT))
 _WITNESS_SCORED_VERDICTS = frozenset(
     (Verdict.PASS, Verdict.FAIL, Verdict.TIMEOUT, Verdict.REJECTED_VACUOUS)
 )
@@ -180,6 +180,10 @@ class EnvClientProtocol(Protocol):
     def close(self, env_id: str) -> Mapping[str, object]: ...
 
 
+class _PayloadNestingError(ValueError):
+    """Internal error raised when a policy payload exceeds MAX_ACTION_NESTING_DEPTH."""
+
+
 def _exceeds_nesting_depth(value: object, max_depth: int = MAX_ACTION_NESTING_DEPTH) -> bool:
     """Iteratively check whether container nesting exceeds ``max_depth``."""
     stack: list[tuple[object, int]] = [(value, 0)]
@@ -200,7 +204,7 @@ def _exceeds_nesting_depth(value: object, max_depth: int = MAX_ACTION_NESTING_DE
 
 def _freeze_value(value: object, *, depth: int = 0) -> object:
     if depth > MAX_ACTION_NESTING_DEPTH:
-        raise ValueError("nested payload exceeds recursion bound")
+        raise _PayloadNestingError("nested payload exceeds recursion bound")
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
         frozen: dict[str, object] = {}
@@ -402,9 +406,8 @@ def _tool_call_id(call: object) -> str | None:
 def _extract_turn_actions(
     turn: PolicyTurn,
 ) -> tuple[list[tuple[str | None, object]], str | None]:
-    if turn.action is not None:
-        return [(None, turn.action)], None
     raw_calls = turn.message.get("tool_calls")
+    calls: list[object] = []
     if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, str | bytes):
         calls = list(cast(Sequence[object], raw_calls))
         if len(calls) > MAX_ACTIONS_PER_TURN:
@@ -412,14 +415,16 @@ def _extract_turn_actions(
                 f"policy emitted {len(calls)} tool calls, exceeding "
                 f"MAX_ACTIONS_PER_TURN ({MAX_ACTIONS_PER_TURN})"
             )
-        if calls:
-            return [(_tool_call_id(call), call) for call in calls], None
+    if turn.action is not None:
+        return [(None, turn.action)], None
+    if calls:
+        return [(_tool_call_id(call), call) for call in calls], None
     return [(None, turn.message.get("content") or "")], None
 
 
 def _unfreeze_value(value: object, *, depth: int = 0) -> object:
     if depth > MAX_ACTION_NESTING_DEPTH:
-        raise ValueError("action nesting exceeds recursion bound")
+        raise _PayloadNestingError("action nesting exceeds recursion bound")
     if isinstance(value, Mapping):
         mapping = cast(Mapping[str, object], value)
         return {k: _unfreeze_value(v, depth=depth + 1) for k, v in mapping.items()}
@@ -614,8 +619,26 @@ def run_episode(
             policy_messages: list[dict[str, object]] = [
                 cast(dict[str, object], _unfreeze_value(msg)) for msg in messages
             ]
-            reply = policy(policy_messages)
-            if isinstance(reply, Mapping):
+            try:
+                reply = policy(policy_messages)
+            except _PayloadNestingError as exc:
+                malformed_action_count += 1
+                malformed_bound_error = str(exc)
+                break
+            if isinstance(reply, PolicyTurn):
+                raw_turn_calls = reply.message.get("tool_calls")
+                if isinstance(raw_turn_calls, Sequence) and not isinstance(
+                    raw_turn_calls, str | bytes
+                ):
+                    turn_calls = cast(Sequence[object], raw_turn_calls)
+                    if len(turn_calls) > MAX_ACTIONS_PER_TURN:
+                        malformed_action_count += 1
+                        malformed_bound_error = (
+                            f"policy emitted {len(turn_calls)} tool calls, exceeding "
+                            f"MAX_ACTIONS_PER_TURN ({MAX_ACTIONS_PER_TURN})"
+                        )
+                        break
+            elif isinstance(reply, Mapping):
                 if _exceeds_nesting_depth(reply, MAX_ACTION_NESTING_DEPTH):
                     malformed_action_count += 1
                     malformed_bound_error = (
@@ -904,10 +927,6 @@ def _resolve_static_gate(
 ) -> SubmissionGate:
     if gate is not None:
         return gate
-    task: object = getattr(binding, "task", None)
-    task_gate: object = getattr(task, "gate", None) if task is not None else None
-    if task_gate is not None:
-        return cast(SubmissionGate, task_gate)
     return _GymExactFileGate(mirror=binding.mirror)
 
 
@@ -1003,9 +1022,10 @@ def validate_score(
       ``SandboxKind.OPENSWARM_FIRECRACKER``, ``security_acceptance is True``,
       ``evidence_level >= min_evidence_level``, finite eligible metric, anti-vacuity success,
       valid embedded hostile proofs, and distinct session vs Witness hosts and daemons.
-    - Conclusive negative Witness verdicts (``FAIL``, ``TIMEOUT``, and corroborated
-      ``REJECTED_VACUOUS``) preserved as valid negative grades without applying the ``PASS``
-      evidence floor.
+    - Conclusive negative Witness verdicts (``FAIL``, ``TIMEOUT``) preserved as valid
+      negative grades without applying the ``PASS`` evidence floor; Witness-stage
+      ``REJECTED_VACUOUS`` is always marked ``invalid_group=True`` because signed
+      outcome ``"fail"`` cannot distinguish ``REJECTED_VACUOUS`` from ``FAIL``.
     - ``ERROR``, null reward, or missing/invalid cryptographic proof marked
       ``invalid_group=True`` so callers never silently drop or mis-score broken runs.
     """
@@ -1084,6 +1104,23 @@ def validate_score(
         )
         if score_payload.get("verdict") is not None:
             reasons.append(f"{status} must have verdict=None")
+        if score_payload.get("receipt_id") is not None:
+            reasons.append(f"{status} must have receipt_id=None")
+        if score_payload.get("attempt_id") is not None:
+            reasons.append(f"{status} must have attempt_id=None")
+        if score_payload.get("metric_value") is not None:
+            reasons.append(f"{status} must have metric_value=None")
+        raw_unverified_ev = score_payload.get("evidence_level")
+        if raw_unverified_ev is not None and not (
+            is_strict_int(raw_unverified_ev) and raw_unverified_ev == 0
+        ):
+            reasons.append(f"{status} must have evidence_level in (None, 0)")
+        if av_map is None or av_map.get("checked") is not False or av_map.get("state") != "not_run":
+            reasons.append(f"{status} requires anti_vacuity with checked=False and state='not_run'")
+        if not has_learning_reward:
+            reasons.append(f"{status} score_payload missing top-level learning_reward")
+        if "trainable" in score_payload and score_payload.get("trainable") is not True:
+            reasons.append(f"{status} trainable must not be False")
         if signed_receipt is not None:
             reasons.append(f"{status} must not carry a Witness signed_receipt")
         if status == "no_patch" and ledger_attempt is not None:
@@ -1456,29 +1493,18 @@ def validate_score(
             reasons=(),
         )
 
-    # Conclusive negative verdicts (FAIL, TIMEOUT, corroborated REJECTED_VACUOUS):
+    # Conclusive negative verdicts (FAIL, TIMEOUT):
     # PASS evidence floor MUST NOT filter out genuine failures.
-    if verdict not in _CONCLUSIVE_NEGATIVE_VERDICTS:
-        reasons.append(f"unexpected verdict: {verdict.value}")
+    # Witness-stage REJECTED_VACUOUS is always fail-closed (invalid_group=True) because
+    # FAIL and REJECTED_VACUOUS both sign as "fail" in the current Witness contract and
+    # cannot be distinguished without a distinct signed outcome or exit code.
     if verdict is Verdict.REJECTED_VACUOUS:
-        corroborated_vacuous = False
-        if (
-            verifier_stdout is not None
-            and gate is not None
-            and hmac.compare_digest(sha256_text(verifier_stdout), signed_receipt.stdout_sha256)
-            and gate.check_verifier_output(verifier_stdout) is not None
-        ):
-            corroborated_vacuous = True
-        elif ledger_attempt is not None:
-            active_gate = _resolve_static_gate(binding, gate)
-            decision = active_gate.inspect(problem, ledger_attempt.patch_diff)
-            if not decision.ok and decision.verdict is Verdict.REJECTED_VACUOUS:
-                corroborated_vacuous = True
-        if not corroborated_vacuous:
-            reasons.append(
-                "rejected_vacuous lacks corroborated anti-vacuity failure evidence "
-                "(signed outcome 'fail' cannot distinguish fail from rejected_vacuous)"
-            )
+        reasons.append(
+            "witness-stage rejected_vacuous is fail-closed: signed outcome 'fail' cannot "
+            "distinguish rejected_vacuous from fail without a distinct signed outcome or exit code"
+        )
+    elif verdict not in _CONCLUSIVE_NEGATIVE_VERDICTS:
+        reasons.append(f"unexpected verdict: {verdict.value}")
     if expected_reward is None or not is_finite_number(expected_reward):
         reasons.append(f"learning_reward returned None for {verdict.value}")
     elif not math.isclose(reward, expected_reward, rel_tol=0.0, abs_tol=_REWARD_ABS_TOL):
@@ -1784,7 +1810,10 @@ def _check_host_and_daemon_separation(
             ):
                 reasons.append("witness_node must be on a distinct host from session_node")
                 host_ok = False
-            hosts_checked_and_ok = host_ok
+            # Only claim distinct_hosts_verified when raw session_host was supplied;
+            # slug-only session_node comparison still enforces fail-closed rejection above
+            # without overstating verification from a lossy slug.
+            hosts_checked_and_ok = host_ok and session_host is not None
 
     return hosts_checked_and_ok and daemons_checked_and_ok
 
