@@ -1,6 +1,8 @@
 """Check both directions of the fixed step relation, including crash boundaries."""
 
 import json
+import os
+import re
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -9,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from swarmlab.core.itf import replay_itf_trace
+from swarmlab.core.itf import load_itf_trace, replay_itf_trace
 from swarmlab.core.jobticket import Journal, Lifecycle, Ticket
 
 
@@ -222,10 +224,16 @@ def test_exhaustive_control_graph() -> None:
     }
 
 
-def simulate(path: Path, *options: str) -> int:
+SPEC = Path(__file__).resolve().parents[1] / "specs/quint/jobticket_lifecycle.qnt"
+INVARIANTS = re.findall(r"\bval (inv_\w+)\s*=", SPEC.read_text())
+
+
+def simulate(path: Path, *options: str, spec: Path = SPEC) -> subprocess.CompletedProcess[str]:
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     assert quint
-    spec = Path(__file__).resolve().parents[1] / "specs/quint/jobticket_lifecycle.qnt"
+    assert len(INVARIANTS) == 8
+    env = dict(os.environ, NO_COLOR="1")
+    env.pop("FORCE_COLOR", None)
     return subprocess.run(
         [
             quint,
@@ -235,23 +243,100 @@ def simulate(path: Path, *options: str) -> int:
             "--n-threads=1",
             "--seed=35",
             "--max-steps=40",
-            "--verbosity=0",
+            "--verbosity=1",
             f"--out-itf={path}",
             *options,
         ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
         timeout=90,
         check=False,
-    ).returncode
+    )
 
 
 def test_seeded(tmp_path: Path) -> None:
-    assert simulate(tmp_path / "trace_{seq}.json", "--n-traces=100", "--max-samples=100") == 0
+    proc = simulate(
+        tmp_path / "trace_{seq}.json",
+        "--n-traces=100",
+        "--max-samples=100",
+        "--invariants",
+        *INVARIANTS,
+    )
+    assert proc.returncode == 0, proc.stdout
     paths = list(tmp_path.glob("*.json"))
     assert len(paths) == 100
     for path in paths:
         text = path.read_text()
         assert len(json.loads(text)["states"]) == 41
         replay_itf_trace(Lifecycle(), text, visit=parity)
+
+
+# Observe the full outgoing relation at the source of each sampled step. Keep
+# the extra state out of normal simulations and counterexample traces.
+PROBE = """
+module probe {
+  import jobticket_lifecycle.*
+  var edges: Set[State]
+  action start = all { init, edges' = Set() }
+  action observe = all { step, edges' = successors("fixed") }
+}
+"""
+
+
+def test_quint_successors(tmp_path: Path) -> None:
+    spec = tmp_path / "probe.qnt"
+    spec.write_text(SPEC.read_text() + PROBE)
+    proc = simulate(
+        tmp_path / "edge_{seq}.json",
+        "--init=start",
+        "--step=observe",
+        "--n-traces=50",
+        "--max-samples=50",
+        "--invariants",
+        *INVARIANTS,
+        spec=spec,
+    )
+    assert proc.returncode == 0, proc.stdout
+    paths = list(tmp_path.glob("edge_*.json"))
+    assert len(paths) == 50
+    machine = Lifecycle()
+    covered: set[str] = set()
+    for path in paths:
+        text = path.read_text()
+        trace = json.loads(text)
+        states: list[Journal] = []
+        # Replay only the journal. The auxiliary field on row i+1 describes
+        # every possible next journal from row i, not just the chosen one.
+        journals = [{"s": row["s"]} for row in trace["states"]]
+        replay_itf_trace(
+            machine, json.dumps({"vars": ["s"], "states": journals}), visit=states.append
+        )
+        assert len(states) == 41
+        for state, row in zip(states[:-1], load_itf_trace(text)[1:], strict=True):
+            actions = list(machine.actions(state))
+            covered.update(op for op, _ in actions)
+            candidates = {machine.step(state, a) for a in actions}
+            projected = [machine.project(candidate) for candidate in candidates]
+            expected = load_itf_trace(json.dumps({"vars": ["s"], "states": projected}))
+            assert frozenset(item["s"] for item in expected) == row["edges"], state
+    assert covered == {
+        "idle",
+        "tick",
+        "restart",
+        "crash",
+        "hold",
+        "release",
+        "commit",
+        "launch",
+        "complete",
+        "running",
+        "closing",
+        "finalize",
+        "deliver",
+        "conflict",
+    }
 
 
 @pytest.mark.parametrize(
@@ -261,11 +346,19 @@ def test_seeded(tmp_path: Path) -> None:
         ("unfencedStep", "launch_authority"),
         ("wrongReceiptStep", "receipt_identity"),
         ("doubleSettleStep", "single_settlement"),
+        ("retryLaunchStep", "at_most_one_launch"),
+        ("refundCommittedStep", "no_release_after_commit"),
+        ("leakSlotStep", "capacity_accounting"),
+        ("extendDeadlineStep", "deadlines"),
     ],
 )
 def test_guarded_counterexamples(tmp_path: Path, step: str, inv: str) -> None:
     path = tmp_path / "bad.json"
-    assert simulate(path, "--max-samples=2000", f"--step={step}", f"--invariant=inv_{inv}") == 1
+    proc = simulate(path, "--max-samples=2000", f"--step={step}", "--invariants", *INVARIANTS)
+    assert proc.returncode == 1, proc.stdout
+    assert "[violation]" in proc.stdout and "error: Invariant violated" in proc.stdout
+    failures = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
+    assert failures == [f"inv_{inv}"], proc.stdout
     text = path.read_text()
     trace = json.loads(text)
     assert trace["#meta"]["status"] == "violation"

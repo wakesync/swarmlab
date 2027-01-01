@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/cluster/redemption.py, src/swarmlab/cluster/worker_ticket.py, src/swarmlab/cluster/ticket_issuer.py, src/swarmlab/core/jobticket.py, tests/test_itf_jobticket.py
-// last_checked_digest: 735161c600ce187580d8db48b057aea7b1feb98c971fa0c126e14991ab75c75b
+// last_checked_digest: 7a2ae07be1bc6022155ff3c714f45907703680707df1312275901403bf3e024e
 // JobTicket v2: one durable writer, two different nonces, one execution slot.
 // Sampled safety only. Trust durable storage and witness continuity (no rollback).
 // Defer multi-party issuer accounting, unused-grant expiry reconciliation and
@@ -53,12 +53,11 @@ module jobticket_lifecycle {
       t.with("phase", "pending_review")
     else t
   }
-  action restart = all {
-    not(s.online), s.epoch < 4,
+  val restart = {
     val journal = ticketKeys.mapBy(k => recover(k))
-    s' = { ...s, epoch: s.epoch + 1, online: true, tickets: journal,
-           vms: s.vms.filter(k => journal.get(k).phase == "running"),
-           slots: ticketKeys.filter(k => needsSlot(journal.get(k))) }
+    { ...s, epoch: s.epoch + 1, online: true, tickets: journal,
+      vms: s.vms.filter(k => journal.get(k).phase == "running"),
+      slots: ticketKeys.filter(k => needsSlot(journal.get(k))) }
   }
 
   // The supervisor keeps ticking even if the writer is offline. Admission
@@ -70,98 +69,104 @@ module jobticket_lifecycle {
       t.with("phase", "closing")
     else t
 
-  action tick = all {
-    s.now < exp + budget,
+  val tick = {
     val journal = ticketKeys.mapBy(k => advance(s.tickets.get(k)))
-    s' = { ...s, now: s.now + 1, tickets: journal,
-           killed: s.killed or s.vms.exists(k => s.now + 1 == s.tickets.get(k).deadline),
-           vms: s.vms.filter(k => s.now + 1 < s.tickets.get(k).deadline),
-           slots: s.slots.filter(k => journal.get(k).phase != "released") }
+    { ...s, now: s.now + 1, tickets: journal,
+      killed: s.killed or s.vms.exists(k => s.now + 1 == s.tickets.get(k).deadline),
+      vms: s.vms.filter(k => s.now + 1 < s.tickets.get(k).deadline),
+      slots: s.slots.filter(k => journal.get(k).phase != "released") }
   }
 
-  action rejectStaleLaunch(a: Attempt): bool =
-    s' = { ...s, pending: s.pending.exclude(Set(a)), rejectedLaunch: s.rejectedLaunch or a.attemptEpoch < s.epoch }
+  def rejectStaleLaunch(a: Attempt): State =
+    { ...s, pending: s.pending.exclude(Set(a)), rejectedLaunch: s.rejectedLaunch or a.attemptEpoch < s.epoch }
 
   // Single launch per nonce: pending_review is terminal, never re-committed.
   // Phase alone therefore fences restart here. Epoch and execId express the
   // protocol contract, not independently tested guards against re-launch.
-  action complete(a: Attempt, unfenced: bool): bool = {
+  def complete(a: Attempt, unfenced: bool): State = {
     val t = s.tickets.get(a.key)
     val valid = a.attemptEpoch == s.epoch and a.execId == t.execId and
                 t.phase == "committed" and s.now < t.deadline
     val bypass = unfenced and a.attemptEpoch < s.epoch and t.phase == "pending_review" and
                  s.slots != Set() and s.vms == Set() and s.now < t.deadline
     if (valid or bypass)
-      s' = { ...s, pending: s.pending.exclude(Set(a)), vms: s.vms.union(Set(a.key)) }
+      { ...s, pending: s.pending.exclude(Set(a)), vms: s.vms.union(Set(a.key)) }
     else rejectStaleLaunch(a)
   }
 
-  action deliver(r: Receipt, mode: str): bool = {
+  def deliver(r: Receipt, mode: str): State = {
     val t = s.tickets.get(r.key)
     val duplicate = t.phase == "settled"
     val paid = if (duplicate and mode != "double") t else
       { ...settle(t), paidId: r.execId, paidEpoch: s.epoch }
     if (r.execId != t.execId and mode != "wrong")
-      s' = { ...s, rejectedReceipt: true, receipts: s.receipts.exclude(Set(r)) }
-    else s' = { ...s, duplicate: s.duplicate or (duplicate and t.paidEpoch < s.epoch),
-                tickets: s.tickets.set(r.key, paid.with("deliveries", t.deliveries + 1)) }
+      { ...s, rejectedReceipt: true, receipts: s.receipts.exclude(Set(r)) }
+    else { ...s, duplicate: s.duplicate or (duplicate and t.paidEpoch < s.epoch),
+           tickets: s.tickets.set(r.key, paid.with("deliveries", t.deliveries + 1)) }
   }
 
-  action handle(k: Key, mode: str): bool = {
+  def handle(k: Key, mode: str): Set[State] = {
     val lateCommit = mode == "late"
     val t = s.tickets.get(k)
     val hasVM = s.vms.contains(k)
     val freed = s.slots.exclude(Set(k))
-    any {
-      // Admission is a compare-and-set. All other presentations return
-      // status or a saved result without changing the durable record.
-      all { t.phase == "issued", admissible(s.now), s.slots == Set(),
-            val held = { ...t, execId: 10 * s.epoch + k._2, phase: "held", heldAt: s.now, deadline: s.now + budget }
-            s' = { ...s, tickets: s.tickets.set(k, held), slots: Set(k) } },
-      all { t.phase != "issued", s' = s },
-      all { t.phase == "held", not(hasVM),
-            s' = { ...s, tickets: s.tickets.set(k, release(t)), slots: freed } },
-      all { t.phase == "held", admissible(s.now), s.now < t.deadline, hasVM == lateCommit,
-            val committed = { ...t, phase: "committed", committedAt: s.now }
-            s' = s.with("tickets", s.tickets.set(k, committed)) },
+    val held = { ...t, execId: 10 * s.epoch + k._2, phase: "held", heldAt: s.now,
+                 deadline: s.now + budget + (if (mode == "extend") 1 else 0) }
+    val committed = { ...t, phase: "committed", committedAt: s.now }
+    val called = { ...t, launches: t.launches + 1, premature: t.premature or t.committedAt < 0 }
+    val a = { key: k, attemptEpoch: s.epoch, execId: t.execId }
+    // Network can deliver a conflicting identity alongside the genuine receipt.
+    val messages = Set({ key: k, execId: t.execId }, { key: k, execId: t.execId + 1 })
+    Set(
+      if (t.phase == "issued" and admissible(s.now) and s.slots == Set())
+        Set({ ...s, tickets: s.tickets.set(k, held), slots: Set(k) }) else Set(),
+      if ((t.phase == "held" or (mode == "refund" and t.phase == "committed")) and not(hasVM))
+        Set({ ...s, tickets: s.tickets.set(k, release(t)), slots: freed }) else Set(),
+      if (t.phase == "held" and admissible(s.now) and s.now < t.deadline and hasVM == lateCommit)
+        Set(s.with("tickets", s.tickets.set(k, committed))) else Set(),
       // The launch-capable call is distinct from both durable writes.
-      all { t.phase == (if (lateCommit) "held" else "committed"), not(hasVM), t.launches == 0, s.now < t.deadline,
-            val called = { ...t, launches: t.launches + 1, premature: t.premature or t.committedAt < 0 }
-            val a = { key: k, attemptEpoch: s.epoch, execId: t.execId }
-            s' = { ...s, tickets: s.tickets.set(k, called), pending: s.pending.union(Set(a)) } },
-      all { t.phase == "committed", hasVM,
-            s' = s.with("tickets", s.tickets.set(k, t.with("phase", "running"))) },
-      // Failed launch or ordinary completion. Neither permits admission again.
-      all { Set("committed", "running").contains(t.phase),
-            s' = s.with("tickets", s.tickets.set(k, t.with("phase", "closing"))) },
-      all { t.phase == "closing",
-            // Network can deliver a conflicting identity alongside the genuine receipt.
-            val messages = Set({ key: k, execId: t.execId }, { key: k, execId: t.execId + 1 })
-            s' = { ...s, tickets: s.tickets.set(k, t.with("phase", "finalized")),
-                   receipts: s.receipts.union(messages), slots: freed, vms: s.vms.exclude(Set(k)) } }
-    }
+      if (t.phase == (if (lateCommit) "held" else "committed") and not(hasVM) and
+          (t.launches == 0 or mode == "retry") and s.now < t.deadline)
+        Set({ ...s, tickets: s.tickets.set(k, called), pending: s.pending.union(Set(a)) }) else Set(),
+      if (t.phase == "committed" and hasVM)
+        Set(s.with("tickets", s.tickets.set(k, t.with("phase", "running")))) else Set(),
+      if (Set("committed", "running").contains(t.phase))
+        Set(s.with("tickets", s.tickets.set(k, t.with("phase", "closing")))) else Set(),
+      if (t.phase == "closing")
+        Set({ ...s, tickets: s.tickets.set(k, t.with("phase", "finalized")),
+              receipts: s.receipts.union(messages), slots: if (mode == "leak") s.slots else freed,
+              vms: s.vms.exclude(Set(k)) }) else Set()
+    ).flatten()
   }
 
+  // Export the actual step relation for reverse ITF replay. Re-presenting a
+  // ticket without changing the durable record is covered by the idle edge.
+  def successors(mode: str): Set[State] = {
+    val clock = if (s.now < exp + budget) Set(tick) else Set()
+    val writer = if (s.epoch >= 4) Set() else if (s.online)
+      Set({ ...s, online: false, slots: Set() }) else Set(restart)
+    val base = Set(s).union(clock).union(writer)
+    if (not(s.online)) base else base
+      .union(ticketKeys.map(k => handle(k, mode)).flatten())
+      .union(s.pending.map(a => complete(a, mode == "unfenced")))
+      .union(s.receipts.map(r => deliver(r, mode)))
+  }
+
+  // Sample distinct successor states, not weighted fault or key draws.
   action stepWith(mode: str): bool = {
-    nondet k = ticketKeys.oneOf()
-    nondet fault = 1.to(8).oneOf()
-    any {
-      tick, restart,
-      all { s.online, s.epoch < 4,
-            // Sample crashes more often while a launch is in flight.
-            fault == 1 or (s.pending != Set() and fault <= 4),
-            s' = { ...s, online: false, slots: Set() } },
-      all { s.online, handle(k, mode) },
-      all { s.online, nondet a = s.pending.oneOf() complete(a, mode == "unfenced") },
-      all { s.online, nondet r = s.receipts.oneOf() deliver(r, mode) },
-      s' = s
-    }
+    nondet nextState = successors(mode).oneOf()
+    s' = nextState
   }
   action step = stepWith("fixed")
   action buggyStep = stepWith("late")
   action doubleSettleStep = stepWith("double")
   action unfencedStep = stepWith("unfenced")
   action wrongReceiptStep = stepWith("wrong")
+
+  action retryLaunchStep = stepWith("retry")
+  action refundCommittedStep = stepWith("refund")
+  action leakSlotStep = stepWith("leak")
+  action extendDeadlineStep = stepWith("extend")
 
   val inv_launch_authority = s.vms.forall(k =>
     Set("committed", "running", "closing").contains(s.tickets.get(k).phase) and
