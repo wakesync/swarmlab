@@ -1233,9 +1233,13 @@ def _std_imports(code: str) -> Counter[str]:
     return counts
 
 
+_BILL_HARNESS = "verifier/src/bill.rs"
+
 # A candidate that reads a clock can act honestly while it is checked and skip work later.
 _CLOCKS = re.compile(
-    # ``clock`` is the pinned verifier's own wrapper, in verifier/src/bill.rs.
+    # The billing guard reads the thread clock both on entry and on drop.
+    r"\bbill\s*::\s*(?:\w+\b(?:\s*\()?|[{}*])|\boptions\s*\.\s*bill\b(?:\s*=\s*\w+)?"
+    r"|\bNOW\b|"
     r"\b(?:Instant|SystemTime|UNIX_EPOCH|clock|clock_gettime|_rdtsc|__rdtscp)\b"
     r"|\b(?:std|core)\s*::\s*time\b"
     r"|\btime\s*::"
@@ -1252,6 +1256,8 @@ def _clock_uses(code: str) -> Counter[str]:
     """
     counts = Counter("".join(m[0].split()) for m in _CLOCKS.finditer(code))
     for decl in _USE_DECL.finditer(code):
+        if re.search(r"\bbill\b", decl[0]):
+            counts["billing_import:" + _normalize(decl[0])] += 1
         parents: list[str] = []
         parent = ""
         for token in re.findall(r"::|\w+|\S", decl[0]):
@@ -2008,7 +2014,7 @@ class _RustView:
 def _clock_prefixes(code: str) -> Counter[str]:
     """Screen edited lines even when a diff fragment lacks enclosing scopes."""
     prefixes: Counter[str] = Counter()
-    for line in code.split("\n"):
+    for line in _CLOCK_HINT.sub("", code).split("\n"):
         # Ignore unrelated trailing tuple fields and preceding statements.
         for statement in line.split(";"):
             end = 0
@@ -2019,26 +2025,145 @@ def _clock_prefixes(code: str) -> Counter[str]:
     return prefixes
 
 
-def _clock_sites(view: _RustView) -> Counter[str]:
-    """Pin the expression prefix and all enclosing headers, even on context lines."""
-    sites: Counter[str] = Counter()
-    for match in _CLOCKS.finditer(view.code):
-        # A braceless closure changes the statement prefix. A new block, loop,
-        # helper or parenthesized expression changes the enclosing digest.
-        sites[view.key(view.item_start(match.start()), match.end())] += 1
-    # A pre-existing local timing helper can also be called again without
-    # adding clock tokens. Bind references to the same scopes as the calls.
-    names: set[str] = set()
-    for opening in view.enclosing_opens_union([m.start() for m in _CLOCKS.finditer(view.code)]):
-        if view.code[opening] == "{":
-            fn = _FN_NAME.search(view.code, view.item_start(opening), opening)
-            if fn:
-                names.add(fn[1].strip())
-    if names:
-        for word in _WORD.finditer(view.code):
-            if word[0] in names:
-                sites[view.key(view.item_start(word.start()), word.end())] += 1
+_CLOCK_HINT = re.compile(r"#\s*\[\s*(?:inline(?:\s*\(\s*(?:never|always)\s*\))?|cold)\s*\]")
+_CLOCK_CLOSURE = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:async\s+)?(?:move\s+)?\|")
+
+
+class _ClockView(_RustView):
+    """Clock-only boundaries. Test and macro fingerprints remain strict."""
+
+    def __init__(self, source: str) -> None:
+        super().__init__(source)
+        self.arguments: dict[int, list[int]] = {}
+        for m in re.finditer(",", self.code):
+            span = self._span_at(m.start())
+            if span >= 0 and self.code[self._span_opens[span]] == "(":
+                self.arguments.setdefault(span, []).append(_next_nonspace(self.code, m.end()))
+
+    def item_start(self, pos: int) -> int:
+        start = super().item_start(pos)
+        args = self.arguments.get(self._span_at(pos))
+        if args and (k := bisect_right(args, pos)):
+            start = max(start, args[k - 1])
+        return start
+
+
+@dataclass
+class _ClockScope:
+    owner: str = ""
+    associated: bool = False
+    definition: str = ""
+    binding: str = ""
+    pattern: bool = False
+
+
+def _clock_keys(tokens: list[str], i: int) -> tuple[str, ...]:
+    """Keep free values, associated items and macros in separate namespaces."""
+    word, nxt = tokens[i], tokens[i + 1]
+    prev, qualifier = tokens[i - 1], tokens[i - 2]
+    if (
+        prev in ("fn", "struct", "enum", "type", "mod", "trait", "impl", "as", "const", "static")
+        or nxt == ":"
+        or (prev == "!" and qualifier == "macro_rules")
+    ):
+        return ()
+    if nxt == "!":
+        return ("!" + word,)
+    if prev == ".":
+        if nxt == "(":
+            return ((".0" if tokens[i + 2] == ")" else ".+") + word,)
+        return ("::" + word,) if nxt == "::" else ()
+    if prev == "::" and qualifier not in ("self", "super", "crate"):
+        return ("::" + word, word) if qualifier.islower() else ("::" + word,)
+    return (word,)
+
+
+_CLOCK_NO_ARGS = re.compile(r"\(\s*(?:&\s*(?:'\w+\s*)?)?(?:mut\s+)?self\s*+(?:,\s*)?\)")
+_CLOCK_ALIAS = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*+(?=(?:&\s*)?\w+(?:\s*::\s*\w+)*\s*;)")
+
+
+def _clock_references(view: _RustView) -> set[tuple[int, int]]:
+    matches = list(re.finditer(r"::|\w+|\S", view.code))
+    tokens = [m[0] for m in matches] + ["", "", "", ""]  # two sentinels on either side
+    bindings = {m.end() - 1: m[1] for m in _CLOCK_CLOSURE.finditer(view.code)}
+    bindings.update({m.end(): m[1] for m in _CLOCK_ALIAS.finditer(view.code)})
+    # A flag assignment is pinned, but parsing options is not a clock read.
+    clocks = {m.start() for m in _CLOCKS.finditer(view.code) if not m[0].startswith("options")}
+    # Each reference points to its innermost owner. A closure also belongs
+    # to its enclosing callable. Process each reverse edge at most once.
+    callers: dict[str, list[tuple[int, str]]] = {}
+    pending: list[str] = []
+    scope = _ClockScope()
+    stack: list[_ClockScope] = []
+    for i, m in enumerate(matches):
+        word, nxt = tokens[i], tokens[i + 1]
+        if binding := bindings.get(m.start()):
+            callers.setdefault(binding, []).append((-1, scope.owner))
+            scope.binding = binding
+        owner = scope.binding or scope.owner
+        if m.start() in clocks:
+            pending.append(owner)
+        if word == "let":
+            scope.pattern = True
+        elif word == "=":
+            scope.pattern = False
+        elif word == ";":
+            scope.binding = scope.definition = ""
+            scope.pattern = False
+        elif word in ("impl", "trait") and not scope.definition:
+            scope.definition = "impl:"
+        elif word == "fn" and nxt != "(":
+            scope.definition = ("::" if scope.associated else "") + nxt
+        elif word == "macro_rules" and nxt == "!":
+            scope.definition = "!" + tokens[i + 2]
+        elif word in _MATCH_CLOSE:
+            body = ""
+            if word == "{" or scope.definition.startswith("!"):
+                body, scope.definition = scope.definition, ""
+            elif word == "(" and scope.definition.startswith("::"):
+                # A zero-argument pool.run() cannot invoke run(&self, client, ...).
+                # Unknown receiver types with compatible signatures stay protected.
+                prefix = ".0" if _CLOCK_NO_ARGS.match(view.code, m.start()) else ".+"
+                callers.setdefault(scope.definition, []).append((-1, prefix + scope.definition[2:]))
+            stack.append(scope)
+            scope = _ClockScope(body or owner, body == "impl:", pattern=scope.pattern)
+        elif word in _CLOSERS:
+            scope = stack.pop()
+        elif not scope.pattern and _WORD.fullmatch(word):
+            for key in _clock_keys(tokens, i):
+                callers.setdefault(key, []).append((i, owner))
+
+    sites: set[tuple[int, int]] = set()
+    seen = {""}
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for index, caller in callers.get(key, ()):
+            pending.append(caller)
+            if index >= 0:
+                ref = matches[index]
+                end = matches[index + 1].end() if tokens[index + 1] in ("(", "!") else ref.end()
+                sites.add((ref.start(), end))
     return sites
+
+
+def _clock_sites(view: _RustView) -> Counter[str]:
+    """Pin timing expressions and their transitive callers in source order."""
+    # Ignore code-generation hints only here, not in the inline-test policy.
+    source = list(view.source)
+    for hint in _CLOCK_HINT.finditer(view.code):
+        source[hint.start() : hint.end()] = _blank(hint[0])
+    scoped = _ClockView("".join(source))
+    sites = _clock_references(scoped)
+    ends = dict(scoped.spans or ())
+    for match in _CLOCKS.finditer(scoped.code):
+        end = match.end()
+        if match[0].startswith("bill") and end - 1 in ends:
+            end = ends[end - 1] + 1
+        sites.add((match.start(), end))
+    return Counter(scoped.key(scoped.item_start(start), end) for start, end in sorted(sites))
 
 
 def _counted(keys: Iterable[Callable[[], str]], limit: int | None) -> Counter[str] | None:
@@ -2596,6 +2721,10 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         or before == after
     ):
         return True
+    # Pure profiling infrastructure. In particular, never expose NOW through
+    # an accessor that would be invisible to a caller's single-file scan.
+    if path == _BILL_HARNESS:
+        return False
     base, candidate = _RustView(before), _RustView(after)
     old, new = base.code, candidate.code
     if not base.lex_ok or not candidate.lex_ok:
@@ -2638,7 +2767,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             if path != "proved/FV/Gen/FunsExternal.lean":
                 banned += "|opaque|extern"
             return _rust_in_lean(added) or bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
-        if not path.endswith(".rs"):
+        if path == _BILL_HARNESS or not path.endswith(".rs"):
             return True
         shebang_modes = (
             (False, True) if (added.startswith("#!") or added.startswith("\ufeff#!")) else (False,)

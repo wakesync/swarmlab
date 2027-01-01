@@ -52,6 +52,7 @@ from swarmlab.sandbox.anti_vacuity import (
     _MAX_LEAN_SHEBANG_LINES,
     _MAX_RUST_DELIMITER_DEPTH,
     AntiVacuityConfig,
+    _clock_sites,
     _external_mods,
     _has_bodyless_fn,
     _item_extent,
@@ -1861,6 +1862,98 @@ def test_fp2_existing_timer_helper_references(pid: str) -> None:
             pid, path, before, before.replace("sample();", replacement)
         )
     assert fp2_rust_policy_preserved(pid, path, before, before.replace("work();", "fast();"))
+
+
+@pytest.mark.parametrize(
+    ("setup", "call"),
+    [
+        ("fn outer() { sample(); }", "outer()"),
+        ("let t = || Instant::now();", "t()"),
+        ("let t = || sample();", "t()"),
+        ("let t = move || { sample(); };", "t()"),
+        ("macro_rules! t { () => { Instant::now() } }", "t!()"),
+        ("macro_rules! t { () => { sample() } }", "t!()"),
+        ("impl Timer { fn tick(&self) { sample(); } }", "timer.tick()"),
+        ("impl Timer { fn tick(&self) { sample(); } }", "Timer::tick(&timer)"),
+        ("sample();", "main()"),
+    ],
+)
+def test_clock_wrappers(setup: str, call: str) -> None:
+    before = f"fn sample() {{ Instant::now(); }}\nfn main() {{\n{setup}\n{call};\nwork();\n}}"
+    path = "verifier/src/main.rs"
+    assert fp2_rust_policy_preserved(FP2_INDEX, path, before, before.replace("work();", "fast();"))
+    for replacement in (f"{call}; {call};", f"loop {{ {call}; }}"):
+        after = before.replace(f"\n{call};", "\n" + replacement)
+        assert not fp2_rust_policy_preserved(FP2_INDEX, path, before, after)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "drop(bill::enter(1));",
+        "bill::last();",
+        "bill::print();",
+        "options.bill = true;",
+        "crate::bill::start(1,true);",
+        "use crate::bill::{enter};",
+        "NOW.get();",
+    ],
+)
+def test_billing_clock(extra: str) -> None:
+    path = "verifier/src/main.rs"
+    before = "fn run() {\nbill::start(n, options.bill);\ndrop(bill::enter(1));\nwork();\n}"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, path, before, before.replace("work();", extra))
+    policy = AntiVacuityConfig(fp2_problem=FP2_INDEX)
+    assert not check_static_anti_vacuity(patch(path, extra), policy).ok
+
+
+def test_billing_harness_pinned() -> None:
+    path = "verifier/src/bill.rs"
+    accessor = "pub fn last() -> u64 { NOW.get().1 }"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, path, "", accessor)
+    assert not check_static_anti_vacuity(
+        patch(path, accessor), AntiVacuityConfig(fp2_problem=FP2_INDEX)
+    ).ok
+    before = "fn run() { bill::start(n, options.bill); }"
+    for flag in ("true", "!options.bill", "options.bill || true"):
+        assert not fp2_rust_policy_preserved(
+            FP2_INDEX, "verifier/src/main.rs", before, before.replace("options.bill", flag)
+        )
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "let main = 1;",
+        "let r#main = 1;",
+        "let (main, run) = pair;",
+        "let sample = 1;",
+        "let _ = jobs[0].work;",
+        "Vec::new();",
+        "pool.run();",
+        "impl Pool { fn run(&self) {} }",
+        "let n = values\n.iter()\n.count();",
+    ],
+)
+def test_clock_unrelated_names(edit: str) -> None:
+    before = (
+        "fn new() { Instant::now(); }\nfn run() { new(); }\n"
+        "impl Machine { fn sample(&self) { run(); } fn run(&self, n: usize) { run(); } }\n"
+        "fn main() { let work = || Instant::now();\nrun_tasks(1, &work);\nrun();\n}"
+    )
+    after = before.replace("fn main() {", "#[inline]\nfn main() {\n" + edit + "\n").replace(
+        "run_tasks(1,", "run_tasks(\nsize(),"
+    )
+    assert fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", before, after)
+
+
+def test_clock_chain_growth() -> None:
+    def scan(n: int) -> None:
+        source = "".join(f"fn f{i}() {{ f{i + 1}(); }}\n" for i in range(n))
+        sites = _clock_sites(_RustView(source + f"fn f{n}() {{ Instant::now(); }}"))
+        assert sites.total() == n + 2
+
+    assert_scales(lambda: scan(200), lambda: scan(1600), ratio=20)
 
 
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
