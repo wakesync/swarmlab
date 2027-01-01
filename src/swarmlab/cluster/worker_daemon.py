@@ -9,13 +9,20 @@ Public Witness receipts (opt-in):
 - Configure --witness-key-file, --witness-key-id and --witness-node-alias (or
   SWARMLAB_WITNESS_KEY_FILE, SWARMLAB_WITNESS_KEY_ID and SWARMLAB_WITNESS_NODE_ALIAS).
   Distribute the pin independently. Use a jailed worker: the default unjailed
-  runner cannot attest security acceptance.
+  runner cannot attest security acceptance. Use a distinctive node name or one
+  equal to the alias (ignoring case), which declares the name public. Otherwise
+  labels containing the node name are refused, even for very short names.
+  Daemon and run IDs are always private. These comparisons cover labels and
+  the nonce, not digests, the signature or the timestamp.
 - In a pinned primary /v1/verify request with a fresh request_nonce, include
   public_receipt: {fact_id, attempt_public_id, optional dvr_manifest_sha256}.
   Use only public labels. Publish only the returned public_receipt string, never
   the private envelope. Null plus public_receipt_error means no record was issued.
 - v1 binds pass/fail to source commit, patch and command, not a measured number,
-  problem ID, exit code or mirror digest. The daemon stores no nonces. A live
+  problem ID, exit code or mirror digest. Pass means a clean exit 0 under judge
+  settings (metric_key, parse_mode, problem_id) absent from the record; the
+  publisher must set metric_key and problem_id where applicable.
+  The daemon stores no nonces. A live
   verifier must supply expected_request_nonce and consume each challenge once;
   the exhibit rejects shared nonces within one bundle.
 """
@@ -73,7 +80,7 @@ from swarmlab.contracts.public_receipt import (
     Digest,
     PinnedKeyring,
     PinnedPublicKey,
-    PublicWitnessPayload,
+    PublicWitnessReceipt,
     canonical_public_receipt_bytes,
     project_from_witness_fields,
     sign_public_witness_receipt,
@@ -631,12 +638,24 @@ class _PublicRequest(BaseModel):
     dvr_manifest_sha256: Digest | None = None
 
 
+def _check_public_labels(
+    node: str, alias: str, key_id: str, *private_ids: str, labels: tuple[str, ...] = ()
+) -> None:
+    # Only an exact alias match declassifies the node name. Never exempt
+    # another private identifier, even if it also matches that alias.
+    if node.casefold() != alias.casefold():
+        private_ids = (*private_ids, node)
+    for value in (alias, key_id, *labels):
+        if any(identifier.casefold() in value.casefold() for identifier in private_ids):
+            raise ValueError("private identifier in public label")
+
+
 def _check_public_fields(
     alias: str, key_id: str, request: _PublicRequest, nonce: str, base_sha: str
 ) -> None:
     # Use v1 itself for both patterns and leak checks. These inert values only
     # fill not-yet-measured fields for validation; never sign this probe.
-    PublicWitnessPayload.model_validate(
+    PublicWitnessReceipt.model_validate(
         {
             "schema": PUBLIC_RECEIPT_SCHEMA_V1,
             "node_alias": alias,
@@ -649,6 +668,8 @@ def _check_public_fields(
             "issued_at": "2000-01-01T00:00:00Z",
             "outcome": "fail",
             "sealed_sandbox": False,
+            # v1 also scans across the nonce/signature boundary.
+            "signature_hex": "0" * 128,
         }
     )
 
@@ -1741,6 +1762,7 @@ class ClusterWorkerDaemon:
             if witness_key_path is None or witness_node_alias is None or witness_key_id is None:
                 raise ValueError("public receipts require witness key file, node alias and key ID")
             try:
+                _check_public_labels(self.node, witness_node_alias, witness_key_id, self.daemon_id)
                 _check_public_fields(
                     witness_node_alias,
                     witness_key_id,
@@ -3276,13 +3298,19 @@ class ClusterWorkerDaemon:
                 or req.request_nonce is None
                 or req.hostile_parent_nonce is not None
                 or req.base_sha is None
-                or {
+            ):
+                raise _HTTPError(400, "invalid request")
+            _check_public_labels(
+                self.node,
+                signer.alias,
+                signer.key_id,
+                self.daemon_id,
+                labels=(
                     req.public_receipt.attempt_public_id,
                     req.public_receipt.fact_id,
                     req.request_nonce,
-                }.intersection((self.node, self.daemon_id))
-            ):
-                raise _HTTPError(400, "invalid request")
+                ),
+            )
             _check_public_fields(
                 signer.alias, signer.key_id, req.public_receipt, req.request_nonce, req.base_sha
             )
@@ -3719,7 +3747,7 @@ class ClusterWorkerDaemon:
             reason = "projection_failed"
             try:
                 signer = self._public_signer
-                if signer is None or receipt.run_id in (public.fact_id, req.request_nonce):
+                if signer is None:
                     raise ValueError("invalid public identity")
                 payload = project_from_witness_fields(
                     {
@@ -3752,16 +3780,26 @@ class ClusterWorkerDaemon:
                 signed = sign_public_witness_receipt(
                     payload, seed=self._witness_keypair.seed, key_id=signer.key_id
                 )
+                _check_public_labels(
+                    self.node,
+                    signed.node_alias,
+                    signed.key_id,
+                    self.daemon_id,
+                    receipt.run_id,
+                    labels=(signed.attempt_public_id, signed.fact_id, signed.request_nonce),
+                )
                 wire = canonical_public_receipt_bytes(signed)
                 reason = "self_check_failed"
                 verify_public_witness_receipt(
                     wire, signer.ring, require_sealed=True, expected_request_nonce=req.request_nonce
                 )
                 out["public_receipt"] = wire.decode("ascii")
-            except Exception:
+            except Exception as exc:
                 # Execution and private signing already succeeded. Never export
                 # a partial record or include exception details in the log.
-                logging.getLogger(__name__).warning("public receipt withheld: %s", reason)
+                logging.getLogger(__name__).warning(
+                    "public receipt withheld: %s %s", reason, type(exc).__name__
+                )
                 out.update(public_receipt=None, public_receipt_error=reason)
         return out
 
@@ -4458,12 +4496,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--witness-node-alias",
-        default=os.environ.get("SWARMLAB_WITNESS_NODE_ALIAS"),
+        default=os.environ.get("SWARMLAB_WITNESS_NODE_ALIAS") or None,
         help="Public node alias for opt-in Witness receipts (requires key file and key ID).",
     )
     parser.add_argument(
         "--witness-key-id",
-        default=os.environ.get("SWARMLAB_WITNESS_KEY_ID"),
+        default=os.environ.get("SWARMLAB_WITNESS_KEY_ID") or None,
         help="Pinned public Witness key ID (requires key file and node alias).",
     )
     parser.add_argument(

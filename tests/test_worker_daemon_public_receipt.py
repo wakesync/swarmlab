@@ -48,7 +48,11 @@ def _key(root: Path) -> Path:
 
 @contextmanager
 def _worker(
-    monkeypatch: pytest.MonkeyPatch, *, configured: bool = True, jailed: bool = True
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    configured: bool = True,
+    jailed: bool = True,
+    node: str = "private.example",
 ) -> Generator[tuple[wd.ClusterWorkerDaemon, CreateSpy, dict[str, object]]]:
     with tempfile.TemporaryDirectory(prefix="pub-") as tmp:
         root = Path(tmp)
@@ -61,7 +65,7 @@ def _worker(
             token=TEST_TOKEN,
             pool=p,
             backend=backend(root),
-            node="private.example",
+            node=node,
             repo_root=bare.parent,
             patch_paths=("a.txt",),
             min_host_free_mem_mib=0,
@@ -218,17 +222,38 @@ def test_failed_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
                 verify_public_witness_receipt(wire, RING, require_pass=True)
 
 
+def _watch_resources(daemon: wd.ClusterWorkerDaemon, monkeypatch: pytest.MonkeyPatch) -> list[Mock]:
+    calls: list[Mock] = []
+    for owner, name in (
+        (daemon, "_acquire"),
+        (daemon, "_reserve_resources"),
+        (daemon, "_reserve_gpu"),
+        (daemon, "_workspace"),
+        (daemon.pool, "claim_staging"),
+    ):
+        watch = Mock(wraps=getattr(owner, name))
+        monkeypatch.setattr(owner, name, watch)
+        calls.append(watch)
+    return calls
+
+
 def test_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     with _worker(monkeypatch) as (daemon, spy, request):
+        resources = _watch_resources(daemon, monkeypatch)
         bad: list[dict[str, object]] = [
-            {"request_nonce": None},
-            {"base_sha": None},
-            {"hostile_parent_nonce": NONCE},
-            {"request_nonce": "localhost-12345678"},
-            {"request_nonce": "bad!"},
-            {"request_nonce": daemon.daemon_id},
-            {"public_receipt": None},
+            {"request_nonce": "fresh-challenge-" + suffix} for suffix in ("sk-", "npm_", "pypi-")
         ]
+        bad.extend(
+            [
+                {"request_nonce": None},
+                {"base_sha": None},
+                {"hostile_parent_nonce": NONCE},
+                {"request_nonce": "localhost-12345678"},
+                {"request_nonce": "bad!"},
+                {"request_nonce": daemon.daemon_id},
+                {"public_receipt": None},
+            ]
+        )
         for change in (
             {"node_alias": "node-03"},
             {"key_id": "other"},
@@ -246,9 +271,72 @@ def test_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
                 {"error": "invalid request"},
             )
             assert not spy.calls
+            for watch in resources:
+                watch.assert_not_called()
+        assert _post(daemon, request)["public_receipt"]
+        assert all(watch.called for watch in resources)
     with _worker(monkeypatch, configured=False) as (daemon, spy, request):
+        resources = _watch_resources(daemon, monkeypatch)
         assert api(daemon, "POST", "/v1/verify", request) == (400, {"error": "invalid request"})
         assert not spy.calls
+        for watch in resources:
+            watch.assert_not_called()
+
+
+def test_private_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Hex node names exercise the attempt ID check without failing its pattern.
+    with _worker(monkeypatch, node="ABCDEF12") as (daemon, spy, request):
+        resources = _watch_resources(daemon, monkeypatch)
+        for name in (daemon.node, daemon.daemon_id):
+            for field in ("fact_id", "attempt_public_id", "request_nonce"):
+                # Also try valid lowercase hex: uppercase attempt IDs fail v1 syntax alone.
+                pad = "0123456789"
+                values = [
+                    value
+                    for private in {name.lower(), name.swapcase()}
+                    for value in (private + pad, pad + private + pad, pad + private)
+                ]
+                for value in values:
+                    changes = (
+                        {field: value}
+                        if field == "request_nonce"
+                        else {"public_receipt": {**PUBLIC, field: value}}
+                    )
+                    assert api(daemon, "POST", "/v1/verify", {**request, **changes}) == (
+                        400,
+                        {"error": "invalid request"},
+                    )
+        assert not spy.calls
+        for watch in resources:
+            watch.assert_not_called()
+        request["public_receipt"] = {**PUBLIC, "fact_id": "fact-on-abcdef13"}
+        assert _post(daemon, request)["public_receipt"]
+
+
+def test_public_node_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _worker(monkeypatch, node="NODE-04") as (daemon, spy, request):
+        assert (
+            api(
+                daemon, "POST", "/v1/verify", {**request, "request_nonce": "x-" + daemon.daemon_id}
+            )[0]
+            == 400
+        )
+        assert not spy.calls
+        request["request_nonce"] = "fresh-challenge-node-04"
+        assert _post(daemon, request)["public_receipt"]
+
+
+def test_private_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _worker(monkeypatch, node="NODE-04") as (daemon, _, request):
+
+        def measured(**fields: object) -> RunReceipt:
+            return RunReceipt.model_validate({**fields, "run_id": "Fp2-NoDe"})
+
+        monkeypatch.setattr(wd, "RunReceipt", measured)
+        reply = _post(daemon, request)
+        assert reply.pop("public_receipt") is None
+        assert reply.pop("public_receipt_error") == "signing_failed"
+        parse_verify_envelope(reply)
 
 
 def test_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,6 +349,8 @@ def test_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (key, "node-00", KEY_ID),
         (key, "node-04", "BAD"),
         (key, "node-04", "daemon-private"),
+        (key, "node-04", ""),
+        (key, "", KEY_ID),
     ):
         with pytest.raises(ValueError, match="public"):
             wd.ClusterWorkerDaemon(
@@ -272,17 +362,39 @@ def test_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 witness_key_id=key_id,
             )
 
+    for node, key_id in (("KiLn-7", "key-kiln-7-extra"), ("ODE-0", KEY_ID)):
+        with pytest.raises(ValueError, match="public"):
+            wd.ClusterWorkerDaemon(
+                port=0,
+                token=TEST_TOKEN,
+                pool=p,
+                node=node,
+                witness_key_path=key,
+                witness_node_alias="node-04",
+                witness_key_id=key_id,
+            )
+    with pytest.raises(ValueError, match="public"):
+        wd.ClusterWorkerDaemon(
+            port=0,
+            token=TEST_TOKEN,
+            pool=p,
+            witness_keypair=wd.generate_keypair(),
+            witness_node_alias="node-04",
+            witness_key_id=KEY_ID,
+        )
+
 
 def test_withheld(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     with _worker(monkeypatch) as (daemon, spy, request):
 
-        def withheld(reason: str) -> None:
+        def withheld(reason: str, error: str = "ValueError") -> None:
             reply = _post(daemon, request)
             assert reply.pop("public_receipt") is None
             assert reply.pop("public_receipt_error") == reason
             assert reply["signature_hex"] and reply["envelope_signature_hex"]
             parse_verify_envelope(reply)
-            assert reason in caplog.text and "exception-canary" not in caplog.text
+            assert f"public receipt withheld: {reason} {error}" in caplog.messages
+            assert "exception-canary" not in caplog.text
             caplog.clear()
 
         spy.verify_reply = None
@@ -301,7 +413,7 @@ def test_withheld(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixt
         ):
             with monkeypatch.context() as patch:
                 patch.setattr(wd, name, Mock(side_effect=RuntimeError("exception-canary")))
-                withheld(reason)
+                withheld(reason, "RuntimeError")
 
 
 def test_worker_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,3 +433,12 @@ def test_worker_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert wd.main([*args, "--witness-key-id", "another", "--witness-node-alias", "node-05"]) == 0
     assert factory.call_args.kwargs["witness_key_id"] == "another"
     assert factory.call_args.kwargs["witness_node_alias"] == "node-05"
+    for name in ("KEY_ID", "NODE_ALIAS", "KEY_FILE"):
+        monkeypatch.setenv("SWARMLAB_WITNESS_" + name, "")
+    assert wd.main(args) == 0
+    assert factory.call_args.kwargs["witness_key_id"] is None
+    assert factory.call_args.kwargs["witness_node_alias"] is None
+    assert factory.call_args.kwargs["witness_key_path"] is None
+    assert wd.main([*args, "--witness-key-id", "", "--witness-node-alias", ""]) == 0
+    assert factory.call_args.kwargs["witness_key_id"] == ""
+    assert factory.call_args.kwargs["witness_node_alias"] == ""
