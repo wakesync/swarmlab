@@ -74,6 +74,10 @@
     "src/swarmlab/cluster/live_gate.py",
     "src/swarmlab/core/live_gate.py"
   ],
+  "map_elites_archive": [
+    "src/swarmlab/core/map_elites.py",
+    "tests/test_itf_map_elites.py"
+  ],
   "multi_host_witness_quorum": [
     "src/swarmlab/cluster/witness_admission.py",
     "src/swarmlab/cluster/witness_quorum_audit.py",
