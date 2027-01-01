@@ -1,11 +1,16 @@
 """Bounded reference for remote FP2 replay, not a production integration.
 
 Neither harness.live_agent nor cluster.worker_daemon consumes this reducer.
-Start after static admission. Health summarizes reservation identity, key and
-jail checks. Busy means retryable transport with budget and a retry callback;
-expired includes losing the budget during spare health. Identity includes
-base, patch, environment and command. Signature covers both Ed25519 checks;
-unsigned is optional mode only, with consistent signing on subsequent calls.
+Start after static admission with required set to the number of hostile commands.
+Health summarizes reservation identity, key and jail checks. Busy means retryable
+transport with budget and a retry callback. It may repeat: the caller's deadline
+and its supply of witnesses bound failover, so nothing here promises termination.
+Expired is losing that budget during spare health. Debug caps only the witness it
+describes, and a spare is judged anew. Transport is any other worker error; failed
+is a replay without a usable result, in health a malformed reply. Cancel yields no
+receipt. Identity includes base, patch, environment and command. Signature covers
+both Ed25519 checks; unsigned is optional mode only, with consistent signing on
+subsequent calls.
 Mirror compares each staged tree to the problem pin. WrongParent includes
 hostile set or parent nonce mismatch. Serial numbers abstract distinct accepted
 requests, not entropy or a persistent nonce cache. Receipt trust is evaluated
@@ -34,9 +39,8 @@ class Replay:
 def actions(state: Replay) -> tuple[str, ...]:
     match state.phase:
         case "health":
-            return ("ready", "changed", "busy", "cancel") + (
-                ("expired",) if state.spare else ("debug", "bare")
-            )
+            extra = ("expired",) if state.spare else ()
+            return ("ready", "debug", "changed", "busy", "cancel", "transport", "failed", *extra)
         case "receipt":
             return ("trusted", "tampered")
         case "done":
@@ -47,7 +51,8 @@ def actions(state: Replay) -> tuple[str, ...]:
             extra = ("wrongParent", "accepted", "inconclusive")
         case _:
             raise ValueError(state.phase)
-    return ("ok", "mirror", "signature", "identity", "replay", "weak", "transport", *extra)
+    common = ("ok", "mirror", "signature", "identity", "replay", "weak", "transport", "cancel")
+    return (*common, *extra)
 
 
 def advance(state: Replay, event: str) -> Replay:
@@ -58,15 +63,10 @@ def advance(state: Replay, event: str) -> Replay:
     result = replace(state, event=event, phase="done")
     if state.phase == "receipt":
         return replace(result, eligible=event == "trusted" and state.level == 2)
-    if event == "busy" and not state.spare:
+    if event == "busy":
         return replace(result, phase="health", spare=True)
-    if event in ("ready", "debug", "bare"):
-        return replace(
-            result,
-            phase="primary",
-            independent=state.independent and event != "debug",
-            required=0 if event == "bare" else state.required,
-        )
+    if event in ("ready", "debug"):
+        return replace(result, phase="primary", independent=event != "debug")
     if event not in ("ok", "weak", "unsigned"):
         return result
     if state.phase == "primary":
@@ -84,9 +84,12 @@ def advance(state: Replay, event: str) -> Replay:
     return replace(result, phase="receipt", level=2 if oracle else 1)
 
 
+@dataclass(frozen=True)
 class Lifecycle:
+    required: int = 2
+
     def initial(self) -> Replay:
-        return Replay()
+        return Replay(required=self.required)
 
     def actions(self, state: Replay) -> tuple[str, ...]:
         return actions(state)

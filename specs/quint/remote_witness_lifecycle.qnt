@@ -1,7 +1,10 @@
 // covered_files: src/swarmlab/core/remote_witness.py
-// last_checked_digest: d008c39ddb362f11a425ed6e7622383113ae894269714244e5ccccf6a0c91643
-// Reference only, not wired into live_agent or worker_daemon. One gated FP2
-// request, one spare reservation, zero or two reviewed Surface C commands.
+// last_checked_digest: 76f446a738671a498b689339f80fdc18ddc7a5215f775399e4ad53e20488fa0b
+// Reference only, not wired into live_agent or worker_daemon. One gated request
+// with 0 to 3 Surface C commands, chosen at the start. The reducer only compares
+// held with required; Python tests step it with larger counts, this model does not.
+// Busy may repeat without limit: deadline and witness supply stay outside, so
+// termination is not claimed. Each spare is judged for independence on its own.
 // Ed25519 verification, jailed staging and command observations are inputs.
 module remote_witness_lifecycle {
   type Replay = { phase: str, event: str, spare: bool, required: int, held: int,
@@ -9,13 +12,16 @@ module remote_witness_lifecycle {
   var s: Replay
   pure val empty = { phase: "health", event: "", spare: false, required: 2, held: 0,
     nonce: 0, parent: 0, signed: true, independent: true, secure: true, level: 0, eligible: false }
-  action init = s' = empty
+  action init = {
+    nondet commands = 0.to(3).oneOf()
+    s' = { ...empty, required: commands }
+  }
   pure def choices(x: Replay): Set[str] =
-    if (x.phase == "health") Set("ready", "changed", "busy", "cancel")
-      .union(if (x.spare) Set("expired") else Set("debug", "bare"))
+    if (x.phase == "health") Set("ready", "debug", "changed", "busy", "cancel", "transport", "failed")
+      .union(if (x.spare) Set("expired") else Set())
     else if (x.phase == "receipt") Set("trusted", "tampered")
     else if (x.phase == "done") Set("stop")
-    else Set("ok", "mirror", "signature", "identity", "replay", "weak", "transport")
+    else Set("ok", "mirror", "signature", "identity", "replay", "weak", "transport", "cancel")
       .union(if (x.phase == "primary") Set("busy", "lateBusy", "unsigned", "failed")
         else Set("wrongParent", "accepted", "inconclusive"))
 
@@ -32,12 +38,11 @@ module remote_witness_lifecycle {
     if (e == "stop") x
     else if (x.phase == "receipt")
       { ...rejected, eligible: x.level == 2 and (e == "trusted" or bug == "receipt") }
-    else if (e == "busy" and not(x.spare)) { ...y, spare: true, phase: "health" }
+    else if (e == "busy") { ...y, spare: true, phase: "health" }
     else if (x.phase == "health")
-      if (Set("ready", "debug", "bare").contains(e) or (e == "expired" and bug == "deadline")
+      if (Set("ready", "debug").contains(e) or (e == "expired" and bug == "deadline")
           or (e == "changed" and bug == "reservation"))
-        { ...y, phase: "primary", independent: x.independent and e != "debug",
-          required: if (e == "bare") 0 else x.required }
+        { ...y, phase: "primary", independent: e != "debug" }
       else rejected
     else if (e == "ok" or (e == "weak" and (primary or not(x.secure))) or e == "unsigned"
       or (e == "mirror" and not(primary) and bug == "mirror") or (e == "signature" and bug == "signature")
@@ -49,10 +54,18 @@ module remote_witness_lifecycle {
         level: if (not(complete)) 0 else if ((signed and secure and x.independent and held > 0) or bug == "cap") 2 else 1 }
     else rejected
   }
+  // Simulation weight only. Two draws in three take the likely event, the third
+  // takes any enabled one, so every successor stays enabled in every state.
+  pure def likely(x: Replay, retry: bool): str =
+    if (x.phase == "health") { if (retry and not(x.spare)) "busy" else "ready" }
+    else if (x.phase == "receipt") "trusted"
+    else if (x.phase == "done") "stop"
+    else "ok"
   action protocol(bug: str): bool = {
     nondet candidate = choices(s).oneOf()
-    nondet normal = Set(true, false).oneOf()
-    val e = if (normal and choices(s).contains("ok")) "ok" else candidate
+    nondet retry = Set(true, false).oneOf()
+    nondet draw = 1.to(3).oneOf()
+    val e = if (draw < 3) likely(s, retry) else candidate
     s' = advance(s, e, bug)
   }
   action step = protocol("")
