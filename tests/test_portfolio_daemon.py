@@ -1521,3 +1521,33 @@ def test_shift_closes_path_even_with_room_at_sink() -> None:
     assert (
         max(map(len, "".join(t.replace("m", "").replace("y", "") for t in trace).split("z"))) == 6
     )
+
+
+def test_failed_minimum_alone_cannot_bank_credit(tmp_path: Path) -> None:
+    def dispatch(h: str, w: str, url: str) -> None:
+        if h == "a":
+            raise RuntimeError("minimum failed")
+
+    sup = PortfolioSupervisor(registry(2), dispatch)
+    sup.register_hill(HillSpec("a", "a", "cpu", min_slots=1, priority=2))
+    for k in "bc":
+        sup.register_hill(HillSpec(k, k, "cpu"))
+    result = sup.tick(2, headroom=ROOM)
+    assert result.plan.credit_grants == ("b",)
+    assert result.plan.slots_by_hill == {"a": 1, "b": 1, "c": 0}
+    assert len(result.dispatch_errors) == 1
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "b": -50_000_000_000,
+        "c": 50_000_000_000,
+    }
+
+
+def test_reported_split_reserves_oss_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    sup = PortfolioSupervisor(registry(4), noop)
+    sup.register_hill(HillSpec("a", "a", "cpu", inference_tier="frontier"))
+    sup.register_hill(HillSpec("b", "b", "cpu", inference_tier="oss", priority=2))
+    monkeypatch.setattr(daemon_mod, "MAX_TRACKED_SLOTS", 3)
+    result = sup.tick(2, headroom=ROOM)
+    assert result.plan.slots_by_hill == {"a": 1, "b": 2}
+    assert result.headroom == PoolHeadroom(1, 2)
+    assert result.plan.capped_by_inference

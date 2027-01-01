@@ -725,6 +725,8 @@ def allocate_portfolio(
 
     ``total_limit`` optionally caps combined headroom (e.g. daemon reservation
     space) without choosing which inference tier must give up the excess.
+    ``capped_by_inference`` is also true when only ``total_limit`` prevents
+    a further otherwise placeable grant.
 
     1. Excludes unhealthy, draining, and witness-only workers.
     2. Skips manual pauses, stalled hills and open infrastructure circuits.

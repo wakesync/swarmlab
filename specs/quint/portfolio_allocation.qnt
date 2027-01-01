@@ -1,12 +1,12 @@
 // covered_files: src/swarmlab/core/portfolio.py, tests/test_itf_portfolio.py
-// last_checked_digest: 2bb1ec2ad8e4b523b2913744f1e13747c6a63ba0ec2f091da98c52f2a232f73a
+// last_checked_digest: 41ee55916289ffce867c69b03d2257df647f6346330a5b669bf096d1f9af3c13
 // One call of allocate_portfolio: a step picks any input of domain and stores
 // it with its placement plan. Incoming credit is zero on every step.
 // Bounds: hills a and b, workers u and v, at most 2 new slots per hill, at
 // most 2 free slots per worker. domain lists four complete products (20406
 // rows, 20244 distinct inputs), not one product of all fields.
 // Hill h requires hardware x and the tag h. A score is num/den.
-// Outside the model: hibernation and with_tracked, input validation, the
+// Outside the model: total_limit, hibernation, with_tracked, validation, the
 // predicates behind a hill or worker state, other tag requirements, input
 // order, and reassignment chains over more than one hill. The Python tests
 // sample the last three, hibernation and wider inputs without this model.
