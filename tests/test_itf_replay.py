@@ -77,16 +77,41 @@ def test_quint_parity(tmp_path: Path) -> None:
         replay_itf_trace(Lifecycle(), json.dumps(broken))
 
 
+def faults(row: dict[str, Any]) -> set[str]:
+    """What is wrong in one trace state. Three of these break the same invariant."""
+    state = json.loads(
+        json.dumps(row["s"]), object_hook=lambda d: int(d["#bigint"]) if "#bigint" in d else d
+    )
+    slots = dict[int, int](state["slots"]["#map"])
+    env = dict[int, dict[str, Any]](state["env"]["#map"])
+    owners = {
+        n: int(env[n]["phase"] != "idle") + sum(e["witness"] == n for e in env.values())
+        for n in slots
+    }
+    found: set[str] = set()
+    if state["status"] == "stopped" and any(e["phase"] != "idle" for e in env.values()):
+        found.add("stopped with an owner")
+    if any(slots[n] > owners[n] for n in slots):
+        found.add("slot without an owner")
+    if any(count > 1 for count in slots.values()):
+        found.add("counter above one")
+    if any(e["phase"] == "scoring" and not slots[3 - n] for n, e in env.items()):
+        found.add("scoring without the peer slot")
+    return found
+
+
 @pytest.mark.parametrize(
-    ("step", "invariant"),
+    ("step", "invariant", "fault"),
     [
-        ("buggyStopStep", "inv_shutdown_drained"),
-        ("buggyLeakStep", "inv_capacity_bounds"),
-        ("buggyOverbookStep", "inv_capacity_bounds"),
-        ("buggySelfGradeStep", "inv_capacity_bounds"),
+        ("buggyStopStep", "inv_shutdown_drained", "stopped with an owner"),
+        ("buggyLeakStep", "inv_capacity_bounds", "slot without an owner"),
+        ("buggyOverbookStep", "inv_capacity_bounds", "counter above one"),
+        ("buggySelfGradeStep", "inv_capacity_bounds", "scoring without the peer slot"),
     ],
 )
-def test_control_violates_only_its_invariant(tmp_path: Path, step: str, invariant: str) -> None:
+def test_control_violates_only_its_invariant(
+    tmp_path: Path, step: str, invariant: str, fault: str
+) -> None:
     """All five invariants are checked, and the reducer refuses the faulty last step."""
     declared = re.findall(r"\bval (inv_\w+)", SPEC.read_text())
     assert len(declared) == 5
@@ -114,7 +139,9 @@ def test_control_violates_only_its_invariant(tmp_path: Path, step: str, invarian
     assert proc.returncode == 1, proc.stdout + proc.stderr
     found = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
     assert found == [invariant]
-    last = len(json.loads(path.read_text())["states"]) - 1
+    rows = json.loads(path.read_text())["states"]
+    last = len(rows) - 1
+    assert [faults(row) for row in rows] == [set[str]()] * last + [{fault}]
     valid: list[Session] = []
     with pytest.raises(ValueError, match=f"step {last}: "):
         replay_itf_trace(Lifecycle(), path.read_text(), visit=valid.append)
@@ -322,7 +349,7 @@ def test_logical_slots_enclose_pool_bookings(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """The reducer takes the same path in every mode. Only NodePool books differently."""
+    """Without a stop, the reducer takes the same path in every mode. Only NodePool differs."""
     server, pool = pool_server(tmp_path, problem, workers, mode)
     seen: list[Look] = []
 
@@ -368,6 +395,53 @@ def test_logical_slots_enclose_pool_bookings(
         ("closed", [], (0, 0)),
     ]
     assert seen == [row for row in expected if lane or row[0] != "free witness"]
+
+
+def test_registry_outlasts_logical_slots_when_stop_refuses_handoff(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handoff drops the logical slots first. The registry entry covers the pool cleanup."""
+    server, pool = pool_server(tmp_path, problem, workers, "pair")
+    seen: list[tuple[str, list[tuple[int, int]], str, tuple[int, int]]] = []
+
+    def look(event: str) -> None:
+        witnesses = sum(n.witness_inflight for n in pool.nodes)
+        booked = sum(n.inflight for n in pool.nodes) - witnesses, witnesses
+        slots = [r.state.slots for r in server._reservations]
+        seen.append((event, slots, server._server.state.status, booked))
+
+    build, cleanup, release = server._build_env, server._release_session, pool.release
+
+    def built(*args: Any) -> Any:
+        result = build(*args)
+        server.stop()
+        look("stopped before handoff")
+        return result
+
+    def cleaned(*args: Any) -> bool:
+        look("cleanup")
+        return cleanup(*args)
+
+    def released(node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
+        look("free witness" if witness else "free work")
+        release(node, failed=failed, witness=witness)
+
+    monkeypatch.setattr(server, "_build_env", built)
+    monkeypatch.setattr(server, "_release_session", cleaned)
+    monkeypatch.setattr(pool, "release", released)
+    server.start()
+    with pytest.raises(RLVREnvError) as refused:
+        server.reset("toy")
+    look("end")
+    assert refused.value.status == 503
+    assert seen == [
+        ("stopped before handoff", [(1, 1)], "stopping", (1, 1)),
+        ("cleanup", [(0, 0)], "stopping", (1, 1)),
+        ("free work", [(0, 0)], "stopping", (1, 1)),
+        ("free witness", [(0, 0)], "stopping", (0, 1)),
+        ("end", [], "stopped", (0, 0)),
+    ]
+    assert not server._envs and not any(w.sessions for w in workers)
 
 
 @pytest.mark.parametrize(("mode", "witnesses"), [("pair", 1), ("dedicated", 0)])

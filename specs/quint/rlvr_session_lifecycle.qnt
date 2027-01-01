@@ -1,12 +1,16 @@
 // covered_files: src/swarmlab/rlvr/env_server.py, src/swarmlab/core/rlvr_session.py
-// last_checked_digest: 77bce2268f251f964f2fb6968aec3e852baeb4926b51e6de695e4f4b3b066ccd
+// last_checked_digest: 817b68e35daf252b4865ccaea132013c092d657d22cafa302ac9994e3df75f84
 // PR #35 R1: independent grading on two one-slot daemons. An environment
 // is keyed by its work daemon_id; 0 denotes no witness or no lock owner.
 // Scope in env_server.py: one reservation, whose work is always node 1 and witness node 2.
 // NodePool alone decides which daemons these are, whether they are free, how many
 // reservations share them, and when a witness is really booked: at reset for a pair, at
 // score for a dedicated host, never for a same-node fallback. The server takes the slots
-// here before it asks the pool and returns them after the pool has released its own.
+// here before it asks the pool. Close and a failed create return them after the pool has
+// released its own. Exception: handoff on a stopping server drops owner and slots at once,
+// while the pool still holds its bookings until the remote delete attempt has ended. What
+// lasts through that cleanup is the entry in the server's registry of reservations, which
+// this model does not have. The server is drained when that registry is empty.
 module rlvr_session_lifecycle {
   pure val nodes = Set(1, 2)
   pure def peer(n: int): int = 3 - n
