@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Check the public receipts in docs/receipts/2026-12-31.
+"""Check a signed V1 exhibit or historical receipt content.
+
+v1 --root BUNDLE --manifest EXPECTATIONS --pins KEYRING
+Supply both JSON files independently of BUNDLE. KEYRING is a public PinnedKeyring
+with node_alias on every active key. EXPECTATIONS contains fact_id, base_sha,
+verify_cmd_sha256, patch_sha256, attempt_public_id, dvr_manifest_sha256 (nullable),
+min_distinct_signers and requests (an exact object mapping scheduled nonce to key_id).
+Only sealed passes count. This does not authenticate performance metrics.
+
+legacy checks docs/receipts/2026-12-31.
 
 Without options, this checks what a reader can check: the privacy scan of every file, and that
 each redacted envelope agrees with itself, with its pinned patch and with the paired results. It
@@ -27,12 +36,22 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
 
+from pydantic import BaseModel, ConfigDict, Field
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from swarmlab.contracts.mission_control import scan_public_payload
+from swarmlab.contracts.public_receipt import PinnedKeyring, PublicWitnessReceipt
 from swarmlab.contracts.witness_output import observe_verifier_output
-from swarmlab.dashboard.public_exhibit import WitnessEvidence, check_witness_evidence
+from swarmlab.dashboard.loss_curve import loads_strict
+from swarmlab.dashboard.public_exhibit import (
+    RECEIPT_DIR,
+    WitnessEvidence,
+    check_witness_evidence,
+    load_public_exhibit,
+)
 from swarmlab.dashboard.static_export import StaticExportError
 from swarmlab.harness._secret_guard import detect_credential
+from swarmlab.telemetry import flusher
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 RECEIPTS: Final = ROOT / "docs" / "receipts" / "2026-12-31"
@@ -430,13 +449,83 @@ def verify(root: Path, identity_file: Path | None = None) -> Report:
     return Report(files, len(documents), signatures, refused)
 
 
+class Expectations(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    fact_id: str
+    base_sha: str
+    verify_cmd_sha256: str
+    patch_sha256: str
+    attempt_public_id: str
+    dvr_manifest_sha256: str | None
+    min_distinct_signers: int = Field(ge=1)
+    requests: dict[str, str] = Field(min_length=1)
+
+
+def _policy_file(path: Path, root: Path) -> bytes:
+    _need(not path.resolve().is_relative_to(root.resolve()), "policy inside exhibit")
+    text, _ = _read_regular_text(path, "policy", max_bytes=MAX_FILE_BYTES)
+    return text.encode("utf-8")
+
+
+def verify_v1(root: Path, manifest: Path, pins: Path) -> int:
+    policy = Expectations.model_validate(loads_strict(_policy_file(manifest, root)))
+    wire = _policy_file(pins, root)
+    data = loads_strict(wire)
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+        raise ReceiptError("invalid public pins")
+    ring = PinnedKeyring.model_validate({**data, "keys": tuple(data["keys"])})
+    _need(all(k.node_alias for k in ring.keys if k.status == "active"), "missing alias")
+    bundle = load_public_exhibit(
+        root,
+        flusher,
+        keyring=ring,
+        require_signed=True,
+        expected_fact_id=policy.fact_id,
+        expected_base_sha=policy.base_sha,
+        expected_verify_cmd_sha256=policy.verify_cmd_sha256,
+        expected_request_nonces=tuple(policy.requests),
+        min_distinct_signers=policy.min_distinct_signers,
+    )
+    exhibit = bundle.exhibit
+    _need(
+        (exhibit.patch_sha256, exhibit.attempt_public_id, exhibit.dvr_manifest_sha256)
+        == (policy.patch_sha256, policy.attempt_public_id, policy.dvr_manifest_sha256),
+        "unexpected exhibit",
+    )
+    # Use only the canonical, signature-checked snapshot, never reopen downloaded files.
+    scheduled = dict(policy.requests)
+    for name, raw in bundle.files.items():
+        if name.startswith(f"{RECEIPT_DIR}/"):
+            receipt = PublicWitnessReceipt.model_validate_json(raw)
+            _need(scheduled.pop(receipt.request_nonce, None) == receipt.key_id, "wrong signer")
+    _need(
+        not scheduled and sum(s.kind == "rerun" for s in exhibit.stages) == len(policy.requests),
+        "rerun count mismatch",
+    )
+    return len(policy.requests)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
-    parser.add_argument("--root", type=Path, default=RECEIPTS)
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    public = modes.add_parser("v1")
+    for flag in ("--root", "--manifest", "--pins"):
+        public.add_argument(flag, type=Path, required=True)
+    legacy = modes.add_parser("legacy")
+    legacy.add_argument("--root", type=Path, default=RECEIPTS)
+    legacy.add_argument(
         "--identity-file", type=Path, help="Publisher only: the withheld names, for signatures"
     )
     args = parser.parse_args(argv)
+    if args.mode == "v1":
+        try:
+            count = verify_v1(args.root, args.manifest, args.pins)
+        except (ReceiptError, StaticExportError, OSError, ValueError, TypeError, RecursionError):
+            print("FAILED: V1 receipt or policy rejected", file=sys.stderr)
+            return 1
+        print(f"Verified {count} sealed V1 pass receipts against supplied policy")
+        return 0
     try:
         report = verify(args.root, args.identity_file)
     except ReceiptError as exc:

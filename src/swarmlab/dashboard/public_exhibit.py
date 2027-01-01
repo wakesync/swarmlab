@@ -407,7 +407,7 @@ def _verify_receipt(
     """Verify one receipt against the pins and the exhibit. Return its canonical bytes too."""
     try:
         raw = item if isinstance(item, bytes) else canonical_public_receipt_bytes(item)
-        check = verify_public_witness_receipt(raw, keyring, require_pass=True)
+        check = verify_public_witness_receipt(raw, keyring, require_pass=True, require_sealed=True)
         # The verifier has accepted these bytes but does not return the fields.
         receipt = PublicWitnessReceipt.model_validate_json(raw)
         canonical = canonical_public_receipt_bytes(receipt)
