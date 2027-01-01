@@ -140,6 +140,8 @@ def test_published_receipts_pass_and_say_what_was_not_checked(
     out = capsys.readouterr().out
     assert "0 findings" in out
     assert "17 consistent" in out
+    assert "2.0168x paired, 2.2375x unpaired" in out
+    assert "FP2 evidence tier: LIMITED" in out
     assert "Signatures: NOT CHECKED" in out
 
 
@@ -191,7 +193,11 @@ def _network(document: dict[str, Any]) -> None:
     document["envelope"]["runner"]["network_mode"] = "host"
 
 
-@pytest.mark.parametrize("alter", [_metric, _output, _patch, _network])
+def _hostile(document: dict[str, Any]) -> None:
+    document["envelope"]["hostile_attestations"] = []
+
+
+@pytest.mark.parametrize("alter", [_metric, _output, _patch, _network, _hostile])
 def test_altered_content_is_refused_without_signatures(
     tree: Path, alter: Callable[[dict[str, Any]], None]
 ) -> None:
@@ -202,6 +208,22 @@ def test_altered_content_is_refused_without_signatures(
     assert json.dumps(document) != before
     path.write_text(json.dumps(document))
     with pytest.raises(verifier.ReceiptError):
+        verifier.verify(tree)
+
+
+@pytest.mark.parametrize("key", ["hostile_attestations", "Hostile_Attestations", "surfaceCHostile"])
+@pytest.mark.parametrize("level", ["document", "envelope", "runner"])
+def test_hostile_fields_are_refused_at_every_level(tree: Path, level: str, key: str) -> None:
+    path = tree / "fp2-envelopes" / "06-candidate-3b99d116.json"
+    document = json.loads(path.read_text())
+    levels = {
+        "document": document,
+        "envelope": document["envelope"],
+        "runner": document["envelope"]["runner"],
+    }
+    levels[level][key] = []
+    path.write_text(json.dumps(document))
+    with pytest.raises(verifier.ReceiptError, match="hostile replay fields"):
         verifier.verify(tree)
 
 
@@ -237,6 +259,47 @@ def test_noise_cannot_be_called_a_win(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(verifier, "PAIRS", pairs)
     with pytest.raises(verifier.ReceiptError, match="wave 06b"):
         verifier.verify(verifier.RECEIPTS)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("PAIRED_SPEEDUP", "2.0167", "the paired speedup is wrong"),
+        ("UNPAIRED_SPEEDUP", "2.2376", "the unpaired speedup is wrong"),
+    ],
+)
+def test_speedups_are_recomputed(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str, message: str
+) -> None:
+    monkeypatch.setattr(verifier, name, value)
+    with pytest.raises(verifier.ReceiptError, match=message):
+        verifier.verify(verifier.RECEIPTS)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("multiply to 2.0168x", "multiply to 2.0167x"),
+        ("a factor of 2.2375", "a factor of 2.3"),
+        ("**Evidence tier: `LIMITED`.**", "**Evidence tier: `VERIFIED_ORACLE`.**"),
+    ],
+)
+def test_fp2_report_must_state_speedups_and_tier(tree: Path, old: str, new: str) -> None:
+    path = tree / verifier.FP2_REPORT
+    text = path.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    with pytest.raises(verifier.ReceiptError, match="missing statement"):
+        verifier.verify(tree)
+
+
+@pytest.mark.parametrize("caveat", verifier.WITHHELD_SIGNATURE_CAVEATS)
+def test_fp2_report_must_disclose_withheld_signatures(caveat: str) -> None:
+    text = (verifier.RECEIPTS / verifier.FP2_REPORT).read_text(encoding="utf-8")
+    verifier.check_fp2_report(text)
+    assert text.count(caveat) == 1
+    with pytest.raises(verifier.ReceiptError, match="missing statement"):
+        verifier.check_fp2_report(text.replace(caveat, ""))
 
 
 @pytest.mark.parametrize(
