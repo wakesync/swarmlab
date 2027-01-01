@@ -121,10 +121,16 @@ There is no fixed 300-agent limit in SwarmLab.
 The [receipts of 2026-12-31](docs/receipts/2026-12-31/README.md) cover the six-node scale run, [hibernation on one node](docs/receipts/2026-12-31/t104-live-hibernation-density.md), the six-wave FP2 Witness climb (2.102728 s Dec 29 baseline to 0.939757 s Dec 31 candidate, 2.2375x unpaired and 2.0168x across the paired steps, evidence tier `LIMITED`, plus a wave 6b that was noise), a [partial GPU gate](docs/receipts/2026-12-31/gate1-vast-sm120.md), three solo against swarm runs, a [small LoRA and RL pilot](docs/receipts/2026-12-31/v1e06-live-gpu-lora-rlvr-pilot.md) and a [first Loop 2 run](docs/receipts/2026-12-31/v1e06-loop2-rlvr.md) with a null result. Check them with:
 
 ```bash
-uv run python scripts/verify_public_receipts.py
+uv run python scripts/verify_public_receipts.py legacy
 ```
 
 The command checks privacy, digests, the paired verdicts and both FP2 speedups. It does not check the Witness signatures, because the signed bytes contain private host details that are not published.
+
+For a signed V1 exhibit, obtain the expected requests and public key pins independently. Keep both files outside the bundle. The verifier checks sealed pass receipts, not performance claims.
+
+```bash
+uv run python scripts/verify_public_receipts.py v1 --root bundle --manifest policy.json --pins pins.json
+```
 
 ### What SwarmLab is not
 
