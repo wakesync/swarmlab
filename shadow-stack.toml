@@ -172,7 +172,7 @@ timeout_seconds = 120
 
 [gates.quint]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/check_quint.py"]]
-inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "scripts/check_spec_drift.py", "pyproject.toml", "uv.lock"]
+inputs = ["specs/quint/*.qnt", "specs/quint/coverage.json", "scripts/check_quint.py", "scripts/check_spec_drift.py", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
