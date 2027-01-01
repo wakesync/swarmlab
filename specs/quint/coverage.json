@@ -23,7 +23,6 @@
   "firecracker_hibernation_adapter": [
     "src/swarmlab/sandbox/firecracker.py",
     "src/swarmlab/sandbox/hibernation_adapter.py",
-    "tests/adapter.itf.json",
     "tests/test_hibernation_adapter.py"
   ],
   "firecracker_thin_handoff": [
