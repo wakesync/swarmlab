@@ -1,17 +1,19 @@
 // covered_files: src/swarmlab/core/portfolio.py, tests/test_itf_portfolio.py
-// last_checked_digest: 30ecd7da730f2a569e9e1aa7e807ccd5ce9fcea042a8423adf6d35fce2906396
-// One call of allocate_portfolio: a step picks any input of the bounded space
-// and stores it with its plan. Calls share no state, so neither do steps.
+// last_checked_digest: 44f1f25f11e539548ca6b46e969d03e11e1c8a0f478bc54f7a2aad5a665b99e7
+// One call of allocate_portfolio: a step picks any input of domain and stores
+// it with its plan. Calls share no state, so neither do steps.
 // Bounds: hills a and b, workers u and v, at most 2 new slots per hill, at
-// most 2 free slots per worker. The input space is the union of four complete
-// products (mixes, tiers, loads, gates below), not one product of all fields.
+// most 2 free slots per worker. domain lists four complete products (20406
+// rows, 20244 distinct inputs), not one product of all fields.
 // Hill h requires hardware x and the tag h. A score is num/den.
 // Outside the model: hibernation and with_tracked, input validation, the
 // predicates behind a hill or worker state, other tag requirements, input
 // order, and reassignment chains over more than one hill. The Python tests
 // sample the last three, hibernation and wider inputs without this model.
-// inv_proportional is about two hills that share workers and tier. It does not
-// carry over to three hills: one on other workers can change their shares.
+// inv_proportional is about one call and two hills that share workers and
+// tier. It says nothing about three hills: one on other workers can change
+// the shares. It says nothing across calls: with room for one slot per call,
+// the same hill can get that slot every time.
 module portfolio_allocation {
   type Hill = {min: int, max: int, active: int, num: int, den: int, tier: str, state: str}
   type Worker = {hw: str, tags: Set[str], max: int, active: int, bps: int, sat: bool, state: str}
@@ -194,32 +196,46 @@ module portfolio_allocation {
       {...u, state:t._3, hw:t._5}, {...u, state:t._4, tags:t._7}, 1, t._8, false)
   }
 
+  // The domain: all inputs of a step. call gives the one result for each.
+  pure val domain: List[Set[Input]] =
+    [mixes.map(mix), tiers.map(tier), loads.map(loaded), gates.map(gated)]
+  pure def call(i: Input, bug: str): {x: Input, p: Plan} = {x: i, p: allocate(i, bug)}
+
   var x: Input
   var p: Plan
-  action pick(i: Input, bug: str): bool = all {x'=i, p'=allocate(i, bug)}
+  action pick(i: Input, bug: str): bool = {
+    val r = call(i, bug)
+    all {x'=r.x, p'=r.p}
+  }
   action init = {
     val idle = {...worker(Set(), (0, 0), 0, false), state:"drain"}
     val off = hill((1, 1, 2), (2, 2), "any", "manual")
     pick(input(off, off, idle, idle, 0, 0, false), "")
   }
-  action protocol(bug: str): bool = any {
-    { nondet t = mixes.oneOf() pick(mix(t), bug) },
-    { nondet t = tiers.oneOf() pick(tier(t), bug) },
-    { nondet t = loads.oneOf() pick(loaded(t), bug) },
-    { nondet t = gates.oneOf() pick(gated(t), bug) },
+  action step = {
+    nondet k = domain.indices().oneOf()
+    nondet i = domain[k].oneOf()
+    pick(i, "")
   }
-  action step = protocol("")
-  action overbook = protocol("overbook")
-  action overfill = protocol("overfill")
-  action crossTier = protocol("crossTier")
-  action wakePaused = protocol("wakePaused")
-  action useDrained = protocol("useDrained")
-  action miscount = protocol("miscount")
-  action lowFirst = protocol("lowFirst")
-  action oneRound = protocol("oneRound")
-  action strict = protocol("strict")
-  action firstFit = protocol("firstFit")
-  action flagFull = protocol("flagFull")
+
+  // Each fault runs on one fixed input of domain, so that no seed matters.
+  pure val upTo2 = (0, 2, 0)
+  pure val even = ((2, 2), (1, 1))
+  pure def plain(need: (int, int, int), u: Set[str], v: Set[str], room: (int, int), slots: int): Input =
+    mix((need, need, even, u, v, room, slots, false))
+  pure def onePaused(a: str, b: str, v: str): Input = gated((a, b, "ok", v, "x", upTo2, H, 3))
+  action overbook = pick(plain(upTo2, Set("a"), Set("b"), (1, 2), 4), "overbook")
+  action overfill = pick(plain(upTo2, Set("a"), Set("a"), (2, 1), 4), "overfill")
+  action crossTier =
+    pick(tier((upTo2, upTo2, even, "frontier", "frontier", 1, 1, Set("a"))), "crossTier")
+  action wakePaused = pick(onePaused("manual", "run", "ok"), "wakePaused")
+  action useDrained = pick(onePaused("run", "manual", "drain"), "useDrained")
+  action miscount = pick(plain(upTo2, Set("a"), Set("a"), (1, 1), 2), "miscount")
+  action lowFirst = pick(plain((2, 2, 0), H, H, (1, 1), 2), "lowFirst")
+  action oneRound = pick(plain(upTo2, Set("a"), Set("b"), (1, 2), 4), "oneRound")
+  action strict = pick(plain(upTo2, H, H, (1, 1), 2), "strict")
+  action firstFit = pick(plain(upTo2, Set("a"), Set("a"), (2, 2), 2), "firstFit")
+  action flagFull = pick(plain(upTo2, Set("a"), Set("a"), (1, 1), 2), "flagFull")
 
   // Properties of an input and its plan. They count slots per hill and use
   // Hall bounds, never the search, the rounds or the grant order above.

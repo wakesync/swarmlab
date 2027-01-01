@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,7 +25,9 @@ from swarmlab.core.portfolio import (
 )
 
 SPEC = Path(__file__).resolve().parents[1] / "specs/quint/portfolio_allocation.qnt"
-SPACE = {"mix": 7776, "tier": 4374, "loaded": 5184, "gated": 3072}
+# Rows per product of the spec. mix and tier share 162 inputs.
+ROWS = {"mix": 7776, "tier": 4374, "loaded": 5184, "gated": 3072}
+DISTINCT = 20244
 CONTROLS = {
     "overbook": "inv_worker_room",
     "overfill": "inv_hill_max",
@@ -93,7 +95,11 @@ class Result:
     capped: bool
 
 
-def result(plan: AllocationPlan) -> Result:
+def result(case: Case) -> Result:
+    plan = case.plan()
+    # Every hill has a row, also an empty one. Flattening would hide a lost row.
+    hills = {h.hill_id for h in case.hills}
+    assert plan.assignments.keys() == plan.slots_by_hill.keys() == hills, case
     return Result(
         {(h, w): n for h, row in plan.assignments.items() for w, n in row.items()},
         dict(plan.slots_by_hill),
@@ -120,6 +126,105 @@ def untag(value: dict[str, Any]) -> Any:
 
 def states(path: Path) -> list[dict[str, Any]]:
     return json.loads(path.read_text(), object_hook=untag)["states"]
+
+
+type Key = tuple[object, ...]
+HILL = ("min", "max", "active", "num", "den", "tier", "state")
+WORKER = ("hw", "tags", "max", "active", "bps", "sat", "state")
+
+
+def key(x: dict[str, Any]) -> Key:
+    """One hashable value per model input. Unknown fields fail."""
+    assert x.keys() == {"hills", "workers", "f", "o", "pack"}
+    assert x["hills"].keys() == {"a", "b"} and x["workers"].keys() == {"u", "v"}
+    for record, names in ((x["hills"], HILL), (x["workers"], WORKER)):
+        assert all(r.keys() == set(names) for r in record.values())
+    return (
+        *(tuple(x["hills"][h][f] for f in HILL) for h in "ab"),
+        *(
+            tuple("".join(sorted(v)) if f == "tags" else v for f in WORKER for v in (row[f],))
+            for row in (x["workers"][w] for w in "uv")
+        ),
+        *(x["f"], x["o"], x["pack"]),
+    )
+
+
+def expected_domain() -> dict[str, list[Key]]:
+    """The inputs the header of the spec claims, written down a second time."""
+    needs = ((0, 2, 0), (2, 3, 1), (2, 2, 0))
+    scores = (((2, 2), (1, 1)), ((1, 1), (2, 1)), ((4, 1), (1, 1)))
+
+    def up(tags: str, most: int, active: int = 0, bps: int = 0, sat: bool = False) -> Key:
+        return ("x", tags, most, active, bps, sat, "ok")
+
+    mix: list[Key] = [
+        ((*na, *sa, "any", "run"), (*nb, *sb, "any", "run"), up(tu, ru), up(tv, rv), 1, o, pack)
+        for na, nb, (sa, sb), tu, tv, (ru, rv), o, pack in product(
+            needs,
+            needs,
+            scores,
+            ("a", "b", "ab"),
+            ("a", "b", "ab"),
+            ((1, 1), (2, 1), (1, 2), (2, 2)),
+            range(4),
+            (False, True),
+        )
+    ]
+    kinds = ("frontier", "oss", "any")
+    tier: list[Key] = [
+        ((*na, *sa, ta, "run"), (*nb, *sb, tb, "run"), up("ab", 2), up(tv, 1), f, o, False)
+        for na, nb, (sa, sb), ta, tb, f, o, tv in product(
+            needs, needs, scores, kinds, kinds, range(3), range(3), ("a", "ab")
+        )
+    ]
+    rooms = ((0, 0), (1, 0), (2, 0), (2, 2), (4, 2), (3, 1))
+    loaded: list[Key] = [
+        (
+            (0, 2, 0, 2, 2, "any", "run"),
+            (0, 1, 0, 1, 1, "any", "run"),
+            up(tu, *ru, bu, su),
+            up("ab", *rv, bv, sv),
+            *(f, 0, False),
+        )
+        for ru, rv, bu, bv, su, sv, f, tu in product(
+            rooms,
+            rooms,
+            (0, 5000),
+            (0, 5000, 10000),
+            (False, True),
+            (False, True),
+            (1, 2, 3),
+            ("a", "ab"),
+        )
+    ]
+    gated: list[Key] = [
+        (
+            (*na, 2, 2, "any", a),
+            (2, 2, 0, 3, 3, "oss", b),
+            (hw, "ab", 2, 0, 0, False, u),
+            ("x", tv, 2, 0, 0, False, v),
+            *(1, o, False),
+        )
+        for a, b, u, v, hw, na, tv, o in product(
+            HILL_STATES,
+            HILL_STATES,
+            WORKER_STATES,
+            ("ok", "drain"),
+            "xy",
+            ((0, 2, 0), (2, 2, 0), (1, 1, 2)),
+            ("", "ab"),
+            (1, 3),
+        )
+    ]
+    return {"mix": mix, "tier": tier, "loaded": loaded, "gated": gated}
+
+
+ARMS = expected_domain()
+DOMAIN = frozenset(k for rows in ARMS.values() for k in rows)
+# The state before the first step is no input of the domain.
+START_HILL = (1, 1, 2, 2, 2, "any", "manual")
+START_WORKER = ("x", "", 0, 0, 0, False, "drain")
+START: Key = (START_HILL, START_HILL, START_WORKER, START_WORKER, 0, 0, False)
 
 
 def model_case(x: dict[str, Any], variant: int = 0) -> Case:
@@ -226,12 +331,12 @@ def broken(case: Case, r: Result) -> set[str]:
             for w in up
             if w.hardware == h.required_hardware and h.required_tags <= w.tags
         }
-        for h in running
+        for h in case.hills
     }
     groups = [
         ({h.hill_id for h in group}, set[str]().union(*(fits[h.hill_id] for h in group)))
-        for size in range(1, len(running) + 1)
-        for group in combinations(running, size)
+        for size in range(1, len(hills) + 1)
+        for group in combinations(case.hills, size)
     ]
     limits = {"frontier": case.headroom.frontier_slots, "oss": case.headroom.oss_slots}
 
@@ -258,7 +363,8 @@ def broken(case: Case, r: Result) -> set[str]:
         bad.add("inv_hill_max")
     if not inference(got):
         bad.add("inv_inference")
-    if any(h not in fits or w not in fits[h] for h, w in r.cells):
+    runs = {h.hill_id for h in running}
+    if any(h not in runs or w not in fits[h] for h, w in r.cells):
         bad.add("inv_eligible")
     if (
         r.slots != {h: got[h] for h in hills}
@@ -311,7 +417,7 @@ def broken(case: Case, r: Result) -> set[str]:
         return max(Fraction(used, w.max_slots), Fraction(w.pressure_bps, 10000))
 
     for (h, w), n in r.cells.items():
-        for z in fits.get(h, set()) - {w} if w in fits.get(h, set()) else ():
+        for z in fits[h] - {w} if w in fits[h] else ():
             if load[z] >= free[z]:
                 continue
             kw, kz = workers[w], workers[z]
@@ -352,63 +458,141 @@ def quint(path: Path, *args: str, spec: Path = SPEC) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
-def check_model_state(x: dict[str, Any], p: dict[str, Any]) -> tuple[Case, Result]:
+def check_model_state(x: dict[str, Any], p: dict[str, Any]) -> None:
     expected = model_result(p)
-    for variant in (0, 1):
-        case = model_case(x, variant)
-        assert result(case.plan()) == expected, x
     case = model_case(x)
+    assert result(case) == expected, x
+    other = model_case(x, 1)
+    assert other == case or result(other) == expected, x
     turned = Case(case.hills[::-1], case.workers[::-1], case.headroom, case.strategy)
-    assert turned.plan() == case.plan(), x
+    assert result(turned) == expected, x
     assert broken(case, expected) == set(), x
-    return case, expected
 
 
-@pytest.mark.parametrize(
-    ("name", "product"),
-    [("mix", "mixes"), ("tier", "tiers"), ("loaded", "loads"), ("gated", "gates")],
-)
-def test_every_input_of_the_space_gives_the_model_plan(
-    tmp_path: Path, name: str, product: str
-) -> None:
+def export(tmp_path: Path, rows: str, text: str = "") -> list[dict[str, Any]]:
+    """Evaluate one Quint set over the domain of the spec or of a changed copy."""
     oracle, path = tmp_path / SPEC.name, tmp_path / "rows.json"
     oracle.write_text(
-        SPEC.read_text().rsplit("}", 1)[0]
+        (text or SPEC.read_text()).rsplit("}", 1)[0]
         + f"""
-  var rows: Set[{{x: Input, p: Plan, bad: Set[str]}}]
-  action exportRows = all {{init, rows' = {product}.map(t => {{
-    val i = {name}(t)
-    val q = allocate(i, "")
-    {{x: i, p: q, bad: broken(i, q)}}
-  }})}}
-  action hold = all {{x'=x, p'=p, rows'=rows}}
+  pure def row(i: Input): {{x: Input, p: Plan, bad: Set[str]}} = {{
+    val r = call(i, "")
+    {{x: r.x, p: r.p, bad: broken(r.x, r.p)}}
+  }}
+  var rows: Set[{"{x: Input, p: Plan, bad: Set[str]}" if "(row)" in rows else "Input"}]
+  action exportRows = all {{init, rows'={rows}}}
+  action clear = all {{x'=x, p'=p, rows'=Set()}}
 }}
 """
     )
     code, out = quint(
-        path, "--init=exportRows", "--step=hold", "--max-samples=1", "--max-steps=1", spec=oracle
+        path, "--init=exportRows", "--step=clear", "--max-samples=1", "--max-steps=1", spec=oracle
     )
     assert code == 0, out
-    rows = states(path)[0]["rows"]
-    # The map from the product is injective, so no input was lost or repeated.
-    assert len(rows) == SPACE[name]
-    assert len({json.dumps(r["x"], sort_keys=True) for r in rows}) == SPACE[name]
+    return states(path)[0]["rows"]
+
+
+def inputs_of(products: str) -> str:
+    """Quint: the union of the chosen products of the domain."""
+    return f"domain.indices(){products}.map(k => domain[k]).flatten()"
+
+
+def test_rows_and_distinct_inputs() -> None:
+    assert {name: len(rows) for name, rows in ARMS.items()} == ROWS
+    assert all(len(set(rows)) == len(rows) for rows in ARMS.values())
+    assert sum(ROWS.values()) == 20406 and len(DOMAIN) == DISTINCT
+
+
+@pytest.mark.parametrize("name", ROWS)
+def test_every_input_of_the_domain_gives_the_model_plan(tmp_path: Path, name: str) -> None:
+    # A product beyond the fourth would land in one of these tests and fail it.
+    part = f".filter(k => k % {len(ARMS)} == {list(ARMS).index(name)})"
+    rows = export(tmp_path, inputs_of(part) + ".map(row)")
+    keys = [key(row["x"]) for row in rows]
+    assert len(keys) == ROWS[name] and set(keys) == set(ARMS[name])
     for row in rows:
         assert row["bad"] == [], row
         check_model_state(row["x"], row["p"])
 
 
-def test_replay(tmp_path: Path) -> None:
+def sampled(tmp_path: Path, text: str = "") -> list[dict[str, Any]]:
+    """The states of 100 traces. The first state of each has to be the start."""
+    spec = tmp_path / SPEC.name
+    spec.write_text(text or SPEC.read_text())
     code, out = quint(
-        tmp_path / "trace_{seq}.json", "--max-samples=100", "--n-traces=100", "--max-steps=40"
+        tmp_path / "trace_{seq}.json",
+        *("--max-samples=100", "--n-traces=100", "--max-steps=40"),
+        spec=spec,
     )
     assert code == 0, out
-    paths = list(tmp_path.glob("trace_*.json"))
-    assert len(paths) == 100
-    steps = [s for path in paths for s in states(path)]
-    assert len(steps) == 4100
-    for s in steps:
+    traces = [states(path) for path in tmp_path.glob("trace_*.json")]
+    assert len(traces) == 100 and {len(t) for t in traces} == {41}
+    assert {key(t[0]["x"]) for t in traces} == {START}
+    return [s for t in traces for s in t]
+
+
+def steps_fit(keys: set[Key]) -> bool:
+    """Only inputs of the domain, and at least 100 that only one product has."""
+    alone = {
+        name: set(rows).difference(*(other for n, other in ARMS.items() if n != name))
+        for name, rows in ARMS.items()
+    }
+    return keys <= DOMAIN and all(len(keys & rows) >= 100 for rows in alone.values())
+
+
+def test_replay(tmp_path: Path) -> None:
+    seen = sampled(tmp_path)
+    for s in seen:
         check_model_state(s["x"], s["p"])
+    assert steps_fit({key(s["x"]) for s in seen} - {START})
+    # The only choices in the model, so a step can reach all that was exported.
+    assert SPEC.read_text().count("oneOf(") == STEP.count("oneOf(") == 2
+    assert SPEC.read_text().count(STEP) == 1
+
+
+STEP = """
+  action step = {
+    nondet k = domain.indices().oneOf()
+    nondet i = domain[k].oneOf()
+    pick(i, "")
+  }
+"""
+PACKED = "tiers.map(t => {...tier(t), pack: true})"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "lost", "extra"),
+    [
+        (" tiers.map(tier),", "", 1458, 0),
+        (" tiers.map(tier),", f" tiers.map(tier), {PACKED},", 0, 1458),
+        ("Set(0, 5000, 10000)", "Set(0, 5000, 9000)", 576, 576),
+    ],
+    ids=["arm removed", "arm added", "element replaced"],
+)
+def test_changed_domain_is_noticed(
+    tmp_path: Path, old: str, new: str, lost: int, extra: int
+) -> None:
+    """The comparison of the test above, on the 3186 inputs with f = 2 to save time."""
+    text = SPEC.read_text()
+    assert text.count(old) == 1
+    some = inputs_of("") + ".filter(i => i.f == 2)"
+    keys = {key(x) for x in export(tmp_path, some, text.replace(old, new))}
+    want = {k for k in DOMAIN if k[4] == 2}
+    assert len(want) == 3186
+    assert (len(want - keys), len(keys - want)) == (lost, extra)
+
+
+@pytest.mark.parametrize(
+    "domain",
+    ["[domain[0], domain[2], domain[3]]", f"domain.append({PACKED})"],
+    ids=["arm removed", "arm added"],
+)
+def test_changed_step_is_noticed(tmp_path: Path, domain: str) -> None:
+    text = SPEC.read_text()
+    assert text.count(STEP) == 1
+    changed = f"\n  pure val changed = {domain}" + STEP.replace("domain", "changed")
+    seen = sampled(tmp_path, text.replace(STEP, changed))
+    assert not steps_fit({key(s["x"]) for s in seen} - {START})
 
 
 @pytest.mark.parametrize("step", ["step", *CONTROLS])
@@ -436,21 +620,33 @@ def test_invariants(tmp_path: Path, step: str) -> None:
     assert code == 1 and "[violation]" in out, out
     named = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", out, re.MULTILINE)
     assert named == [CONTROLS[step]], out
-    last = states(path)[-1]
+    first, last = states(path)
+    assert key(first["x"]) == START and key(last["x"]) in DOMAIN
     case, wrong = model_case(last["x"]), model_result(last["p"])
     # The Python properties name the same fault, and the real plan is free of it.
     assert broken(case, wrong) == {CONTROLS[step]}
-    real = result(case.plan())
+    real = result(case)
     assert real != wrong and broken(case, real) == set()
-    assert FINAL[step](case, wrong, real), (wrong, real)
+    assert [name for name, test in FINAL.items() if test(case, wrong, real)] == [step]
 
 
 def grew(r: Result, real: Result) -> bool:
     return r.total == real.total + 1
 
 
-def drained(case: Case) -> set[str]:
-    return {w.worker_id for w in case.workers if not w.is_rollout_eligible}
+def uses_drained(case: Case, r: Result) -> bool:
+    off = {w.worker_id for w in case.workers if not w.is_rollout_eligible}
+    return any(w in off for _, w in r.cells)
+
+
+def tier_over(case: Case, r: Result) -> bool:
+    return any(
+        sum(r.slots[h.hill_id] for h in case.hills if h.inference_tier == tier) == room + 1
+        for tier, room in (
+            ("frontier", case.headroom.frontier_slots),
+            ("oss", case.headroom.oss_slots),
+        )
+    )
 
 
 # What only this fault leaves behind, seen against the real plan.
@@ -465,18 +661,21 @@ FINAL: dict[str, Callable[[Case, Result, Result], bool]] = {
     "overfill": lambda c, r, real: (
         grew(r, real) and any(r.slots[h.hill_id] == h.remaining_max_slots + 1 for h in c.hills)
     ),
-    "crossTier": lambda c, r, real: grew(r, real) and r.total <= c.headroom.total_slots,
+    "crossTier": lambda c, r, real: grew(r, real) and tier_over(c, r),
     "wakePaused": lambda _, r, real: grew(r, real) and any(r.slots[h] for h in r.paused),
-    "useDrained": lambda c, r, real: (
-        r.slots == real.slots and any(w in drained(c) for _, w in r.cells)
-    ),
+    "useDrained": lambda c, r, real: r.slots == real.slots and uses_drained(c, r),
     "miscount": lambda _, r, real: r.cells == real.cells and r.slots != real.slots,
-    "lowFirst": lambda _, r, real: r.total == real.total and r.slots != real.slots,
+    "lowFirst": lambda _, r, real: (
+        r.slots != real.slots and sorted(r.slots.values()) == sorted(real.slots.values())
+    ),
     "oneRound": lambda _, r, real: r.total < real.total,
     "strict": lambda _, r, real: (
-        r.total == real.total and max(r.slots.values()) > max(real.slots.values())
+        r.total == real.total == sum(r.slots.values())
+        and max(r.slots.values()) > max(real.slots.values())
     ),
-    "firstFit": lambda _, r, real: r.slots == real.slots and r.cells != real.cells,
+    "firstFit": lambda c, r, real: (
+        r.slots == real.slots and r.cells != real.cells and not uses_drained(c, r)
+    ),
     "flagFull": lambda _, r, real: replace(r, capped=real.capped) == real,
 }
 
@@ -561,14 +760,13 @@ def test_wider_inputs_keep_the_properties(seed: int) -> None:
     seen = Counter[str]()
     for _ in range(3000):
         case = wide_case(rng)
-        plan = case.plan()
-        r = result(plan)
+        r = result(case)
         assert broken(case, r) == set(), case
         hills, workers = list(case.hills), list(case.workers)
         rng.shuffle(hills)
         rng.shuffle(workers)
         again = Case(tuple(hills), tuple(workers), case.headroom, case.strategy)
-        assert again.plan() == plan, case
+        assert result(again) == r, case
         seen.update(kinds(case, r))
     assert seen.keys() == KINDS and min(seen.values()) >= 20, seen
 
@@ -617,6 +815,28 @@ def test_reassignment_chain_over_several_hills(length: int) -> None:
     assert before.assignments == {f"h{i}": {f"w{i}": 1} for i in range(n - 1)}
     for strategy in ("spread", "pack"):
         case = Case(hills, workers, head, strategy)
-        r = result(case.plan())
+        r = result(case)
         assert r.cells == {(f"h{i}", f"w{(i + 1) % n}"): 1 for i in range(n)}
         assert broken(case, r) == set()
+
+
+@pytest.mark.parametrize("sizes", [(5, 3), (3, 5), (6, 7, 4), (9, 5, 7, 6)])
+def test_spread_compares_free_workers_behind_all_hills_of_one_depth(sizes: tuple[int, ...]) -> None:
+    """Hill i fits the hub and its own leaf, the last hill only the hub.
+
+    The leaves are busier than the hub, so the hub fills first. The last hill then
+    needs one shift, and it has to end on the least used leaf, not on the first."""
+    n = len(sizes)
+    own = [frozenset({f"t{i}"}) for i in range(n)]
+    hub = WorkerCapability("hub", "x", frozenset({"hub"}).union(*own), n, 0)
+    leaves = [WorkerCapability(f"w{i}", "x", own[i], m, m - 1) for i, m in enumerate(sizes)]
+    hills = [HillSpec(f"h{i}", "p", "x", own[i], 1, 1, 100 - i) for i in range(n)]
+    last = HillSpec("last", "p", "x", frozenset({"hub"}), 1, 1)
+    case = Case((*hills, last), (hub, *leaves), PoolHeadroom(n + 1, 0), "spread")
+    best = min(range(n), key=lambda i: sizes[i])
+    r = result(case)
+    assert r.cells == {
+        **{(f"h{i}", f"w{i}" if i == best else "hub"): 1 for i in range(n)},
+        ("last", "hub"): 1,
+    }
+    assert broken(case, r) == set()
