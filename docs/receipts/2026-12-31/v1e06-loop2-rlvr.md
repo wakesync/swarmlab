@@ -1,8 +1,30 @@
-# V1-E-06 Loop 2: verified against unverified training data
+# V1-E-06 Loop 2: supervised and RL training on a small model
 
-**Null result, with a bug in the reward.** Training on verified trajectories gave no held-out gain over unverified ones: both passed 3 of 8 tasks. Reinforcement learning (RL) on top also stayed at 3 of 8. The grader scored some correct answers as wrong, so the RL rewards are not a valid learning curve. This is an unsigned report.
+**This run cannot tell whether verification helps.** Arm C was meant to be the unverified control, but 143 of its 144 trajectories had passed the same replay check as arm D. Both arms trained on almost entirely passing patches, so their equal score of 3 of 8 held-out tasks is not evidence for or against verified data.
+
+Reinforcement learning (RL) on top of D also stayed at 3 of 8. A grader bug scored some correct answers as wrong, so the RL rewards are not a valid learning curve. This is an unsigned report.
 
 The run took place on 2027-01-01 at about 02:20 UTC, which was the evening of Dec 31 in New York. It followed the [small pilot](v1e06-live-gpu-lora-rlvr-pilot.md).
+
+## Arm C is not an unverified control
+
+*Correction, 2027-01-01. Earlier versions of this report called C "unverified" without giving its replay results.*
+
+We matched every training row to its saved replay receipt by attempt ID. All 288 patch digests agree.
+
+| | Arm C | Arm D |
+| --- | ---: | ---: |
+| Rows | 144 | 144 |
+| Flag in the training data | `witness_verified=false` | `witness_verified=true` |
+| Replay passed | **143** | 144 |
+| Replay failed | **1** | 0 |
+| Distinct answers | 78 | 76 |
+
+- **The flag did not mean that a patch had failed or had never been checked.** C was drawn at random without looking at the replay results, and all its rows were then marked `false`. The model that wrote the patches passed most of the time, so C came out almost all passing.
+- **The arms overlap.** They share 23 distinct answers, which cover 85 rows of C and 87 rows of D. No single attempt is in both arms.
+- **The replay evidence is weak for both arms.** All 288 receipts come from a `bwrap` sandbox, not a microVM, with evidence level 0 and `security_acceptance=false`. In this report, "passed replay" means only that.
+
+A valid test needs a control that really differs from D, for example an unfiltered sample from a model that fails often enough.
 
 ## The grader bug
 
@@ -25,8 +47,8 @@ A later audit regraded all 96 saved RL samples with `**` allowed for small const
 | Arm | Training |
 | --- | --- |
 | A | None, the base model |
-| C | Supervised training on 144 unverified trajectories |
-| D | Supervised training on 144 trajectories marked as verified by the Witness |
+| C | Supervised training on 144 trajectories flagged as unverified, of which 143 had passed replay |
+| D | Supervised training on 144 trajectories flagged as verified, all of which had passed replay |
 | G | D, then 12 RL steps |
 
 - Model `Qwen/Qwen2.5-Coder-1.5B-Instruct`, revision `2e1fd397ee46e1388853d2af2c993145b0f1098a`, in BF16 on one NVIDIA L4.
@@ -45,7 +67,7 @@ Eight new tasks, each asking for one Python expression. Loss is the mean negativ
 | D | 1.853557 | 6.38248 | 3 of 8 |
 | G | 1.868670 | 6.47967 | 3 of 8 |
 
-- D against C: no change in passes, and a loss that is worse by 0.094819.
+- D against C: no change in passes, and a loss that is worse by 0.094819. Neither number measures the effect of verification, because [C is not a valid control](#arm-c-is-not-an-unverified-control).
 - G against D: no change in passes (one task gained, one lost), and a loss that is worse by 0.015113.
 
 ## RL steps
@@ -77,10 +99,11 @@ The provider metered $0.0239 for this job, of which $0.0214 was for the GPU. No 
 | Adapter G | `9e0e11d327809f1f5c3f4a336c80737b83b9efe5ef65da7c1b23149e3ddea368` |
 | Raw metrics, as scored | `a7ccb836acc272a41ecb8ffd7ab6507ac552d1017baf6cdf15dad1c61012997c` |
 
-The data, adapters, samples and training script are not published here, so a reader cannot rerun this from this folder.
+The data, replay receipts, adapters, samples and training script are not published here, so a reader cannot rerun this or repeat the replay count from this folder.
 
 ## Limits
 
+- There was no valid unverified control, so the run cannot isolate the effect of verification. More seeds on the same data would not fix this.
 - One training run per arm and eight held-out tasks, so one task is worth 12.5 percentage points.
 - The supervised data was repository patches, but the test was one-line arithmetic. The RL and held-out tasks are also related to each other.
-- This says nothing about repository-level coding, and it does not show that verified data trains better models.
+- This says nothing about repository-level coding, and it does not show that verified data trains better models, or that it does not.
