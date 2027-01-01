@@ -1059,6 +1059,7 @@ def _compute(
     niches: set[str] = set()
     promotions: dict[str, Fraction] = {}
     curve: list[Row] = []
+    scores: list[Fraction | None] = []
     ids: set[str] = set()
     passes = infra = timeouts = 0
     for index, event in enumerate(legs, 1):
@@ -1113,12 +1114,13 @@ def _compute(
                 _require(baseline is None or (score > baseline if up else score < baseline))
                 promotions[aid or str(index)] = score
                 frontier = score if frontier is None else choose(frontier, score)
+        scores.append(score)
         curve.append(
             dict(
                 episode=index,
                 elapsed_min=(Fraction(event["ts_ms"], 1000) - start) / 60,
                 cum_list_usd=spend,
-                metric=leg["metric"] if signed is None else score,
+                metric=leg["metric"],
                 promoted=leg["promoted"],
                 best_so_far=incumbent,
                 stop_reason=reason,
@@ -1176,6 +1178,7 @@ def _compute(
     )
     raw = dict(
         legs=[e["payload"] for e in legs],
+        scores=scores,
         frontier=frontier,
         verdicts=dict(counts),
         verdict_counts=dict(stops),
@@ -1713,6 +1716,10 @@ def _block(
             disagreements.update(differences)
             if not partial:
                 errors.update(differences)
+        if signed is not None:
+            # Redact only after the report comparison, which needs recorded metrics.
+            for point, signed_score in zip(result["curve"], raw["scores"], strict=True):
+                point["metric"] = signed_score
         result.update(
             arm=name,
             served_model_sha256=config.get("served_model"),
@@ -1873,8 +1880,6 @@ def audit(
         if receipt_pins is not None:
             context = dict(file="receipt_pins")
             _require(isinstance(receipt_pins, Mapping))  # pyright: ignore[reportUnnecessaryIsInstance]
-            _require(type(expected_baseline_metric) in (str, int, float))
-            baseline_pin = _decimal(str(expected_baseline_metric))
             _require(
                 all(
                     type(k) is tuple
@@ -1885,6 +1890,10 @@ def audit(
                     for k in receipt_pins
                 )
             )
+            context = dict(file="expected_baseline_metric")
+            _require(type(expected_baseline_metric) in (str, int, float))
+            baseline_pin = _decimal(str(expected_baseline_metric))
+            context = dict(file="arguments")
         up = direction == "maximize"
         score = _decimal(target) if target is not None else None
         configs: list[Row] = []
