@@ -185,6 +185,7 @@ TEST_SECONDS: dict[str, float] = {
     "tests/test_itf_durable_recovery.py": 75.0,
     "tests/test_itf_fleet_runner.py": 2.1,
     "tests/test_itf_gateway_lease.py": 5.9,
+    "tests/test_itf_gpu_slot_pool.py": 13.2,
     "tests/test_itf_harness_grounding.py": 27.5,
     "tests/test_itf_harness_turns.py": 12.6,
     "tests/test_itf_inference_gateway.py": 15.1,
