@@ -70,7 +70,7 @@ def _pin(seed: bytes = SEED, *, key_id: str = KEY_ID, status: str = "active") ->
     )
 
 
-RING = PinnedKeyring(keys=(_pin(),))
+RING = PinnedKeyring(keys=(_pin(), _pin(OTHER_SEED, key_id="witness-02")))
 
 
 def _receipt(*, seed: bytes = SEED, **changes: object) -> PublicWitnessReceipt:
@@ -133,16 +133,17 @@ def _refused_everywhere(
     receipts: Sequence[PublicWitnessReceipt | bytes],
     match: str,
     keyring: PinnedKeyring | None = RING,
+    **bindings: Any,
 ) -> None:
     """Require the same refusal on export, before any write, and on load of a sealed bundle."""
     out = tmp_path / "refused"
     with pytest.raises(StaticExportError, match=match):
-        export_public_exhibit(exhibit, out, receipts=receipts, keyring=keyring)
+        export_public_exhibit(exhibit, out, receipts=receipts, keyring=keyring, **bindings)
     assert not out.exists()
     wires = [r if isinstance(r, bytes) else canonical_public_receipt_bytes(r) for r in receipts]
     root = _write_bundle(tmp_path / "forged", exhibit, wires)
     with pytest.raises(StaticExportError, match=match):
-        load_public_exhibit(root, flusher, keyring=keyring)
+        load_public_exhibit(root, flusher, keyring=keyring, **bindings)
 
 
 @pytest.fixture
@@ -373,7 +374,9 @@ def test_valid_receipt_for_something_else_is_refused(
 
 def test_each_rerun_needs_a_receipt_from_its_node(tmp_path: Path) -> None:
     four = _receipt()
-    five = _receipt(node_alias="node-05", request_nonce="rerun-02")
+    five = _receipt(
+        seed=OTHER_SEED, key_id="witness-02", node_alias="node-05", request_nonce="rerun-02"
+    )
     four_again = _receipt(request_nonce="rerun-03")
     accepted: list[tuple[tuple[str | None, ...], tuple[PublicWitnessReceipt, ...]]] = [
         (("node-04", "node-05"), (five, four)),
@@ -410,11 +413,19 @@ def test_duplicates_and_shared_nonces_do_not_count_twice(tmp_path: Path) -> None
     _refused_everywhere(tmp_path, exhibit, (_receipt(), _receipt(fact_id="other")), match)
 
 
-@pytest.mark.parametrize("changes", [{"base_sha": "2" * 40}, {"verify_cmd_sha256": "2" * 64}])
+@pytest.mark.parametrize(
+    "changes", [{"fact_id": "other"}, {"base_sha": "2" * 40}, {"verify_cmd_sha256": "2" * 64}]
+)
 def test_receipts_must_share_one_source_and_command(
     tmp_path: Path, changes: dict[str, Any]
 ) -> None:
-    second = _receipt(node_alias="node-05", request_nonce="rerun-02", **changes)
+    second = _receipt(
+        seed=OTHER_SEED,
+        key_id="witness-02",
+        node_alias="node-05",
+        request_nonce="rerun-02",
+        **changes,
+    )
     exhibit = _exhibit("node-04", "node-05")
     _refused_everywhere(tmp_path, exhibit, (_receipt(), second), "share one source and command")
 
@@ -713,3 +724,72 @@ def test_refused_exhibit_envelope_or_file_name_is_never_repeated(
     _assert_silent(unreadable.value)
     (out / "exhibit.json").write_bytes(bundle.files["exhibit.json"])
     assert load_public_exhibit(out, flusher, keyring=RING) == bundle
+
+
+def test_alias_and_key_are_one_to_one(tmp_path: Path) -> None:
+    first = _receipt(node_alias="node-01")
+    second = _receipt(node_alias="node-02", request_nonce="second")
+    _refused_everywhere(
+        tmp_path / "key", _exhibit("node-01", "node-02"), (first, second), "bindings conflict"
+    )
+    shared = _receipt(
+        seed=OTHER_SEED, key_id="witness-02", node_alias="node-01", request_nonce="second"
+    )
+    _refused_everywhere(
+        tmp_path / "alias", _exhibit("node-01", "node-01"), (first, shared), "bindings conflict"
+    )
+
+
+def test_expected_bindings_round_trip(tmp_path: Path) -> None:
+    first = _receipt()
+    second = _receipt(
+        seed=OTHER_SEED, key_id="witness-02", node_alias="node-05", request_nonce="second"
+    )
+    bindings: dict[str, Any] = dict(
+        expected_fact_id=first.fact_id,
+        expected_base_sha=first.base_sha,
+        expected_verify_cmd_sha256=first.verify_cmd_sha256,
+        expected_request_nonces=[second.request_nonce, first.request_nonce],
+        min_distinct_signers=2,
+    )
+    out = tmp_path / "signed"
+    bundle = export_public_exhibit(
+        _exhibit("node-04", "node-05"), out, receipts=(first, second), keyring=RING, **bindings
+    )
+    assert load_public_exhibit(out, flusher, keyring=RING, **bindings) == bundle
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        {"expected_fact_id": "other"},
+        {"expected_base_sha": "2" * 40},
+        {"expected_verify_cmd_sha256": "2" * 64},
+        {"expected_request_nonces": ()},
+        {"expected_request_nonces": ["rerun-01"]},
+        {"expected_request_nonces": ["rerun-01", "second", "extra"]},
+        {"expected_request_nonces": ["rerun-01", "second", "second"]},
+        {"min_distinct_signers": 0},
+        {"min_distinct_signers": 2},
+    ],
+)
+def test_binding_refusal(tmp_path: Path, bindings: dict[str, Any]) -> None:
+    _refused_everywhere(
+        tmp_path,
+        _exhibit("node-04", "node-04"),
+        (_receipt(), _receipt(request_nonce="second")),
+        "unexpected|distinct signer",
+        **bindings,
+    )
+
+
+def test_empty_receipts_cannot_satisfy_bindings(tmp_path: Path) -> None:
+    _refused_everywhere(
+        tmp_path,
+        _exhibit(check=UNVERIFIED),
+        (),
+        "at least one public receipt",
+        expected_fact_id="fact",
+    )
+    with pytest.raises(StaticExportError, match="stronger signature check"):
+        build_public_exhibit(_exhibit(), receipts=(), keyring=RING)
