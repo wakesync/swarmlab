@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import socket
 import sqlite3
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -20,7 +23,7 @@ from swarmlab.cluster.fleet_budget import FleetBudget, FleetBudgetError, Takeove
 from swarmlab.cluster.fleet_runner import FleetRunner
 from swarmlab.contracts.board import BoardValidationError, RunnerReplacedError
 from swarmlab.contracts.ed25519 import keypair_from_seed
-from swarmlab.contracts.ledger_db import DB_NAME, SnapshotLockTimeoutError
+from swarmlab.contracts.ledger_db import DB_NAME, LedgerDatabaseError, SnapshotLockTimeoutError
 from swarmlab.core.cluster_coordinator import Evidence
 from test_gateway_lease import fake_pool, fleet_config
 from test_ledger_transactions import Hooked
@@ -500,3 +503,43 @@ def test_missing_previous_board_fails_closed(tmp_path: Path) -> None:
     assert not path.exists()
     moved.rename(path)
     assert _runner(tmp_path, None)._budget.take_over() == 2
+
+
+@pytest.mark.parametrize("error", [RuntimeError, LedgerDatabaseError])
+@pytest.mark.parametrize("broken_log", [False, True])
+def test_status_ticker_retries_after_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: type[Exception],
+    broken_log: bool,
+) -> None:
+    with _live(tmp_path) as old, ThreadPoolExecutor(max_workers=1) as worker:
+        successor = _runner(tmp_path)
+        failed = Mock(side_effect=error("private diagnostic"))
+        monkeypatch.setattr(
+            old.pool, "schedule_health", failed if error is RuntimeError else Mock()
+        )
+        monkeypatch.setattr(old, "write_status", failed if error is LedgerDatabaseError else Mock())
+        logger = logging.getLogger(FleetRunner.__module__)
+        warning = Mock(wraps=logger.warning)
+        if broken_log:
+            warning.side_effect = OSError("handler unavailable")
+        monkeypatch.setattr(logger, "warning", warning)
+
+        ticks = iter(range(4))
+
+        def wait(seconds: float) -> bool:
+            tick = next(ticks)
+            if tick == 2:
+                assert failed.call_count == 2
+                assert not old._replaced
+                successor._budget.take_over()
+            return tick == 3
+
+        worker.submit(old._status_ticker, Mock(wait=wait)).result(timeout=10)
+        assert old._replaced and old._stop.is_set()
+        assert warning.call_count == 1
+        if not broken_log:
+            assert caplog.text.count(error.__name__) == 1
+            assert "private diagnostic" not in caplog.text

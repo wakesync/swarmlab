@@ -2363,14 +2363,18 @@ class FleetRunner:
                 self.stop(reason, error=exc)
             raise
 
-    def _is_replaced(self, *, known: bool = False, log: bool = True) -> bool:
+    def _check_replacement(self, *, known: bool) -> bool:
         """The only place that sets the flag, once and for all. The time limit counts from here."""
+        if not self._replaced and (known or self._budget.replaced()):
+            with self._lock:
+                end = time.monotonic() + self._config.witness_drain_s
+                self._drain_end = min(self._drain_end, end)
+                self._replaced = True
+        return self._replaced
+
+    def _is_replaced(self, *, known: bool = False, log: bool = True) -> bool:
         try:
-            if not self._replaced and (known or self._budget.replaced()):
-                with self._lock:
-                    end = time.monotonic() + self._config.witness_drain_s
-                    self._drain_end = min(self._drain_end, end)
-                    self._replaced = True
+            return self._check_replacement(known=known)
         except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
             if log:  # Unknown. reserve() and the first verify request decide.
                 logging.getLogger(__name__).warning(
@@ -4192,6 +4196,17 @@ class FleetRunner:
         logging.getLogger(__name__).error("Worker %s ended with %s", slot, error)
         self._emit("run.lifecycle", {"phase": "warning", "failed_slot": slot, "error_type": error})
 
+    def _unfinished_recording(self, *, known: bool) -> bool:
+        """An unknown owner invalidates the recording without confirming a takeover."""
+        try:
+            return self._check_replacement(known=known)
+        except (SnapshotLockTimeoutError, FleetBudgetError) as exc:
+            with contextlib.suppress(Exception):
+                logging.getLogger(__name__).warning(
+                    "Finish ownership unknown: %s", type(exc).__name__
+                )
+            return True
+
     def _final_read_failed(self, exc: LedgerUnavailableError | FleetBudgetError) -> None:
         logging.getLogger(__name__).error("Final fleet snapshot failed: %s", type(exc).__name__)
         with self._lock:
@@ -4389,8 +4404,8 @@ class FleetRunner:
                         "summary": final,
                     }
                     # A takeover during finalization can be hidden by an overrun or jail failure.
-                    if self._telemetry is not None and self._is_replaced(
-                        known=final["stop_reason"] == RUNNER_REPLACED, log=False
+                    if self._telemetry is not None and self._unfinished_recording(
+                        known=final["stop_reason"] == RUNNER_REPLACED
                     ):
                         finish["replaced"] = True
                     self._emit("run.lifecycle", finish)
@@ -4997,14 +5012,22 @@ class FleetRunner:
         }
 
     def _status_ticker(self, stop: threading.Event) -> None:
+        last_failure: type[Exception] | None = None
         while not stop.wait(5.0):
             try:
                 if self._is_replaced():
                     self.stop(RUNNER_REPLACED)  # Also starts the limit after an earlier stop.
                 self._pool.schedule_health()
                 self.write_status()
-            except (OSError, FleetBudgetError):
-                continue
+            except Exception as exc:
+                if type(exc) is not last_failure:
+                    last_failure = type(exc)
+                    with contextlib.suppress(Exception):
+                        logging.getLogger(__name__).warning(
+                            "Fleet status tick failed: %s", last_failure.__name__
+                        )
+            else:
+                last_failure = None
 
     # -- dashboard endpoint ----------------------------------------------
 
