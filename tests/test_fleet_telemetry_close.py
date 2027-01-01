@@ -19,12 +19,15 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from swarmlab.cluster import fleet_runner
+from swarmlab.cluster.fleet_budget import FleetBudgetError
 from swarmlab.cluster.fleet_runner import _TelemetryWriter
 from swarmlab.contracts.hashing import CanonicalizationError
+from swarmlab.contracts.ledger_db import SnapshotLockTimeoutError
 from swarmlab.contracts.telemetry_stream import GAP_TRACKING, check_stream
 from swarmlab.rsi import bakeoff
 from swarmlab.telemetry.schema import SourceRuntime
@@ -794,10 +797,20 @@ def test_a_clean_restart_leaves_no_gap_and_a_crash_does(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "order", ["clean", "old_finish_first", "new_start_first", "overrun", "jail"]
+    ("order", "failure"),
+    [(order, None) for order in ("clean", "old_finish_first", "new_start_first", "overrun", "jail")]
+    + [
+        (order, error)
+        for order in ("old_finish_first", "overrun")
+        for error in (SnapshotLockTimeoutError, FleetBudgetError)
+    ],
 )
 def test_bakeoff_rejects_overlapping_runners(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    failure: type[Exception] | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     path = tmp_path / "telemetry.sqlite"
     old, new = (Trace(tmp_path).runner(telemetry_db=path) for _ in range(2))
@@ -813,6 +826,7 @@ def test_bakeoff_rejects_overlapping_runners(
         models=("m",),
         argv=(),
     )
+    probe = Mock(side_effect=failure("private diagnostic") if failure else None)
     check = old._final_budget_check
     started = threading.Event()
     append = TelemetryStore.append
@@ -837,6 +851,10 @@ def test_bakeoff_rejects_overlapping_runners(
             old.budget.settle(0.01, 0.02)
         if order == "new_start_first":
             new.run()
+        if failure:
+            if order != "overrun":
+                monkeypatch.setattr(old._budget, "stop_reason", Mock(side_effect=failure()))
+            monkeypatch.setattr(old._budget, "replaced", probe)
         check()
 
     monkeypatch.setattr(TelemetryStore, "append", observe)
@@ -847,7 +865,16 @@ def test_bakeoff_rejects_overlapping_runners(
         "jail": fleet_runner._JAIL_ERROR,
         "overrun": "cluster budget overrun",
     }.get(order, fleet_runner.RUNNER_REPLACED)
+    if failure and order != "overrun":
+        expected = (
+            fleet_runner._FINAL_BUDGET_TIMEOUT
+            if failure is SnapshotLockTimeoutError
+            else fleet_runner._FINAL_BUDGET_INVALID
+        )
     assert result.stop_reason == expected
+    if failure:
+        assert not old._replaced and result.exit_code() == 1
+        probe.assert_called_once_with()
     if order != "new_start_first":
         bounded(new.run, RUN_S)
     events = list(bakeoff.pool_events(job))
@@ -872,6 +899,9 @@ def test_bakeoff_rejects_overlapping_runners(
         second = phases[1 if overlap else 2]
         assert second["seq"] == events[events.index(second) - 1]["seq"] + 2
         assert predecessor["replaced"] is True
+        if failure:
+            assert f"Finish ownership unknown: {failure.__name__}" in caplog.messages
+            assert "private diagnostic" not in caplog.text
 
 
 def test_a_second_writer_that_opened_early_sees_the_unfinished_first(tmp_path: Path) -> None:
