@@ -494,12 +494,12 @@ def test_spread_zero_pressure_matches_legacy_s2e_exact_math() -> None:
     # w3 starts at 0/2 (0%), w1 at 1/4 (25%, used=1), w2 at 2/8 (25%, used=2).
     # Slot 1 (h1 min): w3 -> 1/2 (50%).
     # Slot 2 (h2 min): w1 (25%, used=1) beats w2 (25%, used=2) -> w1 becomes 2/4 (50%).
-    # Slot 3 (h1 water-fill): w2 at 2/8 (25%) -> 3/8 (37.5%).
-    # Slot 4 (h1 water-fill): w2 at 3/8 (37.5%) -> 4/8 (50%).
-    # Slot 5 (h2 water-fill): all at 50%; (used, -free, wid): w3(1,-1) < w1(2,-2) < w2(4,-4) -> w3.
+    # Slot 3 (h1 water-fill, midpoint 3/3 < 3/2): w2 at 2/8 (25%) -> 3/8 (37.5%).
+    # Slot 4 (h2 water-fill, midpoint 3/2 < 5/3): w2 at 3/8 (37.5%) -> 4/8 (50%).
+    # Slot 5 (h1 water-fill, midpoint 5/3 < 5/2): all at 50%; (used, -free, wid): w3(1,-1) < w1(2,-2) < w2(4,-4) -> w3.
     assert plan.total_allocated == 5
-    assert dict(plan.assignments["h1"]) == {"w2": 2, "w3": 1}
-    assert dict(plan.assignments["h2"]) == {"w1": 1, "w3": 1}
+    assert dict(plan.assignments["h1"]) == {"w2": 1, "w3": 2}
+    assert dict(plan.assignments["h2"]) == {"w1": 1, "w2": 1}
 
 
 # ---------------------------------------------------------------------------
