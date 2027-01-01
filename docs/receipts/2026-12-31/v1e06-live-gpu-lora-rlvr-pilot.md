@@ -71,5 +71,5 @@ The data, adapters and training script are not published here, so a reader canno
 ## Limits
 
 - One seed, 12 training examples and 4 held-out prompts.
-- No comparison with training on unverified trajectories, which is the main question of Loop 2. A [first small run](v1e06-loop2-rlvr.md) of that comparison found no held-out gain.
+- No comparison with training on unverified trajectories, which is the main question of Loop 2. A [first small run](v1e06-loop2-rlvr.md) did not answer it: 143 of the 144 trajectories in its "unverified" arm had passed replay, so it needs a rerun with a real unverified control.
 - No RL episode with live patches, tests and a Witness reward.

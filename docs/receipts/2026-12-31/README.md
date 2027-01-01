@@ -16,7 +16,7 @@ Results from six bare-metal hosts, one rented GPU machine and one cloud GPU. Nul
 | [V3-E-01 v1, 24 turns](v3e01-24t-v2-autonomous-fleet.md#v1-24-turns) | `178fbfa0` | Solo 4 verified passes, swarm 0 | **No benefit from the swarm.** All passes `LIMITED`, not promoted |
 | [V3-E-01 v2, 24 turns](v3e01-24t-v2-autonomous-fleet.md) | `2654dcdf` | Solo 2 verified passes, swarm 0 | **No benefit from the swarm** |
 | [V1-E-06 LoRA and RL pilot](v1e06-live-gpu-lora-rlvr-pilot.md) | Qwen2.5-Coder-1.5B | Held-out loss 0.3310 to 0.2818 on 4 prompts, 95% interval includes zero. Cost $0.0386 | **Training path ran.** No proven model gain |
-| [V1-E-06 Loop 2](v1e06-loop2-rlvr.md) | Qwen2.5-Coder-1.5B | Held-out passes 3 of 8 with unverified data, 3 of 8 with verified data, 3 of 8 after RL. Cost $0.0239 | **Null result.** The grader rejected correct `**` answers. RL samples regraded from 12 and 19 of 48 to 18 and 22 of 48, not a verified learning curve. Needs a rerun with several seeds |
+| [V1-E-06 Loop 2](v1e06-loop2-rlvr.md) | Qwen2.5-Coder-1.5B | Held-out passes 2 of 8 for the base model, 3 of 8 in both supervised arms, 3 of 8 after RL. Cost $0.0239 | **Not a valid test of verification.** 143 of the 144 "unverified" trajectories had passed replay. No gain from RL. The grader rejected correct `**` answers. RL samples regraded from 12 and 19 of 48 to 18 and 22 of 48, not a verified learning curve. Needs a real control and a rerun with several seeds |
 
 Times are UTC. V3-E-01 v2 started on Dec 31 and ended on 2027-01-01 at 01:00. The T1-04 run and both V1-E-06 runs took place on 2027-01-01 between 01:20 and 02:25, still Dec 31 in New York.
 
@@ -58,6 +58,6 @@ A signature that readers can check needs a separate public receipt from the Witn
 
 - Hibernation on more than one node, and 600 to 1,000 logical sessions.
 - Surface C hostile replays for the FP2 record, with Witness keys pinned before the run.
-- A Loop 2 rerun with the fixed grader, several seeds and more held-out tasks, then one on real patches with a Witness reward.
+- A Loop 2 rerun with a real unverified control, the fixed grader, several seeds and more held-out tasks, then one on real patches with a Witness reward.
 - V3-E-01 v3, the next solo against swarm run. It was in progress when this was written.
 - Alignment with upstream OpenSwarm.
