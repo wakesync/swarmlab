@@ -927,6 +927,7 @@ def failure(proc: subprocess.CompletedProcess[str]) -> int:
 
 
 DEFAULT_JOBS = min(4, os.cpu_count() or 1)
+MAX_JOBS = 64
 
 
 def check(quint: str, jobs: int = DEFAULT_JOBS) -> int:
@@ -936,7 +937,7 @@ def check(quint: str, jobs: int = DEFAULT_JOBS) -> int:
             return run_checks(quint, pool)
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL running Quint: {exc}", file=sys.stderr)
         return 1
 
@@ -1024,8 +1025,8 @@ def main() -> int:
         help="parallel checks (default: SWARMLAB_QUINT_JOBS or up to 4 CPUs)",
     )
     jobs = parser.parse_args().jobs
-    if jobs < 1:
-        parser.error("--jobs must be positive")
+    if not 1 <= jobs <= MAX_JOBS:
+        parser.error(f"--jobs must be 1..{MAX_JOBS}")
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     if not quint:
         print("Quint not found on PATH or in the global npm bin directory", file=sys.stderr)
