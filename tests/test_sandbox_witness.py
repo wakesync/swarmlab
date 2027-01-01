@@ -1,4 +1,5 @@
 import contextlib
+import gc
 import hashlib
 import operator
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
@@ -408,10 +410,25 @@ class Stop(Exception):
 
 
 @contextlib.contextmanager
+def automatic_gc(enabled: bool) -> Generator[None]:
+    """Switch automatic garbage collection on or off, then restore the earlier state."""
+    before = gc.isenabled()
+    (gc.enable if enabled else gc.disable)()
+    try:
+        yield
+    finally:
+        (gc.enable if before else gc.disable)()
+
+
+@contextlib.contextmanager
 def interrupted(
     family: Family, error: type[BaseException], notes: list[str] | None = None
 ) -> Generator[None]:
-    """Raise ``error`` in this thread by a real signal once the family has started."""
+    """Raise ``error`` in this thread by a real signal once the family has started.
+
+    Python ignores an exception raised inside a GC callback, and Hypothesis installs one. So
+    automatic collection is off while the handler is installed, or the interrupt could be lost.
+    """
 
     def handler(_sig: int, _frame: object) -> None:
         raise error
@@ -422,16 +439,74 @@ def interrupted(
         if family.started():
             signal.pthread_kill(main, signal.SIGUSR1)
 
-    before = signal.signal(signal.SIGUSR1, handler)
     sender = threading.Thread(target=send)
+    with automatic_gc(False):
+        before = signal.signal(signal.SIGUSR1, handler)
+        try:
+            with pytest.raises(error) as caught:
+                sender.start()
+                yield
+            assert getattr(caught.value, "__notes__", []) == (notes or [])
+        finally:
+            try:
+                sender.join()  # a late signal can raise here
+            finally:
+                signal.signal(signal.SIGUSR1, before)
+
+
+def test_interrupt_is_not_lost_in_a_gc_callback(family: Family) -> None:
+    alive = os.open(family.paths[0], os.O_WRONLY)
+    announced: list[str] = []
+
+    def announce(source: str) -> None:
+        if not announced:
+            announced.append(source)
+            os.write(alive, b"up")
+            time.sleep(2)  # the signal arrives here
+
+    def callback(_phase: str, _info: dict[str, int]) -> None:
+        announce("gc")
+
+    with automatic_gc(True):
+        try:
+            with interrupted(family, Stop):
+                gc.callbacks.append(callback)
+                junk: list[list[int]] = [[] for _ in range(100_000)]  # enough for a collection
+                announce(f"body {len(junk)}")
+        finally:
+            gc.callbacks.remove(callback)
+            os.close(alive)
+    assert announced == ["body 100000"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("late", [True, False])
+def test_interrupted_restores_gc_and_handler_when_the_body_fails(
+    family: Family, monkeypatch: pytest.MonkeyPatch, enabled: bool, late: bool
+) -> None:
+    alive = [os.open(family.paths[0], os.O_WRONLY)]
+    join = threading.Thread.join
+
+    def joining(thread: threading.Thread, timeout: float | None = None) -> None:
+        if late:
+            os.write(alive[0], b"up")  # the signal arrives before the join returns
+        else:
+            os.close(alive.pop())  # end of file: the sender sends nothing
+        join(thread, timeout)
+
+    handler = signal.getsignal(signal.SIGUSR1)
     try:
-        with pytest.raises(error) as caught:
-            sender.start()
-            yield
-        assert getattr(caught.value, "__notes__", []) == (notes or [])
+        with automatic_gc(enabled):
+            with monkeypatch.context() as patch:
+                patch.setattr(threading.Thread, "join", joining)
+                with pytest.raises(Stop if late else ValueError), interrupted(family, Stop):
+                    assert not gc.isenabled()
+                    raise ValueError
+            assert gc.isenabled() is enabled
+        assert signal.getsignal(signal.SIGUSR1) is handler
     finally:
-        sender.join()
-        signal.signal(signal.SIGUSR1, before)
+        for fd in alive:
+            os.close(fd)
 
 
 def local(root: Path, command: tuple[str, ...], timeout: int = 30) -> ExecutionOutput:
