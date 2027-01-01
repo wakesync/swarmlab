@@ -3,11 +3,14 @@
 import hashlib
 import json
 import os
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -18,6 +21,8 @@ from swarmlab.cluster.hibernation import GuestAdapter, GuestReadiness
 from swarmlab.sandbox import firecracker as fc
 from swarmlab.sandbox import hibernation_adapter as h
 from swarmlab.sandbox.firecracker import FirecrackerInteractiveSession as VM
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class Rig:
@@ -338,9 +343,42 @@ def test_ioctl_required(rig: Rig) -> None:
     rig.ioctl.assert_called_once()
 
 
-def test_itf_restore(rig: Rig) -> None:
-    trace = json.loads(Path(__file__).with_name("adapter.itf.json").read_text())
-    states = [row["s"] for row in trace["states"]]
+def quint_traces(out: Path, *args: str) -> list[list[dict[str, Any]]]:
+    """Simulate the adapter spec with a fixed seed and return the states of each trace."""
+    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    assert quint, "Quint not installed"
+    subprocess.run(
+        [
+            quint,
+            "run",
+            "specs/quint/firecracker_hibernation_adapter.qnt",
+            "--backend=rust",
+            "--n-threads=1",
+            "--seed=35",
+            f"--out-itf={out}/{{seq}}.itf.json",
+            "--verbosity=0",
+            *args,
+        ],
+        cwd=ROOT,
+        check=True,
+        timeout=90,
+    )
+    traces = [
+        [row["s"] for row in json.loads(path.read_text())["states"]]
+        for path in sorted(out.glob("*.itf.json"))
+    ]
+    for state in (state for trace in traces for state in trace):
+        state.update(proofs=set(state["proofs"]["#set"]), wakes=int(state["wakes"]["#bigint"]))
+    return traces
+
+
+def wake_trace(out: Path) -> list[dict[str, Any]]:
+    (states,) = quint_traces(out, "--step=wake", "--max-steps=14", "--max-samples=1")
+    return states
+
+
+def test_itf_restore(rig: Rig, tmp_path: Path) -> None:
+    states = wake_trace(tmp_path)
     assert [row["phase"] for row in states] == [
         "active",
         "hold",
@@ -371,6 +409,239 @@ def test_itf_restore(rig: Rig) -> None:
     aliases = {"barrier_clock": "readback", "reseed_crng": "reseed", "bridge_probe": "probe"}
     assert [aliases.get(x, x) for x in rig.calls[2:]] == [row["phase"] for row in states[9:14]]
     assert not vm.guest_fenced and states[-1]["ready"]
+
+
+# The adapter call that takes each model edge. Edges inside a call are recorded by Replay.
+CALLS = {
+    ("active", "active"): "send",
+    ("active", "hold"): "pause",
+    ("paused", "sealed"): "seal",
+    ("paused", "quarantine"): "seal",
+    ("paused", "rollback"): "resume",
+    ("sealed", "rollback"): "resume",
+    ("sealed", "empty"): "teardown",
+    ("quarantine", "empty"): "teardown",
+    ("loaded", "empty"): "teardown",
+    ("new", "asleep"): "teardown",
+    ("dead", "dead"): "teardown",
+    ("asleep", "new"): "new_jail",
+    ("new", "loaded"): "load_paused",
+    ("loaded", "set_clock"): "resume_ready",
+    ("loaded", "quarantine"): "resume_ready",
+}
+# The phase that a guest reply proves, by the phase before it.
+PROOFS = {
+    ("loaded", "set_clock"): "set_clock",
+    ("set_clock", "barrier_clock"): "readback",
+    ("readback", "reseed_crng"): "reseed",
+    ("reseed", "rebind"): "rebind",
+    ("rebind", "bridge_probe"): "probe",
+    ("rollback", "rebind"): "rollbackBind",
+    ("rollbackBind", "bridge_probe"): "rollbackProbe",
+}
+# The request that times out when the model goes from this phase to quarantine.
+FAULTS = {
+    "hold": "hold_barrier",
+    "paused": "/snapshot/create",
+    "rollback": "/vm",
+    "rollbackBind": "bridge_probe",
+    "loaded": "/vm",
+    "set_clock": "barrier_clock",
+    "readback": "reseed_crng",
+    "reseed": "rebind",
+    "rebind": "bridge_probe",
+}
+INNER = {"hold", "rollback", *PROOFS.values()}
+
+
+class Replay(Rig):
+    """Drive the real adapter along a Quint trace and record a full state at each edge."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch):
+        super().__init__(root, monkeypatch)
+        self.release.side_effect = self.released_lease
+        self.source: VM = self.vm
+        self.image: h.Image | None = None
+        self.epoch = 0
+        self.rows: list[dict[str, Any]] = []
+        self.proofs: set[str] = set()
+        self.wakes = 0
+        self.spawned = True
+        self.traffic = self.drained = self.released = self.committed = False
+        self.ready = self.rolled = self.uncertain = self.sealed_rollback = False
+
+    @property
+    def phase(self) -> str:
+        return self.rows[-1]["phase"]
+
+    def send(self) -> None:
+        self.vm._rpc({"action": "bridge_probe", "nonce": "n"}, 1)
+
+    def refuse_wake(self) -> None:
+        # An unused handle: the refusal must not come from the allocator result.
+        used, self.target = self.target, self.make("vm-unused")
+        with pytest.raises(RuntimeError):
+            self.adapter.new_jail(self.source)
+        self.target = used
+
+    def record(self, phase: str) -> None:
+        vm, cg = self.vm, self.vm.cgroup_dir
+        assert cg
+        if vm.guest_fenced:
+            with pytest.raises(fc.GuestTransportError):
+                self.send()
+        # Known gap: after an uncertain rollback of a sealed VM the model is dead for good, but
+        # new_jail still accepts that VM. Only the controller refuses this wake.
+        if self.wakes or (phase == "dead" and not self.sealed_rollback):
+            self.refuse_wake()
+        self.rows.append(
+            {
+                "phase": phase,
+                "fenced": vm.guest_fenced,
+                "traffic": self.traffic,
+                "ready": self.ready,
+                "proofs": set(self.proofs),
+                "spawned": self.spawned,
+                "empty": self.drained,
+                "removed": self.spawned and not cg.exists() and not vm.jail_dir.exists(),
+                "released": self.released,
+                "wakes": self.wakes,
+                "uncertain": self.uncertain,
+                "committed": self.committed,
+                "rolled": self.rolled,
+            }
+        )
+
+    def exchange(self, req: dict[str, Any], timeout: float, *, control: bool) -> bytes:
+        if req["action"] == "hold_barrier":
+            self.traffic = False
+            self.record("hold")
+            return super().exchange(req, timeout, control=control)
+        reply = super().exchange(req, timeout, control=control)
+        if self.vm.guest_fenced:
+            proof = PROOFS[self.phase, req["action"]]
+            self.proofs.add(proof)
+            self.record(proof)
+        return reply
+
+    def request(self, method: str, path: str, body: dict[str, Any]) -> None:
+        if body == {"state": "Resumed"} and self.phase != "loaded":
+            self.sealed_rollback = self.phase == "sealed"
+            self.record("rollback")
+        super().request(method, path, body)
+        if body == {"state": "Paused"}:
+            self.record("paused")
+
+    def reclaim(self, *args: Any, **kwargs: Any) -> bool:
+        assert kwargs["require_observed_empty"] is True and super().reclaim(*args, **kwargs)
+        self.drained = True
+        self.record("empty")
+        return True
+
+    def released_lease(self, clean: bool) -> None:
+        assert clean
+        if self.spawned:
+            self.record("removed")
+        self.released = self.committed = True
+        self.wakes = 0
+
+    def call(self, name: str) -> None:
+        a, vm = self.adapter, self.vm
+        match name:
+            case "send":
+                self.send()
+                self.traffic = True
+                self.record("active")
+            case "pause":
+                assert a.idle_barrier(vm)
+                a.pause(vm)
+            case "seal":
+                self.epoch += 1
+                self.image = a.seal(vm, self.epoch)
+                self.record("sealed")
+            case "resume":
+                a.resume(vm)
+                self.rolled = True
+                self.record("active")
+            case "teardown":
+                assert a.teardown(vm)
+                self.record("dead" if self.uncertain else "asleep")
+            case "new_jail":
+                self.target = self.make(f"vm-{len(self.rows):04}")
+                self.vm = a.new_jail(self.source)
+                self.wakes += 1
+                self.spawned = self.drained = self.released = False
+                self.record("new")
+            case "load_paused":
+                assert self.image and vm.cgroup_dir
+                a.load_paused(vm, self.image)
+                vm.cgroup_dir.mkdir()
+                (vm.cgroup_dir / "cgroup.events").write_text("populated 1")
+                self.spawned = True
+                self.record("loaded")
+            case _:
+                assert name == "resume_ready"
+                ready = a.resume_ready(vm)
+                if ready != GuestReadiness(True, True, True):
+                    assert ready == GuestReadiness(False, False, False)
+                    raise TimeoutError
+                self.ready = True
+                self.record("ready")
+
+    def run(self, states: list[dict[str, Any]]) -> None:
+        phases = [state["phase"] for state in states]
+        self.record("active")
+        while len(self.rows) < len(states):
+            n = end = len(self.rows)
+            while end < len(states) and phases[end] in INNER:
+                end += 1
+            name = CALLS[self.phase, phases[n]]
+            if phases[end : end + 1] == ["quarantine"]:
+                self.fail = FAULTS[phases[end - 1]]
+                with pytest.raises(TimeoutError):
+                    self.call(name)
+                self.fail = ""
+                self.uncertain = True
+                with pytest.raises(RuntimeError):
+                    self.adapter.resume(self.vm)
+                self.record("quarantine")
+            else:
+                self.call(name)
+            # A trace may stop inside a call.
+            assert self.rows[: len(states)] == states[: len(self.rows)]
+
+
+# Every phase change the fixed seed reaches: all of the full step except probe>quarantine and
+# ready>ready. Those two have no mapping above, so a trace with one of them fails.
+EDGES = """
+active>active active>hold hold>paused hold>quarantine paused>sealed paused>rollback
+paused>quarantine sealed>rollback sealed>empty rollback>rollbackBind rollback>quarantine
+rollbackBind>rollbackProbe rollbackBind>quarantine rollbackProbe>active quarantine>empty
+empty>removed removed>asleep removed>dead dead>dead asleep>new new>loaded new>asleep
+loaded>set_clock loaded>empty loaded>quarantine set_clock>readback set_clock>quarantine
+readback>reseed readback>quarantine reseed>rebind reseed>quarantine rebind>probe
+rebind>quarantine probe>ready
+"""
+
+
+def test_itf_full_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every state of the wake trace and of 200 traces of the full step, rollbacks included."""
+    (tmp_path / "wake").mkdir()
+    (tmp_path / "step").mkdir()
+    traces = [
+        wake_trace(tmp_path / "wake"),
+        *quint_traces(tmp_path / "step", "--max-steps=40", "--max-samples=200", "--n-traces=200"),
+    ]
+    assert len(traces) == 201
+    edges: set[str] = set()
+    for i, states in enumerate(traces):
+        root = tmp_path / f"base{i}"
+        root.mkdir(mode=0o700)
+        with monkeypatch.context() as mp:
+            Replay(root, mp).run(states)
+        phases = [state["phase"] for state in states]
+        edges.update(f"{a}>{b}" for a, b in pairwise(phases))
+    assert edges == set(EDGES.split())
 
 
 def test_definite_rejection(rig: Rig) -> None:
