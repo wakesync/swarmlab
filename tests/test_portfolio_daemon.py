@@ -1166,3 +1166,155 @@ def test_release_slot_clear_reservations_and_reconcile_hills() -> None:
     assert h1.max_slots == 6 and h1.priority == 9 and h1.inference_tier == "frontier"
     assert h1.consecutive_stalls == 1 and h1.active_slots == 0
     assert sup.get_hill("h3").max_slots == 2
+
+
+def competing(size: int = 1) -> PortfolioSupervisor:
+    sup = PortfolioSupervisor(registry(size), noop)
+    for k, score in [("a", 51), ("b", 49)]:
+        sup.register_hill(HillSpec(k, k, "cpu", priority=score))
+    return sup
+
+
+def take_one(sup: PortfolioSupervisor) -> str:
+    (slot,) = sup.tick(2, headroom=ROOM).dispatched_slots
+    assert sup.release_slot(slot.hill_id, dispatch_id=slot.dispatch_id)
+    return slot.hill_id
+
+
+def test_identical_ticks_and_restart(tmp_path: Path) -> None:
+    sup = competing()
+    uninterrupted = "".join(take_one(sup) for _ in range(400))
+    # With a's balance c, a wins iff c >= -.01, leaving c in [-.5,.5).
+    assert uninterrupted.count("a") == 204
+    assert max(map(len, uninterrupted.split("a"))) == 1
+    assert max(map(len, uninterrupted.split("b"))) == 2
+    sup = competing()
+    prefix = "".join(take_one(sup) for _ in range(201))
+    restored = PortfolioSupervisor(registry(), noop)
+    assert restored.load_state(sup.save_state(tmp_path / "state")) == 2
+    assert prefix + "".join(take_one(restored) for _ in range(199)) == uninterrupted
+
+
+def test_fifo_one_free_of_eight() -> None:
+    sup = competing(8)
+    queue = list(sup.tick(2, headroom=ROOM).dispatched_slots)
+    assert [x.hill_id for x in queue].count("a") == 4
+    # Alternate the initial held slots as in the FIFO reproduction.
+    queue = [queue[i] for i in (0, 4, 1, 5, 2, 6, 3, 7)]
+    wins = 0
+    for _ in range(400):
+        old = queue.pop(0)
+        assert sup.release_slot(old.hill_id, dispatch_id=old.dispatch_id)
+        (slot,) = sup.tick(2, headroom=ROOM).dispatched_slots
+        queue.append(slot)
+        wins += slot.hill_id == "a"
+    # Before a grant A in [0,7] are held by a; a wins iff c >= A+.5-4.08.
+    # Post-grant c stays in [-4.07,3.93], including the initial .08 balance.
+    assert abs(wins - 204) <= 4
+
+
+def test_positive_scores_share_identical_ticks() -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    for k, score in [("a", 8), ("b", 1), ("c", 1)]:
+        sup.register_hill(HillSpec(k, k, "cpu", priority=score))
+    trace = "".join(take_one(sup) for _ in range(100))
+    assert [trace.count(k) for k in "abc"] == [80, 10, 10]
+    assert max(len(run) for k in "abc" for run in trace.split(k)) == 9
+
+
+@pytest.mark.parametrize("mode", ["fail", "release", "skip"])
+def test_no_credit_for_undelivered_dispatch(mode: str, tmp_path: Path) -> None:
+    sup = competing(2 if mode == "skip" else 1)
+
+    def interrupt(h: str, w: str, url: str) -> None:
+        if mode == "fail":
+            raise RuntimeError("not queued")
+        if mode == "release":
+            assert sup.release_slot(h, worker_id=w)
+        if mode == "skip":
+            sup.pause_hill("b")
+
+    sup.dispatcher = interrupt
+    result = sup.tick(2, headroom=ROOM)
+    credit = json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"]
+    if mode == "skip":
+        assert len(result.dispatched) == 1
+        assert credit == {"a": 0, "b": 0}
+    else:
+        assert bool(result.dispatch_errors) == (mode == "fail")
+        assert credit == {"a": 0, "b": 0}
+        sup.dispatcher = noop
+        assert take_one(sup) == "a"
+
+
+def test_credit_state_is_optional_bounded_and_pruned(tmp_path: Path) -> None:
+    sup = competing()
+    path = sup.save_state(tmp_path / "state")
+    with pytest.raises(ValueError, match="reserved"):
+        sup.save_state(path, extra={"fair_credit": {}})
+    state = json.loads(path.read_text())
+    del state["fair_credit"]
+    for value in [None, list[int](), True, "wrong", 1.5, 1638400000000001, -1638400000000001]:
+        path.write_text(json.dumps(state))
+        assert sup.load_state(path, replace=True) == 2
+        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 0}
+        state["fair_credit"] = {"a": value, "b": 123, "unknown": 456}
+        path.write_text(json.dumps(state))
+        assert sup.load_state(path, replace=True) == 2
+        assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 123}
+        state["fair_credit"] = value
+    assert sup.remove_hill("b")
+    sup.register_hill(HillSpec("b", "b", "cpu"))
+    assert json.loads(sup.save_state(path).read_text())["fair_credit"] == {"a": 0, "b": 0}
+    take_one(sup)
+    sup.reconcile_hills([sup.get_hill("a")])
+    assert json.loads(sup.save_state(path).read_text())["fair_credit"].keys() == {"a"}
+
+
+def test_credit_shrinks_when_long_held_slots_end() -> None:
+    sup = PortfolioSupervisor(registry(9), noop)
+    sup.register_hill(HillSpec("a", "a", "cpu", max_slots=9))
+    assert len(sup.tick(2, headroom=PoolHeadroom(8, 0)).dispatched) == 8
+    sup.register_hill(HillSpec("b", "b", "cpu", max_slots=9))
+    for _ in range(16):
+        take_one(sup)
+    assert sup.clear_reservations() == 8
+    trace = ""
+    for _ in range(4):
+        (slot,) = sup.tick(2, headroom=PoolHeadroom(1, 0)).dispatched_slots
+        trace += slot.hill_id
+        assert sup.release_slot(slot.hill_id, dispatch_id=slot.dispatch_id)
+    assert trace == "aaab"
+
+
+def test_failed_peer_does_not_bank_credit(tmp_path: Path) -> None:
+    def dispatch(h: str, w: str, url: str) -> None:
+        if h == "a":
+            raise RuntimeError("not queued")
+
+    sup = PortfolioSupervisor(registry(2), dispatch)
+    for k in "ab":
+        sup.register_hill(HillSpec(k, k, "cpu", infra_error_pause_threshold=100))
+    for _ in range(20):
+        assert sup.tick(2, headroom=ROOM).dispatched == (("b", "w", "http://w"),)
+        assert sup.release_slot("b")
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "a": 0,
+        "b": 0,
+    }
+
+
+def test_split_room_charges_only_final_competitors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sup = PortfolioSupervisor(registry(2), noop)
+    sup.register_hill(HillSpec("a", "a", "cpu", inference_tier="frontier"))
+    sup.register_hill(HillSpec("b", "b", "cpu", inference_tier="oss"))
+    monkeypatch.setattr(daemon_mod, "MAX_TRACKED_SLOTS", 1)
+    result = sup.tick(2, headroom=ROOM)
+    assert result.headroom == PoolHeadroom(1, 0)
+    assert not result.plan.credit_groups
+    assert json.loads(sup.save_state(tmp_path / "state").read_text())["fair_credit"] == {
+        "a": 0,
+        "b": 0,
+    }

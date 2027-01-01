@@ -7,7 +7,7 @@ capabilities and global LLM inference headroom. Pure stdlib, no I/O or clocks.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cmp_to_key
 from math import lcm
 from typing import Literal, cast
@@ -374,7 +374,7 @@ class AllocationPlan:
     available_compute_by_hardware: Mapping[str, int]
     capped_by_inference: bool
     # Fixed-point score fractions for charging successful phase-two dispatches.
-    credit_groups: tuple[Mapping[str, int], ...] = ()
+    credit_groups: tuple[Mapping[str, int], ...] = field(default=(), compare=False, repr=False)
 
 
 def _compare_hills(a: HillSpec, b: HillSpec) -> int:
@@ -576,7 +576,17 @@ def _try_assign_one_slot(
 
 
 CREDIT_UNIT = 100_000_000_000
-CREDIT_LIMIT = 32768 * CREDIT_UNIT
+CREDIT_LIMIT = 16384 * CREDIT_UNIT  # Absolute wire bound: supervisor tracked capacity.
+
+
+def credit_limit(group: Mapping[str, int], hills: Mapping[str, HillSpec]) -> int:
+    """One upcoming slot plus the group's held load after minimums.
+
+    Only hills whose minimum was met can still contend. Recompute on entry
+    so debt from a previously large group cannot monopolize a smaller one.
+    """
+    held = sum(max(hills[k].active_slots, hills[k].min_slots) for k in group)
+    return min(CREDIT_LIMIT, (held + 1) * CREDIT_UNIT)
 
 
 def valid_credit(value: object) -> int:
@@ -813,10 +823,13 @@ def allocate_portfolio(
         oss_cap - oss_used,
         any_used,
     )
-    balances = {
-        h.hill_id: valid_credit(credit.get(h.hill_id)) if credit is not None else 0
-        for h in contenders
-    }
+    by_id = {h.hill_id: h for h in contenders}
+    balances = dict.fromkeys(by_id, 0)
+    if credit is not None:
+        for group in groups:
+            limit = credit_limit(group, by_id)
+            for k in group:
+                balances[k] = max(-limit, min(limit, valid_credit(credit.get(k))))
 
     def midpoint(h: HillSpec) -> int:
         held = h.active_slots + allocated[h.hill_id]

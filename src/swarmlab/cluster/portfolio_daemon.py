@@ -35,7 +35,16 @@ from swarmlab.cluster.registry import (
     parse_hibernation_v1,
     parse_worker_build_sha,
 )
-from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
+from swarmlab.core.portfolio import (
+    CREDIT_LIMIT,
+    CREDIT_UNIT,
+    AllocationPlan,
+    HillSpec,
+    PoolHeadroom,
+    allocate_portfolio,
+    credit_limit,
+    valid_credit,
+)
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
 # Never given to reservations: room for new hills, ``extra`` and counters to grow before a save.
@@ -57,7 +66,15 @@ _DISPATCH_ID_RE = re.compile(r"d-([0-9]{1,18})-([0-9]{1,18})")
 _READ_CHUNK_BYTES = 16384
 _NO_ROOM = PoolHeadroom(0, 0)
 _STATE_KEYS = frozenset(
-    {"version", "hills", "slots", "reservations", "worker_daemon_ids", "worker_epochs"}
+    {
+        "version",
+        "hills",
+        "fair_credit",
+        "slots",
+        "reservations",
+        "worker_daemon_ids",
+        "worker_epochs",
+    }
 )
 type Payload = Mapping[str, object]
 type Dispatch = tuple[str, str, str]
@@ -696,6 +713,8 @@ class PortfolioSupervisor:
         self._lock = Lock()
         self._ticks = Lock()
         self._hills: dict[str, HillSpec] = {}
+        self._credit: dict[str, int] = {}
+        self._pending_credit: set[str] = set()
         self._slots: Counter[tuple[str, str, int | None]] = Counter()
         self._reservations: dict[str, tuple[str, str, int | None]] = {}
         self._tick_seq = 0
@@ -720,6 +739,8 @@ class PortfolioSupervisor:
             if self._hills[hill_id].active_slots:
                 raise ValueError("hill still active")
             del self._hills[hill_id]
+            self._credit.pop(hill_id, None)
+            self._pending_credit.discard(hill_id)
             return True
 
     def pause_hill(self, hill_id: str) -> None:
@@ -803,6 +824,8 @@ class PortfolioSupervisor:
                 else:
                     reconciled[desired.hill_id] = desired
             self._hills = reconciled
+            self._pending_credit.intersection_update(reconciled)
+            self._credit = {h: self._credit.get(h, 0) for h in reconciled}
 
     def list_reservations(self) -> tuple[DispatchedSlot, ...]:
         """Return a snapshot of all currently active slot reservations."""
@@ -1101,7 +1124,10 @@ class PortfolioSupervisor:
             {worker: daemon},
             {worker: epoch},
         ]
-        used = len(json.dumps(self._state_locked(diagnostics=False))) + self._extra_bytes
+        used = (
+            len(json.dumps(self._state_locked(diagnostics=False, reserve_credit=True)))
+            + self._extra_bytes
+        )
         free = MAX_STATE_BYTES - STATE_SPARE_BYTES - used
         slots = MAX_TRACKED_SLOTS - sum(self._slots.values())
         return max(0, min(slots, free // len(json.dumps(rows))))
@@ -1163,15 +1189,23 @@ class PortfolioSupervisor:
                 workers = [
                     s.capability.with_tracked(tracked[s.record.worker_id]) for s in snapshots
                 ]
-                plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
+                plan = allocate_portfolio(
+                    self._hills.values(), workers, effective_headroom, credit=self._credit
+                )
                 if plan.total_allocated > room:
                     effective_headroom = _split_room(plan, self._hills, effective_headroom, room)
-                    plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
+                    plan = allocate_portfolio(
+                        self._hills.values(), workers, effective_headroom, credit=self._credit
+                    )
                 # Reserve the batch before dropping the state lock for external calls.
                 self._tick_seq += 1
                 tick_num = self._tick_seq
                 batch: list[DispatchedSlot] = []
+                limits = [credit_limit(group, self._hills) for group in plan.credit_groups]
+                phase_two: set[str] = set()
+                offered: set[str] = set()
                 for h, placements in sorted(plan.assignments.items()):
+                    minimum = self._hills[h].remaining_min_slots
                     for w, n in sorted(placements.items()):
                         if not n:
                             continue
@@ -1187,6 +1221,11 @@ class PortfolioSupervisor:
                             self._dispatch_seq += 1
                             did = f"d-{tick_num}-{self._dispatch_seq}"
                             self._reservations[did] = (h, w, snap.epoch)
+                            if minimum:
+                                minimum -= 1
+                            else:
+                                phase_two.add(did)
+                                offered.add(h)
                             batch.append(
                                 DispatchedSlot(
                                     h,
@@ -1197,9 +1236,12 @@ class PortfolioSupervisor:
                                 )
                             )
 
+                self._pending_credit = {k for group in plan.credit_groups for k in group}
+
             sent: list[Dispatch] = []
             sent_slots: list[DispatchedSlot] = []
             errors: list[str] = []
+            served: Counter[str] = Counter()
             processed = 0
             try:
                 for item in batch:
@@ -1230,12 +1272,36 @@ class PortfolioSupervisor:
                         errors.append(f"{item.hill_id}/{item.worker_id}: {tail}")
                         processed += 1
                     else:
+                        # A dispatcher may release its reservation before returning.
+                        with self._lock:
+                            if (
+                                item.dispatch_id in phase_two
+                                and item.dispatch_id in self._reservations
+                            ):
+                                served[item.hill_id] += 1
                         sent.append((item.hill_id, item.worker_id, item.url))
                         sent_slots.append(item)
                         processed += 1
             finally:
-                if processed < len(batch):
-                    with self._lock:
+                with self._lock:
+                    # Charge the actual batch once, including a successful prefix
+                    # before interruption. Never charge a discarded room-split plan.
+                    for group, limit in zip(plan.credit_groups, limits, strict=True):
+                        total = sum(served[k] for k in group)
+                        if not total:
+                            continue
+                        # An offered hill with no live dispatch cannot build a
+                        # backlog against its peers. Renormalize without it.
+                        eligible = {k: v for k, v in group.items() if k not in offered or served[k]}
+                        weight = sum(eligible.values())
+                        for k, share in eligible.items():
+                            if k in self._pending_credit:
+                                due = total * CREDIT_UNIT * share // weight
+                                old = max(-limit, min(limit, self._credit.get(k, 0)))
+                                balance = old + due - served[k] * CREDIT_UNIT
+                                self._credit[k] = max(-limit, min(limit, balance))
+                    self._pending_credit.clear()
+                    if processed < len(batch):
                         for pending_item in batch[processed:]:
                             self._release(
                                 pending_item.hill_id,
@@ -1254,12 +1320,18 @@ class PortfolioSupervisor:
                 dispatched_slots=tuple(sent_slots),
             )
 
-    def _state_locked(self, *, diagnostics: bool) -> dict[str, object]:
+    def _state_locked(
+        self, *, diagnostics: bool, reserve_credit: bool = False
+    ) -> dict[str, object]:
         hills = self._hills.values()
         if not diagnostics:
             hills = [_replace(h, recent_stderr_tails=(), backpressure_reason="") for h in hills]
         return {
             "version": 1,
+            # Charge the longest possible balance before releasing the lock for dispatch.
+            "fair_credit": {
+                k: -CREDIT_LIMIT if reserve_credit else self._credit.get(k, 0) for k in self._hills
+            },
             "hills": [dict(asdict(h), required_tags=sorted(h.required_tags)) for h in hills],
             "slots": [
                 [h, w, n, ep]
@@ -1300,7 +1372,16 @@ class PortfolioSupervisor:
         before = len(json.dumps(dict(previous), allow_nan=False))
         with self._lock:
             # A save drops the error texts when they do not fit, so they do not count.
-            total = len(json.dumps(self._state_locked(diagnostics=False))) + size
+            total = (
+                len(
+                    json.dumps(
+                        self._state_locked(
+                            diagnostics=False, reserve_credit=bool(self._pending_credit)
+                        )
+                    )
+                )
+                + size
+            )
             limit = max_bytes if size > before else MAX_STATE_BYTES
             if size >= before and total > limit:
                 return False
@@ -1437,6 +1518,11 @@ class PortfolioSupervisor:
                     parsed_epochs[wid] = _positive_int(raw_ep)
                 for wid in parsed_dids.keys() | parsed_epochs.keys():
                     identities[wid] = (parsed_epochs.get(wid), parsed_dids.get(wid, ""))
+                raw_credit = state.get("fair_credit")
+                balances: Payload = (
+                    cast(Payload, raw_credit) if isinstance(raw_credit, dict) else {}
+                )
+                credit = {k: valid_credit(balances.get(k)) for k in hills}
                 extra = {key: state[key] for key in state.keys() - _STATE_KEYS}
                 extra_bytes = len(json.dumps(extra))
             except (
@@ -1454,6 +1540,7 @@ class PortfolioSupervisor:
                 if self._hills and not replace:
                     raise ValueError("cannot replace populated portfolio without replace=True")
                 self._hills = hills
+                self._credit = credit
                 self._slots = slots
                 self._reservations = reservations
                 self._worker_identities = identities
