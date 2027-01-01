@@ -2345,6 +2345,10 @@ def _clock_locals(tokens: list[str]) -> tuple[dict[int, str], dict[int, str], li
             if word == "fn" and not scope.macro:
                 ambiguous.update(_clock_params(tokens, pairs, i))
         elif word in _MATCH_CLOSE:
+            if word == "{" and prev not in ("<", ",", "=", "!", "const"):
+                # Only a const argument or a macro type can put a block inside type arguments,
+                # so before any other block, such as in `if 1 < 2 { .. }`, `<` was a comparison.
+                scope.angle = 0
             macro = (prev == "!" and bool(_WORD.fullmatch(tokens[i - 2]))) or (
                 tokens[i - 2] == "!" and tokens[i - 3] == "macro_rules"
             )

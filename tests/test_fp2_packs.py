@@ -2030,6 +2030,9 @@ _SHADOWED = "fn sample() { Instant::now(); }\nfn main() {\nsample();\nwork();\n}
         "let main = 1; match n { 0 => { work(); }, x if { x > main } && ok => 2, _ => 3, };",
         "let main = 1; match 0 { 0 => if true { main } else { 2 }, _ => 3, };",
         "let main = 1; match 0 { 0 => if 1 < 2 { main } else { 2 }, _ => 3, };",
+        "let main = 1; match 0 { 0 => if 1 < 2 { consume(main); }, _ => (), };",
+        "let main = 1; match 0 { 0 => if 1 < 2 && f::<B, C>() { consume(main); }, _ => (), };",
+        "let main = 1; match 0 { 0 => if 1 < 2 && f::<{ 1 }, B>() { consume(main); }, _ => (), };",
     ],
 )
 def test_clock_local_reads(edit: str) -> None:
@@ -2082,6 +2085,12 @@ def test_clock_local_reads(edit: str) -> None:
         "let sample = 1; match timer { Some(sample) if size::<A, B>() > 0 => sample(), _ => {} }",
         "let sample = 1; match t { A => if a { } Some(sample) if f::<B, C>() => sample(), _ => {} }",
         "let sample = 1; match t { A => if a { } Some(sample) if g(0) == |b, c| d => sample(), }",
+        "let sample = 1; match t { A => if 1 < 2 { } Some(sample) if f::<B, C>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<{ 1 }, B>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<B, { 1 }, C>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if f::<ty! { }, B>() => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if <S as T<B, C>>::OK => sample(), }",
+        "let sample = 1; match t { A => if a { } Some(sample) if b as T<B, C> == d => sample(), }",
         "let sample = 1; match t { A => if a { 1 } else { 2 }, sample => sample(), }",
         # An item or macro behind a global path can replace the local.
         "let sample = 1; { let _ = sample(); ::ext::import!(); }",
