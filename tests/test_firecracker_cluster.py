@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
@@ -131,6 +131,32 @@ def backend(root: Path, *, kill_grace_seconds: float = 240.0) -> FirecrackerBack
         rootfs,
         kill_grace_seconds=kill_grace_seconds,
     )
+
+
+def test_runner_retries_transient_text_busy(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(
+        wraps=subprocess.Popen,
+        side_effect=[OSError(errno.ETXTBSY, "busy"), OSError(errno.ETXTBSY, "busy"), DEFAULT],
+    )
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    receipt = backend(root).run_receipt(ExecutionRequest(root, ("true",), 10, {}))
+    assert receipt.run_id == "fc-test" and receipt.exit_code == 7
+    assert spawn.call_count == 3
+
+
+@pytest.mark.parametrize(("code", "attempts"), [(errno.ETXTBSY, 6), (errno.EACCES, 1)])
+def test_runner_spawn_failure(
+    root: Path, monkeypatch: pytest.MonkeyPatch, code: int, attempts: int
+) -> None:
+    spawn = Mock(side_effect=OSError(code, os.strerror(code)))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(firecracker, "time", Mock(monotonic=Mock(return_value=0.0)))
+    b = backend(root)
+    with pytest.raises(OSError) as caught:
+        b.run_receipt(ExecutionRequest(root, ("true",), 10, {}))
+    assert caught.value.errno == code
+    assert spawn.call_count == attempts
+    assert not b.runner_started
 
 
 def test_runner_contract_and_changed_digest(root: Path) -> None:

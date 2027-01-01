@@ -64,6 +64,24 @@ def _detach_staging(stale: Path) -> bool:
     return not target.is_mount()
 
 
+def _spawn_staged(spawn: Callable[[], subprocess.Popen[bytes]]) -> subprocess.Popen[bytes]:
+    # A concurrent fork can briefly retain a writable staging fd until exec.
+    delays = iter((0.005, 0.010, 0.020, 0.040, 0.080))
+    deadline = time.monotonic() + 0.25
+    while True:
+        try:
+            return spawn()
+        except OSError as exc:
+            if exc.errno != errno.ETXTBSY:
+                raise
+            delay = next(delays, None)
+            if delay is None or time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            if time.monotonic() >= deadline:
+                raise
+
+
 # Fixed /work size in the legacy one-shot runner without --work-mib.
 LEGACY_RUNNER_WORK_MIB = 512
 RAMDISK = Path("/mnt/ramdisk/openswarm")
@@ -1192,14 +1210,16 @@ class FirecrackerBackend:
             "--",
             cmd,
         )
-        proc = subprocess.Popen(
-            argv,
-            cwd="/",
-            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONSAFEPATH": "1"},
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+        proc = _spawn_staged(
+            lambda: subprocess.Popen(
+                argv,
+                cwd="/",
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONSAFEPATH": "1"},
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
         )
 
         self.runner_started = True
@@ -2033,13 +2053,16 @@ class FirecrackerInteractiveSession:
         if self._launcher is not None:
             self._proc = self._launcher(self)
         else:
-            self._proc = subprocess.Popen(
-                self.jailer_argv(),
-                cwd="/",
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env={"PATH": os.defpath},
+            argv = self.jailer_argv()
+            self._proc = _spawn_staged(
+                lambda: subprocess.Popen(
+                    argv,
+                    cwd="/",
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env={"PATH": os.defpath},
+                )
             )
         end = time.monotonic() + 5
         while not (self.run_dir / "api.sock").is_socket():

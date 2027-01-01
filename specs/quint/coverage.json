@@ -23,7 +23,6 @@
   "firecracker_hibernation_adapter": [
     "src/swarmlab/sandbox/firecracker.py",
     "src/swarmlab/sandbox/hibernation_adapter.py",
-    "tests/adapter.itf.json",
     "tests/test_hibernation_adapter.py"
   ],
   "firecracker_thin_handoff": [
@@ -44,6 +43,11 @@
   "gateway_lease_lifecycle": [
     "src/swarmlab/cluster/gateway_lease.py",
     "src/swarmlab/core/gateway_lease.py"
+  ],
+  "gpu_slot_pool_lifecycle": [
+    "src/swarmlab/core/gpu_slots.py",
+    "src/swarmlab/sandbox/gpu_slot_pool.py",
+    "tests/test_itf_gpu_slot_pool.py"
   ],
   "harness_grounding_lifecycle": [
     "src/swarmlab/core/harness_grounding.py",
@@ -74,11 +78,19 @@
     "src/swarmlab/cluster/live_gate.py",
     "src/swarmlab/core/live_gate.py"
   ],
+  "map_elites_archive": [
+    "src/swarmlab/core/map_elites.py",
+    "tests/test_itf_map_elites.py"
+  ],
   "multi_host_witness_quorum": [
     "src/swarmlab/cluster/witness_admission.py",
     "src/swarmlab/cluster/witness_quorum_audit.py",
     "src/swarmlab/core/multi_host_witness_quorum.py",
     "src/swarmlab/mcp/witness.py"
+  ],
+  "referee_two_gate": [
+    "src/swarmlab/core/referee.py",
+    "tests/test_itf_referee.py"
   ],
   "relay_lineage": [
     "src/swarmlab/core/relay.py",
@@ -133,6 +145,9 @@
     "src/swarmlab/cluster/worker_daemon.py",
     "src/swarmlab/core/hibernation.py",
     "tests/test_hibernation_runtime.py"
+  ],
+  "remote_witness_lifecycle": [
+    "src/swarmlab/core/remote_witness.py"
   ],
   "witness_attempt": [
     "src/swarmlab/core/sandbox_witness.py",

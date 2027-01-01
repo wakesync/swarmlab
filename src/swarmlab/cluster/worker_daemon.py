@@ -4,6 +4,35 @@ Systemd deployment notes:
 - Always set `KillMode=control-group` in the service unit so stopping or restarting
   the worker daemon terminates every jailed Firecracker child in its cgroup tree.
 - Provide `SWARMLAB_WORKER_TOKEN` (at least 32 bytes) via a `0600` EnvironmentFile.
+
+Public Witness receipts (opt-in):
+- Configure --witness-key-file, --witness-key-id and --witness-node-alias (or
+  SWARMLAB_WITNESS_KEY_FILE, SWARMLAB_WITNESS_KEY_ID and SWARMLAB_WITNESS_NODE_ALIAS).
+  Distribute the pin independently. Use a jailed worker: the default unjailed
+  runner cannot attest security acceptance.
+- The node name (default: the host name) is private. So is its first label if
+  it has dots and is not an IP address: kiln-7 of kiln-7.internal.example. The
+  rest of the domain is not checked. A form equal to the alias (ignoring case)
+  is public. Alias, key ID, labels and nonce must not contain a private form.
+  Case is ignored, and '-', '_' and '.' count as the same separator; a name
+  with its separators removed (kiln7) is not recognised.
+- Use a distinctive node name. A short node name or first label can stop startup
+  if it occurs in the alias or key ID ("invalid public Witness identity"), or
+  refuse requests with ordinary IDs and nonces that happen to contain it.
+- Daemon and run IDs are always private. dvr_manifest_sha256 is compared with the
+  daemon ID only; other digests, the signature and the timestamp are not compared.
+- In a pinned primary /v1/verify request with a fresh request_nonce, include
+  public_receipt: {fact_id, attempt_public_id, optional dvr_manifest_sha256}.
+  Use only public labels. Publish only the returned public_receipt string, never
+  the private envelope. Null plus public_receipt_error means no record was issued;
+  private_identifier means that the signed record failed the comparisons above.
+- v1 binds pass/fail to source commit, patch and command, not a measured number,
+  problem ID, exit code or mirror digest. Pass means a clean exit 0 under judge
+  settings (metric_key, parse_mode, problem_id) absent from the record; the
+  publisher must set metric_key and problem_id where applicable.
+  The daemon stores no nonces. A live
+  verifier must supply expected_request_nonce and consume each challenge once;
+  the exhibit rejects shared nonces within one bundle.
 """
 
 from __future__ import annotations
@@ -35,6 +64,7 @@ import uuid
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +82,17 @@ from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import (
     witness_envelope_signing_payload,
     witness_receipt_signing_payload,
+)
+from swarmlab.contracts.public_receipt import (
+    PUBLIC_RECEIPT_SCHEMA_V1,
+    Digest,
+    PinnedKeyring,
+    PinnedPublicKey,
+    PublicWitnessReceipt,
+    canonical_public_receipt_bytes,
+    project_from_witness_fields,
+    sign_public_witness_receipt,
+    verify_public_witness_receipt,
 )
 from swarmlab.contracts.witness_output import observe_verifier_output
 from swarmlab.contracts.worker_limits import MAX_EXEC_CMD_CHARS
@@ -598,7 +639,83 @@ class _Create(_Repo):
     vsock_port: int = Field(default=18900, ge=1, le=65535)
 
 
+class _PublicRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    fact_id: str
+    attempt_public_id: str
+    dvr_manifest_sha256: Digest | None = None
+
+
+def _private_node_names(node: str, alias: str) -> list[str]:
+    """Return the node name and its first label, without a form that the alias makes public."""
+    name = node.strip(".")
+    forms = [name]
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        forms.append(name.partition(".")[0])
+    return [form for form in forms if form.casefold() != alias.casefold()]
+
+
+def _fold_label(value: str) -> str:
+    return value.casefold().replace("_", "-").replace(".", "-")
+
+
+def _check_public_labels(
+    node: str,
+    alias: str,
+    key_id: str,
+    daemon_id: str,
+    *private_ids: str,
+    labels: tuple[str, ...] = (),
+    dvr_manifest_sha256: str | None = None,
+) -> None:
+    # The alias declassifies only node names. Never exempt another private
+    # identifier, even if it also matches that alias.
+    private = [
+        _fold_label(name) for name in (daemon_id, *private_ids, *_private_node_names(node, alias))
+    ]
+    for value in map(_fold_label, (alias, key_id, *labels)):
+        if any(name in value for name in private):
+            raise ValueError("private identifier in public label")
+    # A short hex-like node name would match digests by chance, a daemon ID does not.
+    if dvr_manifest_sha256 is not None and daemon_id.casefold() in dvr_manifest_sha256.casefold():
+        raise ValueError("private identifier in public digest")
+
+
+def _check_public_fields(
+    alias: str, key_id: str, request: _PublicRequest, nonce: str, base_sha: str
+) -> None:
+    # Use v1 itself for both patterns and leak checks. These inert values only
+    # fill not-yet-measured fields for validation; never sign this probe.
+    PublicWitnessReceipt.model_validate(
+        {
+            "schema": PUBLIC_RECEIPT_SCHEMA_V1,
+            "node_alias": alias,
+            "key_id": key_id,
+            **request.model_dump(),
+            "request_nonce": nonce,
+            "base_sha": base_sha,
+            "patch_sha256": "0" * 64,
+            "verify_cmd_sha256": "0" * 64,
+            "issued_at": "2000-01-01T00:00:00Z",
+            "outcome": "fail",
+            "sealed_sandbox": False,
+            # v1 also scans across the nonce/signature boundary.
+            "signature_hex": "0" * 128,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class _PublicSigner:
+    alias: str
+    key_id: str
+    ring: PinnedKeyring
+
+
 class _Verify(_Repo):
+    public_receipt: _PublicRequest | None = None
     work_mib: int = Field(default=LEGACY_RUNNER_WORK_MIB, ge=32, le=4096)
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
@@ -1589,6 +1706,8 @@ class ClusterWorkerDaemon:
         node: str | None = None,
         witness_keypair: Ed25519KeyPair | None = None,
         witness_key_path: Path | None = None,
+        witness_node_alias: str | None = None,
+        witness_key_id: str | None = None,
     ) -> None:
         if type(max_mem_mib) is not int or not 128 <= max_mem_mib <= 32768:
             raise ValueError("invalid --max-mem-mib")
@@ -1671,6 +1790,29 @@ class ClusterWorkerDaemon:
         # Per-process identity so clients can prove two URLs are distinct daemons.
         self.daemon_id = uuid.uuid4().hex
         self._witness_keypair = _load_witness_keypair(witness_keypair, witness_key_path)
+        self._public_signer: _PublicSigner | None = None
+        if witness_node_alias is not None or witness_key_id is not None:
+            if witness_key_path is None or witness_node_alias is None or witness_key_id is None:
+                raise ValueError("public receipts require witness key file, node alias and key ID")
+            try:
+                _check_public_labels(self.node, witness_node_alias, witness_key_id, self.daemon_id)
+                _check_public_fields(
+                    witness_node_alias,
+                    witness_key_id,
+                    _PublicRequest(fact_id="probe", attempt_public_id="0" * 12),
+                    "0" * 16,
+                    "0" * 40,
+                )
+                pin = PinnedPublicKey(
+                    key_id=witness_key_id,
+                    public_key_hex=self._witness_keypair.public_key_hex,
+                    status="active",
+                )
+            except ValueError:
+                raise ValueError("invalid public Witness identity") from None
+            self._public_signer = _PublicSigner(
+                witness_node_alias, witness_key_id, PinnedKeyring(keys=(pin,))
+            )
         self.build_sha: str | None = (
             _validate_build_sha(build_sha) if build_sha is not None else resolve_build_sha()
         )
@@ -3181,6 +3323,31 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        if "public_receipt" in req.model_fields_set:
+            signer = self._public_signer
+            if (
+                signer is None
+                or req.public_receipt is None
+                or req.request_nonce is None
+                or req.hostile_parent_nonce is not None
+                or req.base_sha is None
+            ):
+                raise _HTTPError(400, "invalid request")
+            _check_public_labels(
+                self.node,
+                signer.alias,
+                signer.key_id,
+                self.daemon_id,
+                labels=(
+                    req.public_receipt.attempt_public_id,
+                    req.public_receipt.fact_id,
+                    req.request_nonce,
+                ),
+                dvr_manifest_sha256=req.public_receipt.dvr_manifest_sha256,
+            )
+            _check_public_fields(
+                signer.alias, signer.key_id, req.public_receipt, req.request_nonce, req.base_sha
+            )
         # Without the stage disk the judge fails on the read-only image, which would look
         # like a verdict on the candidate. Only jailed workers can have a stage disk.
         if not self.stage_mib and is_commit_golf_request(req.problem_id, req.verify_cmd):
@@ -3609,6 +3776,68 @@ class ClusterWorkerDaemon:
             out["problem_id"] = req.problem_id
         if observed.metric_value is not None:
             out["signed_metric_value"] = observed.metric_value
+        public = req.public_receipt
+        if public is not None:
+            reason = "projection_failed"
+            try:
+                signer = self._public_signer
+                if signer is None:
+                    raise ValueError("invalid public identity")
+                payload = project_from_witness_fields(
+                    {
+                        "node": self.node,
+                        "daemon_id": self.daemon_id,
+                        "run_id": receipt.run_id,
+                        "base_sha": base_sha,
+                        "patch_sha256": patch_sha256,
+                        "verify_cmd_sha256": verify_cmd_sha256,
+                        "request_nonce": req.request_nonce,
+                        "hostile_parent_nonce": req.hostile_parent_nonce,
+                        "witness_outcome": observed.outcome,
+                        "exit_code": receipt.exit_code,
+                        "timed_out": receipt.timed_out,
+                        "network_mode": receipt.network_mode,
+                        "rootfs_read_only": receipt.rootfs_read_only,
+                        "guest_uid": receipt.guest_uid,
+                        "network_interfaces": receipt.network_interfaces,
+                        "firecracker_rc": receipt.firecracker_rc,
+                        "security_acceptance": security_acceptance,
+                        "issued_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    },
+                    node_alias=signer.alias,
+                    key_id=signer.key_id,
+                    fact_id=public.fact_id,
+                    attempt_public_id=public.attempt_public_id,
+                    dvr_manifest_sha256=public.dvr_manifest_sha256,
+                )
+                reason = "signing_failed"
+                signed = sign_public_witness_receipt(
+                    payload, seed=self._witness_keypair.seed, key_id=signer.key_id
+                )
+                reason = "private_identifier"
+                _check_public_labels(
+                    self.node,
+                    signed.node_alias,
+                    signed.key_id,
+                    self.daemon_id,
+                    receipt.run_id,
+                    labels=(signed.attempt_public_id, signed.fact_id, signed.request_nonce),
+                    dvr_manifest_sha256=signed.dvr_manifest_sha256,
+                )
+                reason = "signing_failed"
+                wire = canonical_public_receipt_bytes(signed)
+                reason = "self_check_failed"
+                verify_public_witness_receipt(
+                    wire, signer.ring, require_sealed=True, expected_request_nonce=req.request_nonce
+                )
+                out["public_receipt"] = wire.decode("ascii")
+            except Exception as exc:
+                # Execution and private signing already succeeded. Never export
+                # a partial record or include exception details in the log.
+                logging.getLogger(__name__).warning(
+                    "public receipt withheld: %s %s", reason, type(exc).__name__
+                )
+                out.update(public_receipt=None, public_receipt_error=reason)
         return out
 
     @staticmethod
@@ -4303,6 +4532,16 @@ def main(argv: list[str] | None = None) -> int:
         f"(defaults to ${_WITNESS_KEY_FILE_ENV} or an ephemeral per-daemon keypair).",
     )
     parser.add_argument(
+        "--witness-node-alias",
+        default=os.environ.get("SWARMLAB_WITNESS_NODE_ALIAS") or None,
+        help="Public node alias for opt-in Witness receipts (requires key file and key ID).",
+    )
+    parser.add_argument(
+        "--witness-key-id",
+        default=os.environ.get("SWARMLAB_WITNESS_KEY_ID") or None,
+        help="Pinned public Witness key ID (requires key file and node alias).",
+    )
+    parser.add_argument(
         "--enable-pmu",
         action="store_true",
         help="Sample PMU counters with perf_event_open during jailed verifies. Off by default so "
@@ -4547,6 +4786,8 @@ def main(argv: list[str] | None = None) -> int:
         enable_pmu=bool(args.enable_pmu),
         hibernation_config=hibernation_config,
         hibernation_runtime=hibernation_runtime,
+        witness_node_alias=args.witness_node_alias,
+        witness_key_id=args.witness_key_id,
         witness_key_path=(
             args.witness_key_file
             if args.witness_key_file is not None
